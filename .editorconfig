@@ -1,0 +1,25 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+# Nim: nimpretty owns the layout (`just fmt`), and it aligns continuation
+# lines under an opening parenthesis, which can land on an odd column.
+[*.{nim,nims,nimble}]
+indent_size = unset
+
+# Markdown: indentation decides list nesting and code blocks, and prettier
+# owns its layout (`just fmt`).
+[*.md]
+indent_size = unset
+indent_style = unset
+
+# The licence text is reproduced verbatim.
+[LICENSE]
+indent_size = unset
+indent_style = unset

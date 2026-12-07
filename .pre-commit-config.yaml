@@ -1,0 +1,96 @@
+# Checks run on every commit, with prek (https://prek.j178.dev/) or
+# pre-commit (https://pre-commit.com/), which read this same file.
+#
+# Install once per clone, inside the dev shell (`nix develop`), which
+# provides every tool the `language: system` hooks below run, and uv, which
+# prek needs to build the Python hook environments on NixOS:
+#
+#     prek install --install-hooks
+#
+# Run by hand:  prek run --all-files
+#
+# The first two groups are the organisation's standard hook set
+# (`mcl-standard-hooks`), copied from devops-modules'
+# `git-hooks/mcl-standard-hooks.yaml` with `rev:` pinned to a commit. Keep
+# them in step with that file when moving the pin. The last group is this
+# repository's own: `just lint` (which includes the licence check and the
+# public-tree hygiene check), the licence file check, and the hygiene check
+# on commit messages.
+
+minimum_pre_commit_version: "3.0.0"
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit]
+
+repos:
+  # --- Committed binaries: refused when a commit adds them. ---------------
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      # 1024 KB, passed explicitly: the hook's own default is 500 KB.
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: end-of-file-fixer
+
+  - repo: https://github.com/metacraft-labs/devops-modules
+    # A commit, never a branch: a hook set that changes without a commit here
+    # cannot be bisected.
+    rev: ca95ca401dc677b59093968a91426b825202ba14
+    hooks:
+      - id: ban-added-ct-recordings
+
+  # --- Formatting and style, with the tools of the dev shell. -------------
+  - repo: local
+    hooks:
+      - id: editorconfig-checker
+        name: editorconfig-checker
+        entry: editorconfig-checker
+        language: system
+        types: [file]
+
+      - id: nixfmt
+        name: nixfmt
+        entry: nixfmt
+        language: system
+        files: \.nix$
+
+      - id: terraform-format
+        name: terraform-format
+        description: Format Terraform/OpenTofu HCL files
+        entry: tofu fmt
+        language: system
+        types: [file]
+        files: \.(tf|tftest\.hcl)$
+
+      - id: prettier
+        name: prettier
+        entry: prettier --check --list-different=false --log-level=warn --ignore-unknown --write
+        language: system
+        types: [text]
+
+  # --- This repository's checks. -------------------------------------------
+  - repo: local
+    hooks:
+      # The licence file must be at the root, whatever the commit stages.
+      - id: check-license
+        name: Check License File
+        entry: >-
+          bash -c 'if [ ! -f LICENSE ] && [ ! -f LICENSE-APACHE ] && [ ! -f LICENSE-MIT ];
+          then echo "Error: No license file (LICENSE, LICENSE-APACHE, LICENSE-MIT) found in repository root!";
+          exit 1; fi'
+        language: system
+        always_run: true
+        pass_filenames: false
+
+      - id: lint
+        name: just lint
+        entry: just lint
+        language: system
+        always_run: true
+        pass_filenames: false
+
+      # The commit message is published with the commit.
+      - id: public-hygiene-commit-message
+        name: public-tree hygiene of the commit message
+        entry: scripts/check-public-hygiene.sh --message-file
+        language: system
+        stages: [commit-msg]

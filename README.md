@@ -27,10 +27,17 @@ them:
   running the [ngx-isonim](https://github.com/metacraft-labs/ngx-isonim)
   module, and blocking code such as command-line tools and migration scripts.
 
+## Documentation
+
+- [User guide](docs/users/README.md): what the library provides and what it
+  needs.
+- [Contributor guide](docs/contributors/README.md): building, testing and the
+  checks a change must pass.
+
 ## Contributing
 
-Agents and contributors working in this repository start with
-[AGENTS.md](AGENTS.md).
+Contributors start with the [contributor guide](docs/contributors/README.md),
+and agents with [AGENTS.md](AGENTS.md).
 
 ## Licence
 

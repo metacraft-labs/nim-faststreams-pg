@@ -3,8 +3,9 @@
 nim-faststreams-pg is a non-blocking PostgreSQL client library for Nim: libpq
 pipelines, connection pools, deadlines and cancellation, and faststreams
 buffering and output, with adapters for `std/asyncdispatch`, chronos, nginx
-worker processes and blocking code. It is in early development, and the
-repository holds no code yet.
+worker processes and blocking code. It is in early development: the
+repository holds its build, its test harness and its documentation, and no
+library code yet.
 
 ## This repository is public
 
@@ -19,14 +20,77 @@ messages, issues and pull requests.
 - Use generic schemas in test fixtures, never a product's.
 - Every dependency must carry a licence compatible with Apache-2.0. Check the
   licence before you add a dependency.
+- `just lint` runs `scripts/check-public-hygiene.sh`, which refuses the
+  common shapes of such references (planning identifiers, project-management
+  repositories, repositories missing from its allow-list of public ones,
+  paths from your machine). It cannot know every private name: passing it is
+  necessary, not sufficient.
+
+## Building, testing, linting
+
+Work inside the dev shell: `nix develop`, or direnv (`.envrc` is
+`use flake`). It provides Nim 2.2.4, libpq 17, PostgreSQL 16 and 17,
+PgBouncer 1.25, nginx, OpenSSL and every linter. The first `nix develop` on a
+machine builds the Nim compiler, which takes about five minutes.
+
+| Command               | What it does                                                       |
+| --------------------- | ------------------------------------------------------------------ |
+| `just build`          | Compiles every test program (`tests/t_*.nim`) into `build/tests/`. |
+| `just test`           | Builds, then runs every test program; each starts its own servers. |
+| `just test-one NAME`  | Builds and runs one test program: `just test-one t_harness_smoke`. |
+| `just lint`           | Runs every check CI runs, and changes nothing.                     |
+| `just fmt`            | Formats the Nim, Nix, Markdown, YAML and JSON files.               |
+| `nix build .#default` | Builds the source package consumers use.                           |
+
+`just lint` covers Nim (`nim check` and nimpretty), the licence statements,
+public-tree hygiene, Nix, shell scripts, workflows, Markdown/YAML/JSON and
+`.editorconfig`; `docs/contributors/README.md` lists each check.
+
+Install the commit hooks once per clone: `prek install --install-hooks`.
+They run `just lint` and check commit messages for private references.
+
+## Tests
+
+- The complete suite (`just test`) takes about 20 seconds on a clean
+  checkout and about 10 once compiled; the three test programs themselves
+  run in about 3 seconds, and the rest is compiling them. It is quick enough
+  to run in full before every push. While working on one test, use
+  `just test-one NAME`.
+- Tests run through `just test` (not `repro test` or `ct test`), and their
+  output is also kept in `test-logs/`.
+- Tests run against real PostgreSQL 16 and 17 servers and real PgBouncer
+  instances, which the harness (`tests/harness.nim`) starts for each test
+  program and stops at its end. Do not write an in-process fake of libpq, of
+  PostgreSQL or of the wire protocol. How the harness works, and the
+  variables it reads, is in `docs/contributors/test-harness.md`.
+- The harness keeps each run's servers, sockets and logs under `TMPDIR`
+  (`/tmp` when unset); point it at a short directory of your own if you need
+  to, since a Unix socket path must stay under about 100 characters.
+  `FASTSTREAMS_PG_TEST_KEEP=1` keeps a run's files for inspection.
+- Every test file opens with a header comment that describes its scenarios,
+  its set-up and its assertions, including what keeps them from passing
+  vacuously.
+- A test that stands something in for a real component, such as a server that
+  never answers or a relay that stops forwarding, says why in its header
+  comment.
+- Assert a timing bound only on a quiet host, and report it as not measured
+  otherwise. Never loosen a bound to make a test pass.
+
+## Layout
+
+`tests/` holds the test programs (`t_*.nim`) and the harness;
+`scripts/` the licence and public-hygiene checks; `docs/users/` and
+`docs/contributors/` the documentation, the latter with a full map of the
+repository. Library code will live in `src/`.
 
 ## Branches
 
 - `dev` is the mainline. Changes reach it only through pull requests, which
   land as merge commits: never squash or rebase a pull request into `dev`.
 - Agent work lands on `agents`, by fast-forward push. No CI runs on `agents`,
-  so run the build, the tests and the linters locally before you push.
-  `agents` reaches `dev` through a promotion pull request.
+  so run `just lint` and `just test` locally before you push. `agents`
+  reaches `dev` through a promotion pull request, which runs CI
+  (`.github/workflows/ci.yml`).
 - `stable` is the GitHub default branch and is reserved for releases: never
   push to it. Never create a `main` or `master` branch.
 
@@ -40,21 +104,8 @@ messages, issues and pull requests.
 - Add no assistant-attribution metadata: no `Co-authored-by:` trailer that
   names an AI assistant or a bot, and no "Generated with" line.
 
-## Tests
-
-- Tests run against real PostgreSQL servers and a real PgBouncer, which the
-  test suite starts for each run. Do not write an in-process fake of libpq, of
-  PostgreSQL or of the wire protocol.
-- A test that stands something in for a real component, such as a server that
-  never answers or a relay that stops forwarding, says why in its header
-  comment.
-- Assert a timing bound only on a quiet host, and report it as not measured
-  otherwise. Never loosen a bound to make a test pass.
-- The change that adds the build and the test suite also extends this file:
-  the commands that build, test, lint and format, how long the complete suite
-  takes, and which focused targets to run while developing.
-
 ## Agent instruction files
 
 Name agent instruction files `AGENTS.md`. Do not add a `CLAUDE.md`: when both
-exist, Claude Code reads only `CLAUDE.md`.
+exist, Claude Code reads only `CLAUDE.md`. `.github/copilot-instructions.md`
+and `.agents/AGENTS.md` are symbolic links to this file.

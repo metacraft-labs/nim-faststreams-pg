@@ -1,0 +1,190 @@
+name: CI
+
+# The linters, the test suite and the Nix package build, on pull requests
+# into the mainline (`dev`) and the release branch (`stable`), and on pushes
+# to them. Nothing runs on `agents`: work lands there only after the same
+# checks pass on the contributor's machine (`just lint`, `just test`), and it
+# reaches `dev` through a pull request, which runs this workflow.
+#
+# Every job runs a `just` recipe inside the repository's dev shell
+# (`setup-dev-env` with the `nix` flavor makes `dev-exec` mean
+# `nix develop --command`), so `nix develop -c just test` reproduces a job
+# locally.
+#
+# Runners: the self-hosted fleet, selected by capability labels; none of the
+# jobs needs more than the base set for its OS and architecture.
+# - test and nix-build run on the three legs that provide Nix: Linux x64,
+#   Linux arm64 and macOS arm64.
+# - lint runs on Linux x64 only: it reads the tree and its result does not
+#   depend on the platform.
+# - Windows is not covered: the library does not support Windows yet, and
+#   the test suite needs the PostgreSQL and PgBouncer servers of the Nix dev
+#   shell, which Windows runners do not provide.
+
+on:
+  push:
+    branches: [dev, stable]
+  pull_request:
+    branches: [dev, stable]
+
+# A new push to a pull request cancels the run it supersedes; every other
+# event gets a group of its own and is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint (self-hosted-linux-x64)
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fails when the branch filters above stop naming the mainline.
+      - uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ github.token }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+
+      - name: just lint
+        # `shell: bash` runs the step with `-eo pipefail`, so a failing
+        # `just lint` fails the step even though `tee` succeeds.
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          dev-exec just lint 2>&1 | tee test-logs/lint-output.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-logs-self-hosted-linux-x64
+          path: test-logs/
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Mirror logs to S3 (non-blocking)
+        if: always()
+        continue-on-error: true
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        with:
+          path: test-logs/
+          prefix: lint-logs/${{ github.run_id }}/${{ github.run_attempt }}/${{ github.job }}
+          endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
+          region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
+          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  test:
+    name: test (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - [self-hosted, linux, arm64]
+          - [self-hosted, macos, arm64]
+    runs-on: ${{ matrix.runner }}
+    # The suite takes well under a minute once the dev shell is built; the
+    # margin covers building the dev shell's Nim compiler on a cold store.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ github.token }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+
+      - name: just test
+        # Starts real PostgreSQL 16 and 17 servers and PgBouncer for each
+        # test program, and stops them at its end.
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          dev-exec just test 2>&1 | tee test-logs/test-output.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ join(matrix.runner, '-') }}
+          path: test-logs/
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Mirror logs to S3 (non-blocking)
+        if: always()
+        continue-on-error: true
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        with:
+          path: test-logs/
+          prefix: test-logs/${{ github.run_id }}/${{ github.run_attempt }}/${{ github.job }}-${{ strategy.job-index }}
+          endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
+          region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
+          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  nix-build:
+    name: nix-build (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - [self-hosted, linux, arm64]
+          - [self-hosted, macos, arm64]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ github.token }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+
+      - name: nix build .#default
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          nix build .#default --print-build-logs 2>&1 | tee test-logs/nix-build.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nix-build-logs-${{ join(matrix.runner, '-') }}
+          path: test-logs/
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Mirror logs to S3 (non-blocking)
+        if: always()
+        continue-on-error: true
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        with:
+          path: test-logs/
+          prefix: nix-build-logs/${{ github.run_id }}/${{ github.run_attempt }}/${{ github.job }}-${{ strategy.job-index }}
+          endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
+          bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
+          region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
+          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
