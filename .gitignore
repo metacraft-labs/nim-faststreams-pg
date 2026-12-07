@@ -1,0 +1,21 @@
+# Nim build output
+nimcache/
+.nimcache/
+nimblecache/
+*.exe
+build/
+
+# Logs written by test runs
+test-logs/
+
+# Nix build results and the direnv cache
+result
+result-*
+.direnv/
+
+# Reprobuild's per-checkout state
+.repro/
+
+# Editor and operating-system files
+*.swp
+.DS_Store
