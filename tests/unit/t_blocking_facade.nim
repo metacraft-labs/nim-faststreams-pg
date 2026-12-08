@@ -101,7 +101,6 @@ proc quietWindow(): LagMeter =
   result = startLagMeter()
   waitFor sleepAsync(300)
   result.stop()
-  waitFor sleepAsync(30) # the tick in flight fires here, not later
 
 proc notifyLater(target: string) {.thread.} =
   ## On a thread of its own, with a connection of its own: sends a

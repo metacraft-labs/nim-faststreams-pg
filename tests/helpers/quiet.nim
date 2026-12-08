@@ -14,9 +14,20 @@
 ## pressure, a slow virtual machine). A window is quiet when no tick came
 ## more than `maxLateMs` late.
 ##
+## A window ends when the meter stops (`stop`). The tick the meter has in
+## flight then fires later, perhaps much later, while something else runs,
+## and its lateness belongs to that, not to the window: a stopped meter
+## drops it. (tests/t_quiet_meter.nim shows it, and that the fault
+## `FASTSTREAMS_PG_TEST_QUIET=record_after_stop`, which records it, is
+## caught.)
+##
 ## Stand-ins: none; the meter observes the real loop.
 
-import std/[asyncdispatch, monotimes, strutils, times]
+import std/[asyncdispatch, monotimes, os, strutils, times]
+
+const quietSwitch* = "FASTSTREAMS_PG_TEST_QUIET"
+  ## The helper's own test switch: `record_after_stop` records the tick in
+  ## flight when the meter stopped, as the meter once did.
 
 type LagMeter* = ref object
   periodMs: int
@@ -28,6 +39,8 @@ proc tick(m: LagMeter) {.async.} =
   while m.running:
     let due = getMonoTime() + initDuration(milliseconds = m.periodMs)
     await sleepAsync(m.periodMs)
+    if not m.running and getEnv(quietSwitch) != "record_after_stop":
+      break # stopped while this tick was in flight (module header)
     let late = float((getMonoTime() - due).inMicroseconds) / 1000.0
     m.maxLateMs = max(m.maxLateMs, late)
     inc m.ticks

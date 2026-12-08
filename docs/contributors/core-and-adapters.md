@@ -112,8 +112,9 @@ adapter's. Each records its owner when it is created, and its binding
 adapter calls `checkUse` with its own name first in each of its operations,
 before it reaches libpq or its loop: it checks the owner (`checkOwner`) and
 the adapter (`checkAdapter`). The core's own operations that touch libpq
-(`close`, `transactionStatus`, `backendPid`, a pool's `close` and
-`withhold`) check the owner too; being the same procedures through every
+(`close`, `transactionStatus`, `backendPid` and a pool's `close`) check the
+owner too, and so does a pool's `withhold`, which does not touch libpq but
+changes what the pool serves. Being the same procedures through every
 adapter's module, they serve any adapter's connections and pools. Anywhere
 else they raise `PgUsageError`.
 
@@ -202,8 +203,10 @@ drives an adapter through a `ConformanceAdapter`, one procedure per
 operation, which runs the adapter's operation to its end. An adapter joins
 the suite with a module that builds one (like `adapter_asyncdispatch.nim`)
 and an entry in `adapters` (`t_conformance.nim`). The program prints how
-many cases each adapter ran, and fails when one ran fewer than the suite
-holds. Beside it, `t_adapter_isolation.nim` shows that a connection or a
+many cases each adapter ran, and fails unless each ran, case by case, the
+counts pinned for the matrix (`pinnedRuns`): written down rather than
+computed from the cases' own filters, so that a filter narrowed by mistake
+fails the check instead of shrinking what it expects. Beside it, `t_adapter_isolation.nim` shows that a connection or a
 pool reached through another adapter's module is refused.
 
 ## Choosing an adapter

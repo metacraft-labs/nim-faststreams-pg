@@ -17,10 +17,12 @@
 ## listens on, for a connection that cannot be made.
 ##
 ## Vacuity guard: the program prints how many cases each adapter ran, and
-## fails when an adapter ran fewer than the suite holds for the matrix
-## (`expectedCases`), or when a case of the suite, or a target of the
-## matrix, ran nothing on it: so neither an empty matrix nor a case that
-## applies nowhere can pass.
+## fails unless each adapter ran exactly the counts pinned below
+## (`pinnedRuns`): each case on as many targets as its pin says, 75 in all,
+## and every target of the matrix ran something. The pins are written down,
+## not computed from the cases' own filters, so a filter narrowed by mistake
+## fails the guard instead of shrinking what it expects; and neither an
+## empty matrix nor a case that applies nowhere can pass.
 ##
 ## Falsifying mutations, each run by this program in a child process:
 ## - `FASTSTREAMS_PG_TEST_PREPARE=per_use` (a statement prepared again at
@@ -36,6 +38,11 @@
 ##   fails on every target that names statements and passes on
 ##   `txUnnamed`'s, while the failing statement case and the vacuity guard
 ##   pass.
+## - `FASTSTREAMS_PG_TEST_CONFORMANCE_NARROW` naming the batch case (its
+##   filter narrowed, as by mistake, to leave out PostgreSQL 16): the
+##   vacuity guard fails for every adapter, although each ran every case the
+##   narrowed filters select, while the batch case still passes on
+##   PostgreSQL 17.
 ##
 ## Stand-ins: none. Real PostgreSQL 16 and 17 servers and real PgBouncer
 ## instances; the unreachable target is a port nothing listens on. The
@@ -60,6 +67,36 @@ const
   majors = [16, 17]
   schema = "CREATE TABLE conformance_items (id bigserial PRIMARY KEY, " &
            "tag text NOT NULL, qty int4 NOT NULL)"
+
+const
+  pinnedRuns = {
+    "batches:": 8, "owned results:": 8,
+    "borrowed rows: each row's exact bytes": 8,
+    "borrowed rows: views": 8, "errors: a failing statement": 8,
+    "errors: a Parse the server refuses": 8,
+    "errors: a closed connection": 8,
+    "errors: a server that cannot be reached": 1,
+    "profiles: the self-test passes": 8,
+    "profiles: a profile its pooler cannot serve": 2,
+    "LISTEN: notifications arrive": 2, "LISTEN: refused": 6}
+    ## How many targets of the matrix (`plannedMatrix`) each case runs on,
+    ## by the beginning of its name: the eight servers (four on each of
+    ## PostgreSQL 16 and 17), the two negative controls, the port nothing
+    ## listens on, and for LISTEN the two sessions and the six transaction
+    ## profiles. Written down, so that a case's filter narrowed by mistake
+    ## fails the vacuity guard (module header).
+  casesPerAdapter = 75 ## the sum of `pinnedRuns`
+
+static:
+  var sum = 0
+  for (_, n) in pinnedRuns: sum += n
+  doAssert sum == casesPerAdapter
+
+proc pinned(c: Case): int =
+  ## The pinned count of `c`; 0 for a case nothing pins, which fails the
+  ## guard, so that a new case is pinned too.
+  for (prefix, n) in pinnedRuns:
+    if c.name.startsWith(prefix): return n
 
 proc adapters(): seq[ConformanceAdapter] =
   ## Every adapter of the library, as the suite drives it.
@@ -117,17 +154,19 @@ try:
     discard setUp.exec(su, schema)
     su.close()
   let targets = targetsOf(plannedMatrix(), h, pickPort())
-  let expected = expectedCases(targets)
+  let filtered = byTheirFilters(targets)
   for a in adapters():
     let run = a.runSuite(targets, skip = getEnv(skipVar))
     echo "conformance: adapter ", a.name, " ran ", run.ran, " of the ",
-         expected, " cases the suite holds"
+         casesPerAdapter, " cases pinned for the matrix (", filtered,
+         " by the cases' own filters)"
     suite "test_conformance_suite_on_every_adapter: vacuity":
       test vacuityTest(a):
-        check run.ran == expected
+        check run.ran == casesPerAdapter
         for c in cases:
           checkpoint "the case " & c.name
-          check run.perCase[c.name] > 0
+          check c.pinned > 0
+          check run.perCase[c.name] == c.pinned
         for t in targets:
           checkpoint "the target " & t.label
           check run.perTarget[t.label] > 0
@@ -175,7 +214,11 @@ if not isChild():
           mustFail: names(named, refusedParse),
           mustPass: names(unnamed, refusedParse) &
                     names(servers, failedStatement) &
-                    adapters().mapIt(vacuityTest(it)))]
+                    adapters().mapIt(vacuityTest(it))),
+    Fault(env: @[(narrowVar, batch.name)],
+          mustFail: adapters().mapIt(vacuityTest(it)),
+          mustPass: names(planned.filterIt(it.kind == tkServer and
+                                           it.major == 17), batch))]
 
   for fault in faultRuns:
     var label = ""

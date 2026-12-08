@@ -52,12 +52,13 @@ They run `just lint` and check commit messages for private references.
 
 ## Tests
 
-- The complete suite (`just test`) took about three and a half minutes on a
+- The complete suite (`just test`) took about seven and a half minutes on a
   clean checkout of a busy host when last measured, most of it compiling; the
-  thirteen test programs themselves ran in about 65 seconds, 11 of which are
-  the real timeouts of `t_offloop_connect_timeout`. It is quick enough to run
-  in full before every push. While working on one test, use
-  `just test-one NAME`.
+  nineteen test programs themselves ran in about four and a half minutes,
+  which include the build matrix's own compiles (`t_adapter_matrix`, about
+  90 seconds) and 11 seconds of real timeouts in
+  `t_offloop_connect_timeout`. It is quick enough to run in full before
+  every push. While working on one test, use `just test-one NAME`.
 - Tests run through `just test` (not `repro test` or `ct test`), and their
   output is also kept in `test-logs/`. Its summary names every failed program
   and every skipped test (a timing bound NOT MEASURED on a busy host is a

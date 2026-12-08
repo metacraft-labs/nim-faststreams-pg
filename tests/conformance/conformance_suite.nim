@@ -14,7 +14,9 @@
 ## A case runs on each target it applies to and returns what it found wrong
 ## (`Failures`); the runner (`runSuite`) runs each as a test of its own,
 ## named after the adapter, the target and the case, and counts the cases it
-## ran, which `expectedCases` says how many there are.
+## ran. How many it must run is pinned by the program that runs the suite
+## (t_conformance.nim), not computed from the cases' own filters, which a
+## mistake can narrow (`appliesTo`).
 ##
 ## The cases:
 ## * BATCHES: a transaction's statements in one batch, in order, with their
@@ -39,7 +41,7 @@
 ##   and during a batch; on a transaction profile, LISTEN is refused before
 ##   anything is sent (0A000).
 
-import std/[options, sequtils, strutils, tables, unittest]
+import std/[options, os, sequtils, strutils, tables, unittest]
 import faststreams_pg/core/surface
 
 type
@@ -404,11 +406,24 @@ proc caseOnTarget*(t: Target; c: Case): string =
 proc testName*(a: ConformanceAdapter; t: Target; c: Case): string =
   a.name & ": " & caseOnTarget(t, c)
 
-proc expectedCases*(targets: seq[Target]): int =
-  ## How many cases the suite holds for `targets`.
+const narrowVar* = "FASTSTREAMS_PG_TEST_CONFORMANCE_NARROW"
+  ## Names a case whose filter is narrowed, as by mistake, to leave out the
+  ## targets on PostgreSQL 16: the fault of the count's pin
+  ## (t_conformance.nim). Unset outside that fault's run.
+
+proc appliesTo*(c: Case; t: Target): bool =
+  ## Whether `c` runs on `t`: the case's own filter, which the fault
+  ## `narrowVar` narrows.
+  if not c.applies(t): return false
+  not (getEnv(narrowVar) == c.name and t.label.startsWith("PostgreSQL 16"))
+
+proc byTheirFilters*(targets: seq[Target]): int =
+  ## How many cases the cases' own filters say run on `targets`: what a
+  ## count computed from them expects, which narrowing a filter shrinks
+  ## with the runs (t_conformance.nim prints it beside the pinned count).
   for t in targets:
     for c in cases:
-      if c.applies(t): inc result
+      if c.appliesTo(t): inc result
 
 type SuiteRun* = object
   ## What `runSuite` ran on one adapter.
@@ -426,7 +441,7 @@ proc runSuite*(a: ConformanceAdapter; targets: seq[Target];
     suite "test_conformance_suite_on_every_adapter: " & a.name & ", " &
         t.label:
       for c in cases:
-        if not c.applies(t): continue
+        if not c.appliesTo(t): continue
         if caseOnTarget(t, c) == skip: continue
         let name = testName(a, t, c)
         test name:

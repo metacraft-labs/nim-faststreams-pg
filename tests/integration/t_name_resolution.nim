@@ -149,25 +149,19 @@ proc openedByPool(conninfo: string): Opened =
   finally:
     p.close()
 
-proc settle(m: LagMeter) =
-  ## Stops `m` and lets the tick it has in flight fire now, so that it is
-  ## not measured during whatever the test does next.
-  m.stop()
-  waitFor sleepAsync(30)
-
 proc lateness(conninfo: string): LagMeter =
   ## How late the loop's own timer ran while `conninfo` opened under the
   ## stand-in delay.
   result = startLagMeter()
   withEnv({handshakeDelaySwitch: $HandshakeDelayMs}):
     discard connectAndAsk(conninfo)
-  result.settle()
+  result.stop()
 
 proc quietWindow(): LagMeter =
   ## The loop's timer over 300 ms of nothing else.
   result = startLagMeter()
   waitFor sleepAsync(300)
-  result.settle()
+  result.stop()
 
 const
   nameOffLoop = "host=localhost opens on a helper thread, and answers"
