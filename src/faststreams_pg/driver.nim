@@ -55,6 +55,18 @@
 ## with its first statements costs a single round trip. Once a statement
 ## fails, the server ignores the rest of its batch, which libpq reports as
 ## `PGRES_PIPELINE_ABORTED`, so nothing after a failed statement runs.
+## A named statement (see PROFILES) that the connection has not prepared yet
+## is prepared in the batch that first uses it, right before that use, and
+## only once: a later use, in the same batch or another, only binds and
+## executes it. A second Parse of a name the connection has prepared would
+## fail (42P05; named statements must be closed before they are defined
+## again, https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY),
+## and through PgBouncer it ends the client's connection. So the connection
+## keeps the set of statements it has prepared exact: a statement counts
+## once the server has run its Parse, and a Parse the server refused or
+## skipped leaves nothing behind. Under `txPrepared` such a Parse also
+## retires the connection (`retire`), since PgBouncer records the name all
+## the same.
 ##
 ## PROFILES. Each connection has one, fixed: the statement mode, chosen by
 ## whatever stands between the connection and PostgreSQL.
@@ -683,27 +695,50 @@ proc item*(sql: string; params: openArray[PgParam] = []): BatchItem =
 proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
     Outcome]] {.async.} =
   result = newSeq[Outcome](items.len)
+  # The commands, queued in order, and `c.prepared` updated as each one is
+  # queued, as though the server will run them all: while the batch is being
+  # built, the set says what the server will have prepared at that point of
+  # the batch. A statement prepared earlier in the batch is therefore only
+  # bound and executed when the batch uses it again (module header,
+  # BATCHES). Once the outcomes are in, whatever the server did not run is
+  # undone (below).
   var commands: seq[Command] = @[]
-  var newlyPrepared: seq[(int, string)] = @[]       # (index into commands, name)
+  when defined(faststreamsPgTestSwitches):
+    # The faults of test_batch_prepares_a_statement_once
+    # (private/test_switches.nim).
+    let fault = switchValue(prepareSwitch)
+    var preparedHere: seq[string] = @[] # the names this batch prepares
   for i, it in items:
     var stmt = it.stmt
     if c.profile == txUnnamed: stmt.name = ""
-    if stmt.name.len > 0 and not c.prepared.hasKey(stmt.name):
-      if c.prepared.len >= c.preparedLimit:
-        # The session's cache is full: drop its least recently used statement.
-        var oldest = ""
-        for k in c.prepared.keys:
-          oldest = k
-          break
-        c.prepared.del(oldest)
-        commands.add Command(kind: ckDeallocate, stmt: Statement(name: oldest),
-            resultIndex: -1)
-      newlyPrepared.add (commands.len, stmt.name)
-      commands.add Command(kind: ckPrepare, stmt: stmt, resultIndex: -1)
-    elif stmt.name.len > 0:
-      # Already prepared: mark it as the most recently used.
-      c.prepared.del(stmt.name)
-      c.prepared[stmt.name] = true
+    if stmt.name.len > 0:
+      var known = c.prepared.hasKey(stmt.name)
+      when defined(faststreamsPgTestSwitches):
+        # The fault `per_use`: a statement this batch prepared already is
+        # prepared again.
+        if fault == "per_use" and stmt.name in preparedHere: known = false
+      if known:
+        # Prepared before this batch, or earlier in it: mark it as the most
+        # recently used.
+        c.prepared.del(stmt.name)
+        c.prepared[stmt.name] = true
+      else:
+        if c.prepared.len >= c.preparedLimit:
+          # The session's cache is full: drop its least recently used
+          # statement. One this batch used already has run by the time the
+          # server reaches the DEALLOCATE, and a later use prepares it again.
+          var oldest = ""
+          for k in c.prepared.keys:
+            oldest = k
+            break
+          c.prepared.del(oldest)
+          let evicted = Statement(name: oldest)
+          commands.add Command(kind: ckDeallocate, stmt: evicted,
+              resultIndex: -1)
+        c.prepared[stmt.name] = true
+        commands.add Command(kind: ckPrepare, stmt: stmt, resultIndex: -1)
+        when defined(faststreamsPgTestSwitches):
+          preparedHere.add stmt.name
     commands.add Command(kind: ckQuery, stmt: stmt, params: it.params,
         onRow: it.onRow, resultIndex: i)
   for cmd in commands:
@@ -712,7 +747,7 @@ proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
   if PQpipelineSync(c.conn) != 1:
     raise c.lost("queueing the sync failed")
   await c.flushAll()
-  var prepareOk = newSeq[bool](commands.len)
+  var succeeded = newSeq[bool](commands.len) # the server ran the command, without an error
   var firstError = ""
   for ci, cmd in commands:
     # This command's results, until libpq returns NULL.
@@ -783,7 +818,7 @@ proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
       else:
         PQclear(res)
         raise c.lost("unexpected result status " & $st)
-    prepareOk[ci] = outcome.ok
+    succeeded[ci] = outcome.ok
     if cmd.resultIndex >= 0:
       result[cmd.resultIndex] = outcome
   # The batch ends with the result of its Sync.
@@ -794,17 +829,39 @@ proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
     PQclear(res)
     if st == PGRES_PIPELINE_SYNC: break
     raise c.lost("unexpected result before the sync: " & $st)
-  for (ci, name) in newlyPrepared:
-    if prepareOk[ci]: c.prepared[name] = true
-    elif c.profile == txPrepared:
-      # PgBouncer records a client's statement name as soon as it sees the
-      # Parse, whether the server then executed it or not: the Parse may
-      # have been skipped because something earlier in the batch failed, or
-      # may have failed itself. The library cannot tell which, and a second
-      # Parse with that name makes PgBouncer disconnect the client ("prepared
-      # statement name is already in use"), so the connection is retired and
-      # the pool closes it when it is released.
-      c.retire = true
+  # The server ran the commands in order up to the first that failed, and
+  # skipped every command after it up to the Sync
+  # (https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-PIPELINING).
+  # A command that failed or was skipped changed nothing, so its change to
+  # `c.prepared` is undone, newest first, which leaves the set holding
+  # exactly the statements the server has prepared. A statement prepared
+  # before the failure stays: a prepared statement lasts as long as the
+  # session (https://www.postgresql.org/docs/17/sql-prepare.html), and the
+  # rollback of the batch's transaction does not take it away.
+  for ci in countdown(commands.high, 0):
+    if succeeded[ci]: continue
+    let cmd = commands[ci]
+    case cmd.kind
+    of ckPrepare:
+      c.prepared.del(cmd.stmt.name)
+      if c.profile == txPrepared:
+        # PgBouncer records a client's statement name as soon as it sees the
+        # Parse, whether the server then executed it or not: the Parse may
+        # have been skipped because something earlier in the batch failed,
+        # or may have failed itself. The library cannot tell which, and a
+        # second Parse with that name makes PgBouncer disconnect the client
+        # ("prepared statement name is already in use"), so the connection
+        # is retired and the pool closes it when it is released.
+        c.retire = true
+    of ckDeallocate:
+      when defined(faststreamsPgTestSwitches):
+        # The fault `evict_early`: an evicted statement is forgotten even
+        # when the server did not run its DEALLOCATE.
+        if fault == "evict_early": continue
+      # The server still holds the statement, now the most recently used.
+      c.prepared[cmd.stmt.name] = true
+    of ckQuery:
+      discard
   c.dispatchNotifications()
 
 proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
@@ -813,7 +870,9 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
   ## in its outcome; `PgDriverError` is raised only when the connection itself
-  ## fails.
+  ## fails. A named statement the connection has not prepared yet is
+  ## prepared once, before its first use, however often the batch uses it
+  ## (module header, BATCHES).
   if c.conn.isNil or c.broken:
     raise driverError("the connection is closed", "08003")
   if c.busy:

@@ -14,7 +14,9 @@
 ## the catalog (an `items` and an `item_events` table; nine statements that
 ## insert, read, update, join, aggregate and delete) runs through the pool on
 ## three connections at once, each statement in transactions of its own and
-## inside an explicit transaction, with every result checked.
+## inside an explicit transaction, with every result checked. One batch logs
+## two events with the same statement, which in a connection's first round
+## the connection has not prepared yet.
 ##
 ## Vacuity guard: each profile's statement mode is observed. `txPrepared`
 ## clients hold named statements; the server connections behind
@@ -32,13 +34,61 @@
 ## transaction pool, and `txPrepared` against a PgBouncer in session pooling
 ## (the second transaction cannot move).
 ##
+## test_batch_prepares_a_statement_once: a batch prepares a named statement
+## that its connection has not prepared yet once, before the statement's
+## first use, and the connection's record of what it has prepared stays
+## exact whatever fails in a batch (src/faststreams_pg/driver.nim, BATCHES).
+## On PostgreSQL 16 and 17, directly (`session`) and through PgBouncer with
+## `max_prepared_statements = 256` (`txPrepared`), each case on connections
+## of its own:
+## 1. one batch uses a new statement twice, and both uses run with their own
+##    results. A second Parse of the name would fail with 42P05 directly, and
+##    through PgBouncer it would end the connection ("prepared statement name
+##    is already in use");
+## 2. a statement fails after a new statement's two uses: the new statement
+##    stays prepared, although the batch's transaction was rolled back, so
+##    the next batch that uses it only binds and executes it;
+## 3. a statement fails before a new statement's two uses: the server skipped
+##    their Parse, so the statement is not taken for prepared, and the next
+##    batch that uses it twice prepares it once. Directly, that batch runs on
+##    the same connection. Through PgBouncer, which recorded the name when it
+##    saw the skipped Parse, the connection is retired; the pool closes it on
+##    release, and the batch runs on its replacement;
+## 4. `session` only, the cache of 256 statements: one batch fills it; two
+##    new statements in one batch evict the two least recently used; a new
+##    statement after a failing one is skipped, and so is the DEALLOCATE that
+##    made room for it, so the statement that DEALLOCATE named stays prepared
+##    and the next batch only binds it; the skipped statement then takes its
+##    place.
+## Directly, after each batch the connection's record equals the server's
+## own list of the session's prepared statements (`pg_prepared_statements`,
+## read with an unnamed statement, which adds none), and case 4 checks that
+## the record never grows past 256.
+##
+## Vacuity guards: each new statement is absent from the connection's record
+## (and, directly, from the server's list) before its first batch; each
+## failing statement fails with its own error (division by zero, 22012) and
+## the statements after it are reported aborted; case 4 sees the cache full,
+## and the two least recently used statements gone from the server.
+##
+## Falsifying mutations, each run in a child process
+## (src/faststreams_pg/private/test_switches.nim,
+## `FASTSTREAMS_PG_TEST_PREPARE`): `per_use` (a statement prepared again at
+## each use in its batch) fails cases 1 to 3 on both profiles and the catalog
+## on every profile that names statements, while the self-tests, the catalog
+## of `txUnnamed` and case 4 still pass; `evict_early` (a statement the cache
+## evicts forgotten as soon as its DEALLOCATE is queued) fails case 4 while
+## case 1 still passes.
+##
 ## Stand-ins: none. Real PostgreSQL 16 and 17 servers and real PgBouncer
 ## instances, among them one in session pooling that this test asks the
 ## harness for.
 
-import std/[asyncdispatch, exitprocs, options, sequtils, strutils, unittest]
+import std/[algorithm, asyncdispatch, exitprocs, options, sequtils, strutils,
+            tables, unittest]
 import faststreams_pg/asyncdispatch
-import ../harness
+import faststreams_pg/private/test_switches
+import ../harness, ../helpers/faults
 
 const
   schema = [
@@ -48,6 +98,7 @@ const
       "REFERENCES items (id) ON DELETE CASCADE, kind text NOT NULL)"]
   connectionsAtOnce = 3
   roundsPerConnection = 3
+  majors = [16, 17]
 
 let
   insertItem = statement(
@@ -70,6 +121,14 @@ let
   preparedCount = statement(
     "SELECT count(*)::text FROM pg_prepared_statements")
   preparedNamesOnServer = statement("SELECT name FROM pg_prepared_statements")
+  # test_batch_prepares_a_statement_once: two named statements, new to each
+  # connection a case opens; a statement that fails when it runs, unnamed so
+  # that it adds nothing to the connection's record; and the server's list
+  # of the session's prepared statements, read with an unnamed statement too.
+  doubled = statement("SELECT $1::int4 * 2 AS doubled", [Int4Oid])
+  tripled = statement("SELECT $1::int4 * 3 AS tripled", [Int4Oid])
+  failing = Statement(sql: "SELECT 1 / 0")
+  sessionStatements = Statement(sql: "SELECT name FROM pg_prepared_statements")
 
 proc value(r: PgResult; row = 0; col = 0): string =
   if row < r.rows.len and col < r.rows[row].values.len:
@@ -94,17 +153,17 @@ proc oneRound(c: PgConnection; tag: string): Future[seq[string]] {.async.} =
                      renamed[0].result.rowsAffected == 1, renamed[0].message)
   let qty = await c.query(addQty, [param(id), param(4)])
   failures.checkThat("add to qty", qty.value == "7", qty.value)
-  # A batch of its own for each use: a batch that uses a named statement
-  # twice before the connection has prepared it queues two Parse messages
-  # for the name, and the second is refused (by PostgreSQL, 42P05, or by
-  # PgBouncer, which then drops the client).
-  for kind in ["created", "renamed"]:
-    let logged = await c.runBatch(@[item(logEvent, [param(id), param(kind)])])
-    failures.checkThat("log event " & kind, logged[0].ok and
-                       logged[0].result.rowsAffected == 1, logged[0].message)
+  # Both events in one batch: in the connection's first round, a statement
+  # the connection has not prepared yet, used twice.
+  let kinds = ["created", "renamed"]
+  let logged = await c.runBatch(@[item(logEvent, [param(id), param(kinds[0])]),
+                                  item(logEvent, [param(id), param(kinds[1])])])
+  for k, kind in kinds:
+    failures.checkThat("log event " & kind, logged[k].ok and
+                       logged[k].result.rowsAffected == 1, logged[k].message)
   let events = await c.query(eventsOf, [param(id)])
   failures.checkThat("events of the item", events.rows.mapIt(
-      it.values[0].get) == @["created", "renamed"], $events.rows.len)
+      it.values[0].get) == @kinds, $events.rows.len)
   let counted = await c.query(countNamed, [param("renamed-" & tag)])
   failures.checkThat("count by name", counted.value == "1", counted.value)
   let joined = await c.query(withEvents, [param(id)])
@@ -173,7 +232,58 @@ proc refusedAcquire(p: PgPool): Future[string] {.async.} =
   except PoolRefused as e:
     return e.msg
 
+proc describe(outs: seq[Outcome]): string =
+  ## Each outcome of a batch, for a failing check to print.
+  $outs.mapIt((if it.ok: "ok " & it.result.value else: it.sqlState & " " &
+      it.message))
+
+proc serverList(c: PgConnection): Future[seq[string]] {.async.} =
+  ## The names of the statements the session has prepared, as the server
+  ## lists them, sorted.
+  let r = await c.query(sessionStatements)
+  return r.rows.mapIt(it.values[0].get).sorted
+
+proc agrees(c: PgConnection): bool =
+  ## Whether the connection's record of its prepared statements is the
+  ## server's own list (a direct connection only); prints both otherwise.
+  let server = waitFor c.serverList()
+  let mine = c.preparedNames.sorted
+  if server != mine:
+    echo "    the server lists ", server.len, " statements, the connection ",
+      mine.len, "; only on the server: ", server.filterIt(it notin mine),
+      ", only in the record: ", mine.filterIt(it notin server)
+  server == mine
+
+proc cacheFiller(): seq[Statement] =
+  ## `SessionStatementCache` distinct statements, enough to fill a session's
+  ## cache.
+  for k in 1 .. SessionStatementCache:
+    result.add statement("SELECT " & $k & "::int4 AS k")
+
+proc newStatement(k: int): Statement =
+  ## A statement that none of `cacheFiller`'s is.
+  statement("SELECT " & $(1000 + k) & "::int4 AS fresh")
+
+# The tests' names, after the target's label ("PostgreSQL 16, session
+# directly: "), as the falsifying mutations below name them.
+const
+  selfTestPasses = "the self-test passes"
+  catalogRuns = "every catalog statement runs"
+  modeObserved = "the statement mode is observed"
+  case1 = "1. one batch uses a new statement twice, and both uses run"
+  case2 = "2. a failure after a new statement's uses leaves it prepared, and the next batch only binds it"
+  case3 = "3. a failure before a new statement's uses leaves it unprepared, and the next batch prepares it once"
+  case4 = "4. the cache of 256 stays exact when the server skips an eviction"
+
+proc directLabel(major: int): string = "PostgreSQL " & $major & ", session directly"
+
+proc bouncerLabel(major: int; instance: string; profile: PoolProfile): string =
+  "PostgreSQL " & $major & ", " & $profile & " through PgBouncer " & instance
+
+recordResultsIfChild()
+
 var cfg = defaultConfig()
+cfg.majors = @majors
 cfg.bouncers.add BouncerSpec(name: "session", maxPreparedStatements: 0,
                              poolMode: sessionPooling)
 var h = startHarness(cfg)
@@ -191,20 +301,20 @@ try:
     for (instance, profile) in [("tx256", txPrepared), ("tx2", txPrepared),
                                 ("tx0", txUnnamed)]:
       let target = h.target(h.bouncer(instance), database, tcp)
-      let label = pg & ", " & $profile & " through PgBouncer " & instance
+      let label = bouncerLabel(c.major, instance, profile)
       suite "test_profile_matrix_and_self_tests: " & label:
         let pool = newPgPool(label, target, profile, maxSize = 4)
-        test "the self-test passes":
+        test label & ": " & selfTestPasses:
           let reason = waitFor selfTest(target, profile)
           checkpoint reason
           check reason == ""
           waitFor pool.start()
           check pool.refused == ""
-        test "every catalog statement runs under " & $profile:
+        test label & ": " & catalogRuns:
           let failures = waitFor pool.runCatalog(label)
           checkpoint $failures
           check failures.len == 0
-        test "the statement mode is observed":
+        test label & ": " & modeObserved:
           let probe = waitFor pool.acquire()
           try:
             let names = probe.preparedNames.len
@@ -230,20 +340,20 @@ try:
 
     block:
       let target = h.target(c, tcp)
-      let label = pg & ", session directly"
+      let label = directLabel(c.major)
       suite "test_profile_matrix_and_self_tests: " & label:
         let pool = newPgPool(label, target, session, maxSize = 4)
-        test "the self-test passes":
+        test label & ": " & selfTestPasses:
           let reason = waitFor selfTest(target, session)
           checkpoint reason
           check reason == ""
           waitFor pool.start()
           check pool.refused == ""
-        test "every catalog statement runs under session":
+        test label & ": " & catalogRuns:
           let failures = waitFor pool.runCatalog(label)
           checkpoint $failures
           check failures.len == 0
-        test "the statement mode is observed":
+        test label & ": " & modeObserved:
           let probe = waitFor pool.acquire()
           try:
             let mine = probe.preparedNames
@@ -258,7 +368,7 @@ try:
         pool.close()
 
     suite "test_profile_matrix_and_self_tests: " & pg & ", negative controls":
-      test "txPrepared against max_prepared_statements = 0 fails at start":
+      test pg & ": txPrepared against max_prepared_statements = 0 fails at start":
         let target = h.target(h.bouncer("tx0"), database, tcp)
         let reason = waitFor selfTest(target, txPrepared)
         checkpoint reason
@@ -269,7 +379,7 @@ try:
         let refusal = waitFor pool.refusedAcquire()
         checkpoint refusal
         check "max_prepared_statements" in refusal
-      test "session against a transaction pool fails at start":
+      test pg & ": session against a transaction pool fails at start":
         let target = h.target(h.bouncer("tx256"), database, tcp)
         let reason = waitFor selfTest(target, session)
         checkpoint reason
@@ -280,7 +390,7 @@ try:
         let refusal = waitFor pool.refusedAcquire()
         checkpoint refusal
         check "transaction pool, not a session" in refusal
-      test "txPrepared against a session pool fails at start":
+      test pg & ": txPrepared against a session pool fails at start":
         let target = h.target(h.bouncer("session"), database, tcp)
         let reason = waitFor selfTest(target, txPrepared)
         checkpoint reason
@@ -291,5 +401,189 @@ try:
         let refusal = waitFor pool.refusedAcquire()
         checkpoint refusal
         check "could not be moved to another server connection" in refusal
+
+    for (label, target, profile) in [
+        (directLabel(c.major), h.target(c, tcp), session),
+        (bouncerLabel(c.major, "tx256", txPrepared),
+         h.target(h.bouncer("tx256"), database, tcp), txPrepared)]:
+      let direct = profile == session
+      suite "test_batch_prepares_a_statement_once: " & label:
+        test label & ": " & case1:
+          let conn = waitFor connectPg(target, profile)
+          try:
+            check doubled.name notin conn.preparedNames # vacuity: new to the connection
+            if direct: check doubled.name notin waitFor(conn.serverList())
+            let outs = waitFor conn.runBatch(@[item(doubled, [param(20)]),
+                                               item(doubled, [param(21)])])
+            checkpoint describe(outs)
+            check outs.len == 2 and outs.allIt(it.ok)
+            check outs[0].result.value == "40" and outs[1].result.value == "42"
+            check doubled.name in conn.preparedNames
+            check conn.isOpen and not conn.retire
+            if direct: check conn.agrees
+          finally:
+            conn.close()
+
+        test label & ": " & case2:
+          let conn = waitFor connectPg(target, profile)
+          try:
+            check doubled.name notin conn.preparedNames # vacuity: new to the connection
+            let outs = waitFor conn.runBatch(@[item(doubled, [param(1)]),
+                                               item(doubled, [param(2)]),
+                                               item(failing)])
+            checkpoint describe(outs)
+            check outs.len == 3 and outs[0].ok and outs[1].ok
+            check outs[0].result.value == "2" and outs[1].result.value == "4"
+            check not outs[2].ok and not outs[2].aborted and
+              outs[2].sqlState == "22012"
+            # Prepared before the failure, so prepared still.
+            check doubled.name in conn.preparedNames
+            if direct: check conn.agrees
+            let again = waitFor conn.runBatch(@[item(doubled, [param(3)])])
+            checkpoint describe(again)
+            check again[0].ok and again[0].result.value == "6"
+            check conn.isOpen and not conn.retire
+            if direct: check conn.agrees
+          finally:
+            conn.close()
+
+        test label & ": " & case3:
+          # A pool, which closes a retired connection when it is released
+          # and opens another for the next acquire.
+          let pool = newPgPool(label & ", case 3", target, profile, maxSize = 1)
+          waitFor pool.start()
+          let first = waitFor pool.acquire()
+          var firstReleased = false
+          try:
+            check tripled.name notin first.preparedNames # vacuity: new to the connection
+            let outs = waitFor first.runBatch(@[item(failing),
+                                                item(tripled, [param(1)]),
+                                                item(tripled, [param(2)])])
+            checkpoint describe(outs)
+            check outs.len == 3 and not outs[0].ok and not outs[0].aborted and
+              outs[0].sqlState == "22012"
+            check outs[1].aborted and outs[2].aborted
+            # Skipped, so not prepared.
+            check tripled.name notin first.preparedNames
+            var next = first
+            if direct:
+              check first.agrees
+              check not first.retire
+            else:
+              # PgBouncer recorded the name when it saw the skipped Parse,
+              # so another Parse of it would end the connection.
+              check first.retire
+              pool.release(first)
+              firstReleased = true
+              check not first.isOpen # closed on release
+              next = waitFor pool.acquire()
+              check next != first
+              check next.preparedNames.len == 0
+            try:
+              let again = waitFor next.runBatch(@[item(tripled, [param(3)]),
+                                                  item(tripled, [param(4)])])
+              checkpoint describe(again)
+              check again.len == 2 and again.allIt(it.ok)
+              check again[0].result.value == "9" and
+                again[1].result.value == "12"
+              check tripled.name in next.preparedNames
+              check next.isOpen and not next.retire
+              if direct: check next.agrees
+            finally:
+              if next != first: pool.release(next)
+          finally:
+            if not firstReleased: pool.release(first)
+            pool.close()
+
+        if direct:
+          test label & ": " & case4:
+            let conn = waitFor connectPg(target, session)
+            try:
+              let filled = cacheFiller()
+              let fill = waitFor conn.runBatch(filled.mapIt(item(it)))
+              check fill.allIt(it.ok)
+              # Vacuity: the cache is full.
+              check conn.preparedNames.len == SessionStatementCache
+              check conn.agrees
+              # Two new statements in one batch: the two least recently used
+              # make room.
+              let two = waitFor conn.runBatch(@[item(newStatement(1)),
+                                                item(newStatement(2))])
+              checkpoint describe(two)
+              check two.allIt(it.ok)
+              check conn.preparedNames.len == SessionStatementCache
+              check filled[0].name notin conn.preparedNames and
+                filled[1].name notin conn.preparedNames
+              check conn.agrees # and so they are gone from the server too
+              # A new statement after a failing one: its DEALLOCATE of the
+              # least recently used statement, filled[2], is skipped with it.
+              let skipped = waitFor conn.runBatch(@[item(failing),
+                                                    item(newStatement(3))])
+              checkpoint describe(skipped)
+              check skipped.len == 2 and skipped[0].sqlState == "22012" and
+                skipped[1].aborted
+              check filled[2].name in conn.preparedNames
+              check newStatement(3).name notin conn.preparedNames
+              check conn.preparedNames.len == SessionStatementCache
+              check conn.agrees
+              # Still prepared, so only bound: another Parse would fail with
+              # 42P05.
+              let kept = waitFor conn.runBatch(@[item(filled[2])])
+              checkpoint describe(kept)
+              check kept[0].ok and kept[0].result.value == "3"
+              let taken = waitFor conn.runBatch(@[item(newStatement(3))])
+              checkpoint describe(taken)
+              check taken[0].ok and taken[0].result.value == "1003"
+              check conn.preparedNames.len == SessionStatementCache
+              check conn.agrees
+            finally:
+              conn.close()
 finally:
   h.stop(printLogs = getProgramResult() != 0)
+
+if not isChild():
+  proc forBoth(names: openArray[string]): seq[string] =
+    ## `names` after the label of each target of
+    ## test_batch_prepares_a_statement_once, on each server.
+    for major in majors:
+      for label in [directLabel(major), bouncerLabel(major, "tx256", txPrepared)]:
+        for name in names: result.add label & ": " & name
+
+  proc catalogs(profiles: openArray[(string, PoolProfile)];
+                direct: bool): seq[string] =
+    ## The catalog tests of the matrix for `profiles` (PgBouncer instances)
+    ## and, with `direct`, of the session directly, on each server.
+    for major in majors:
+      for (instance, profile) in profiles:
+        result.add bouncerLabel(major, instance, profile) & ": " & catalogRuns
+      if direct: result.add directLabel(major) & ": " & catalogRuns
+
+  proc directOnly(name: string): seq[string] =
+    for major in majors: result.add directLabel(major) & ": " & name
+
+  type Fault = object
+    name: string
+    mustFail: seq[string] ## the tests the fault must break
+    mustPass: seq[string] ## tests that show the faulty run did run its cases
+
+  let named = catalogs([("tx256", txPrepared), ("tx2", txPrepared)], true)
+  let unnamed = catalogs([("tx0", txUnnamed)], false)
+  let faultRuns = [
+    Fault(name: "per_use", mustFail: forBoth([case1, case2, case3]) & named,
+          mustPass: directOnly(case4) & directOnly(selfTestPasses) & unnamed),
+    Fault(name: "evict_early", mustFail: directOnly(case4),
+          mustPass: forBoth([case1]))]
+
+  for fault in faultRuns:
+    suite "test_batch_prepares_a_statement_once: falsifying mutation " & fault.name:
+      let run = runChild({prepareSwitch: fault.name})
+      test "the run with FASTSTREAMS_PG_TEST_PREPARE=" & fault.name & " reported its tests":
+        checkpoint run.report
+        check run.results.len > 0
+      for name in fault.mustFail:
+        test "killed by " & fault.name & ": " & name:
+          check run.results.hasKey(name)
+          check not run.results.getOrDefault(name, true)
+      for name in fault.mustPass:
+        test "still passes under " & fault.name & ": " & name:
+          check run.results.getOrDefault(name, false)

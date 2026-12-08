@@ -17,6 +17,11 @@
 ##   an on-loop connect, the helper thread for an off-loop one. It stands in
 ##   for the CPU work libpq does there (SCRAM, TLS) at a size no host's noise
 ##   can hide.
+## - `FASTSTREAMS_PG_TEST_PREPARE` injects faults into how a batch prepares
+##   named statements (driver.nim): `per_use` prepares a statement again at
+##   each use in its batch, and `evict_early` forgets a statement the
+##   session's cache evicts as soon as its DEALLOCATE is queued, even when
+##   the server then skips the DEALLOCATE.
 ## - `FASTSTREAMS_PG_TEST_BORROWED=copy` hands a row callback a copy of the
 ##   row instead of a view into libpq's result (driver.nim).
 ## - `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout` gives an off-loop
@@ -30,6 +35,7 @@
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"
+  prepareSwitch* = "FASTSTREAMS_PG_TEST_PREPARE"
   borrowedSwitch* = "FASTSTREAMS_PG_TEST_BORROWED"
   offLoopSwitch* = "FASTSTREAMS_PG_TEST_OFFLOOP"
   reresolveSwitch* = "FASTSTREAMS_PG_TEST_RERESOLVE"
