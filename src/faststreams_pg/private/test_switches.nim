@@ -28,9 +28,11 @@
 ##   oldest first, instead of newest first.
 ## - `FASTSTREAMS_PG_TEST_BORROWED=copy` hands a row callback a copy of the
 ##   row instead of a view into libpq's result (core/batch.nim).
-## - `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout` gives an off-loop
-##   handshake the connection string without the appended `connect_timeout`
-##   (core/connection.nim).
+## - `FASTSTREAMS_PG_TEST_OFFLOOP` injects faults into opening a connection
+##   off the loop (core/connection.nim): `no_connect_timeout` gives an
+##   off-loop handshake the connection string without the appended
+##   `connect_timeout`, and `names_on_loop` opens a target that names a host
+##   on the loop when the caller did not ask for a helper thread.
 ## - `FASTSTREAMS_PG_TEST_RERESOLVE` injects faults into credential
 ##   re-resolution: `no_retry`, `stale`, `unbounded`, `widen`, `no_sasl` and
 ##   `echo_candidate` (core/rotating_target.nim) and `selftest_bypass`

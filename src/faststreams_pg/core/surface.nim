@@ -14,7 +14,8 @@ import ./[types, connection, rotating_target, pool, verified_tls]
 export types except borrowedRow, driverError, usageError
 export connection.PgConnection, connection.close, connection.isOpen,
   connection.backendPid, connection.transactionStatus,
-  connection.preparedNames, connection.channels, connection.withConnectTimeout
+  connection.preparedNames, connection.channels, connection.openedOffLoop,
+  connection.withConnectTimeout
 export rotating_target.Reresolver, rotating_target.RotatingTarget,
   rotating_target.newRotatingTarget, rotating_target.isAuthFailure
 export pool.PgPool, pool.Jitter, pool.RefillFirstDelayMs,

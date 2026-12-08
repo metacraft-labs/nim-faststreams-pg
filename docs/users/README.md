@@ -14,7 +14,10 @@ command-line tools beside them.
 `import faststreams_pg/asyncdispatch` gives a program on `std/asyncdispatch`:
 
 - connections opened without blocking the event loop, or with their whole
-  handshake on a helper thread (`offLoop`), bounded by a connect timeout;
+  handshake on a helper thread (`offLoop`), bounded by a connect timeout. A
+  target that names a host, without `hostaddr`, always opens on a helper
+  thread, since libpq looks the name up synchronously; give `hostaddr` too
+  to open it on the loop;
 - batches of statements in libpq's pipeline mode, with owned results that
   outlive any number of awaits and borrowed rows that are views into libpq's
   buffer, and a value written into a faststreams `OutputStream`

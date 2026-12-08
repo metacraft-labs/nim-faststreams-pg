@@ -37,6 +37,16 @@
 ##   other. libpq permits handing a connection from one thread to another
 ##   provided only one thread uses it at any time
 ##   (https://www.postgresql.org/docs/17/libpq-threading.html).
+## * A TARGET THAT NAMES A HOST, rather than an address or a socket
+##   directory, and gives it no `hostaddr`, opens off the loop whatever the
+##   caller asked (`opensOffLoop`): libpq looks the name up synchronously,
+##   inside `PQconnectStart` and `PQconnectPoll`, which then block for as long
+##   as the lookup takes; libpq's documentation says that `hostaddr` must be
+##   used to keep them from making DNS queries
+##   (https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS).
+##   With `hostaddr`, libpq connects to the address, verifies the name, and
+##   the connection may open on the loop (`resolvesHostName` tells the two
+##   apart).
 ## Either way the loop waits no longer than the connect timeout. If the
 ## helper thread finishes after that, the loop closes the late connection
 ## when it arrives. A program whose loop must answer within a latency bound
@@ -75,11 +85,11 @@
 ## `session` profile), because a transaction pooler moves a client between
 ## server connections (https://www.postgresql.org/docs/17/sql-listen.html).
 
-import std/[monotimes, options, strutils, tables, times]
+import std/[monotimes, options, os, sequtils, strutils, tables, times]
+from std/net import isIpAddress
 import ../private/[conninfo, libpq]
 import ./[types, ownership]
 when defined(faststreamsPgTestSwitches):
-  import std/os
   import ../private/test_switches
 
 type
@@ -114,6 +124,7 @@ type
     subscribers: Table[string, seq[NotifyHandler]]
     preparedLimit: int
     owner: Owner    ## the thread and process that opened it (core/ownership.nim)
+    offLoop: bool   ## its handshake ran on a helper thread
 
 method unbind*(b: ConnBinding) {.base, gcsafe.} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -218,6 +229,84 @@ proc transactionStatus*(c: PgConnection): PGTransactionStatusType =
 
 proc preparedNames*(c: PgConnection): seq[string] =
   for k in c.prepared.keys: result.add k
+
+proc openedOffLoop*(c: PgConnection): bool = c.offLoop
+  ## Whether the connection's handshake ran on a helper thread (module
+  ## header, OPENING A CONNECTION).
+
+# On the loop or off it (module header, OPENING A CONNECTION)
+
+proc resolvesHostName*(conninfo: string): bool =
+  ## Whether libpq looks a host name up to connect with `conninfo`, which it
+  ## does inside `PQconnectStart` and `PQconnectPoll` (module header). It
+  ## judges the parameters libpq will use, following libpq's own reading of
+  ## them (https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PARAMKEYWORDS):
+  ## each entry of the `host` list is looked up unless the matching entry of
+  ## `hostaddr` gives its address, or it names a socket directory (an
+  ## absolute path) or an abstract socket (`@...`), or it is an IPv4 or IPv6
+  ## address, which the lookup reads without a query; no host at all means
+  ## libpq's default socket directory. PGHOST and PGHOSTADDR stand for the
+  ## keywords a string leaves out (https://www.postgresql.org/docs/17/libpq-envars.html).
+  ## A service (`service=`, or PGSERVICE) may name the host in its file,
+  ## which is not read here, so a string that leaves the host out to a
+  ## service counts as looking one up, unless every entry has an address. A
+  ## string libpq cannot parse looks nothing up: it is refused before any
+  ## connection.
+  var err: cstring = nil
+  let opts = PQconninfoParse(conninfo.cstring, addr err)
+  if opts == nil:
+    # Its message is not read: it can quote the string (private/conninfo.nim).
+    if err != nil: PQfreemem(err)
+    return false
+  var host, hostaddr: string
+  var hostGiven, hostaddrGiven, serviceGiven = false
+  try:
+    var i = 0
+    while opts[i].keyword != nil:
+      let o = opts[i]
+      inc i
+      if o.val == nil: continue # a keyword the string does not set
+      case $o.keyword
+      of "host":
+        host = $o.val
+        hostGiven = true
+      of "hostaddr":
+        hostaddr = $o.val
+        hostaddrGiven = true
+      of "service":
+        serviceGiven = true
+      else: discard
+  finally:
+    PQconninfoFree(opts)
+  let service = serviceGiven or existsEnv("PGSERVICE")
+  if not hostaddrGiven and not service: hostaddr = getEnv("PGHOSTADDR")
+  # libpq splits both lists at each comma, without trimming, and counts the
+  # entries of `hostaddr` when it has any.
+  let addresses = if hostaddr.len > 0: hostaddr.split(',') else: @[]
+  if not hostGiven and service:
+    # The service file may name the host: only an address for every entry
+    # rules a lookup out.
+    return addresses.len == 0 or addresses.anyIt(it.len == 0)
+  if not hostGiven: host = getEnv("PGHOST")
+  let hosts = host.split(',')
+  let entries = if addresses.len > 0: addresses.len else: hosts.len
+  for i in 0 ..< entries:
+    if i < addresses.len and addresses[i].len > 0: continue
+    let name = if i < hosts.len: hosts[i] else: ""
+    if name.len == 0 or name[0] in {'/', '@'} or isIpAddress(name): continue
+    return true
+  false
+
+proc opensOffLoop*(conninfo: string; offLoop: bool): bool =
+  ## Whether a connection to `conninfo` opens off the loop: when the caller
+  ## asks, and whenever libpq would look a host name up for it (module
+  ## header, OPENING A CONNECTION).
+  if offLoop: return true
+  when defined(faststreamsPgTestSwitches):
+    # The fault of test_host_name_opens_off_the_loop: a host name opens on
+    # the loop, as the caller asked.
+    if switchValue(offLoopSwitch) == "names_on_loop": return false
+  resolvesHostName(conninfo)
 
 # Opening on the loop (module header, OPENING A CONNECTION)
 
@@ -477,6 +566,7 @@ proc adopt*(o: OffLoopOpen): cint =
     raise o.c.openError(o.outcome.error)
   let c = o.c
   c.conn = PGconn(o.outcome.conn)
+  c.offLoop = true
   o.outcome.conn = nil
   if PQsetnonblocking(c.conn, 1) != 0 or PQenterPipelineMode(c.conn) != 1:
     let msg = ($PQerrorMessage(c.conn)).strip

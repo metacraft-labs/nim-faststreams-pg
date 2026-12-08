@@ -53,6 +53,11 @@ happened. The core's state machines are:
 | A batch (`BatchRun`)                   | `beginBatch`            | `step(readable)`                                 | `waitNone`; then `outcomes`                              |
 | A wait for notifications               | `beginNotificationWait` | `consume` when readable; nothing at the deadline | the handlers have run                                    |
 
+Which of the two handshakes opens a connection is the core's decision
+(`opensOffLoop`): off the loop when the caller asks, and always for a target
+that names a host without `hostaddr`, whose name libpq would look up
+synchronously (`resolvesHostName`).
+
 Their states:
 
 - **A handshake on the loop** follows libpq's polling status: it waits for the

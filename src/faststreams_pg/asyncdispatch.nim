@@ -215,11 +215,13 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
   ## the server is unreachable or refuses the credentials, or the connection
   ## is not ready within `timeoutMs`; the error names the target with every
   ## secret masked. With `offLoop`, the handshake and its CPU work happen on
-  ## a helper thread instead of the loop (core/connection.nim, OPENING A
+  ## a helper thread instead of the loop, and so does every handshake to a
+  ## target that names a host without `hostaddr`, whose name libpq would
+  ## otherwise look up on the loop (core/connection.nim, OPENING A
   ## CONNECTION).
   let b = AsyncBinding()
   let c = newConnection(conninfo, profile, b)
-  if offLoop:
+  if opensOffLoop(conninfo, offLoop):
     await c.openOffLoop(b, conninfo, timeoutMs)
   else:
     await c.openOnLoop(b, conninfo, timeoutMs)
@@ -391,7 +393,8 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## refuses a new connection's authentication (core/rotating_target.nim);
   ## leave it nil when the credential never changes. With `offLoopConnect`,
   ## every new connection's handshake runs on a helper thread instead of the
-  ## event loop (core/connection.nim, OPENING A CONNECTION). With `warm`, the
+  ## event loop, as it does anyway for a target that names a host without
+  ## `hostaddr` (core/connection.nim, OPENING A CONNECTION). With `warm`, the
   ## pool is kept at `maxSize` and `acquire` never opens a connection
   ## (core/pool.nim, ON DEMAND OR WARM).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
