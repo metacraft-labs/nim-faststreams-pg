@@ -108,7 +108,7 @@ before pushing there.
 | `src/faststreams_pg/pool.nim`            | Pools: capability profiles and their self-tests, warm and on-demand pools, the refill, withheld pools.     |
 | `src/faststreams_pg/rotating_target.nim` | Credential re-resolution after a refused password.                                                         |
 | `src/faststreams_pg/verified_tls.nim`    | The verified-TLS policy for connection strings.                                                            |
-| `src/faststreams_pg/private/`            | libpq bindings, SHA-256 (statement names) and the test switches.                                           |
+| `src/faststreams_pg/private/`            | libpq bindings, SHA-256 (statement names), secret masking in connection strings and the test switches.     |
 | `tests/harness.nim`                      | The test harness that tests import.                                                                        |
 | `tests/harness/`                         | Its parts: processes, ports, the run directory, TLS, PostgreSQL, PgBouncer.                                |
 | `tests/t_*.nim`                          | The harness's own test programs.                                                                           |

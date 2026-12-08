@@ -32,6 +32,10 @@
 ##   `echo_candidate` (rotating_target.nim) and `selftest_bypass` (pool.nim).
 ## - `FASTSTREAMS_PG_TEST_VERIFIED_TLS` injects faults into the verified-TLS
 ##   policy: `skip` and `ignore_env` (verified_tls.nim).
+## - `FASTSTREAMS_PG_TEST_REDACT=password_token` masks a secret of a
+##   connection string only in a whitespace-separated token that begins with
+##   `password=`, and shows the rest of the string as written
+##   (private/conninfo.nim).
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"
@@ -40,6 +44,7 @@ const
   offLoopSwitch* = "FASTSTREAMS_PG_TEST_OFFLOOP"
   reresolveSwitch* = "FASTSTREAMS_PG_TEST_RERESOLVE"
   verifiedTlsSwitch* = "FASTSTREAMS_PG_TEST_VERIFIED_TLS"
+  redactSwitch* = "FASTSTREAMS_PG_TEST_REDACT"
 
 when defined(faststreamsPgTestSwitches):
   import std/os

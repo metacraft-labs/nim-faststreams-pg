@@ -48,6 +48,12 @@
 ## system's TCP connect timeout: one more stuck thread for every retry while
 ## an outage lasts.
 ##
+## A connection error names the target as libpq reads it, with the password
+## and every other secret masked (private/conninfo.nim), so that it can be
+## logged. A connection string libpq cannot parse is refused before anything
+## is sent, without libpq's message about it, which can quote the string,
+## the password included.
+##
 ## BATCHES. All traffic is in batches, in libpq's pipeline mode
 ## (https://www.postgresql.org/docs/17/libpq-pipeline-mode.html): the
 ## statements of a batch and a single Sync go out in one write, and their
@@ -109,7 +115,7 @@
 
 import std/[asyncdispatch, options, strutils, tables, times]
 from faststreams/outputs import OutputStream, write
-import ./private/[libpq, sha256]
+import ./private/[conninfo, libpq, sha256]
 when defined(faststreamsPgTestSwitches):
   import std/os
   import ./private/test_switches
@@ -185,7 +191,7 @@ type
     fd: AsyncFD
     registered: bool
     profile*: PoolProfile
-    target*: string ## its connection string, with any password masked
+    target*: string ## its connection string, every secret masked
     prepared: OrderedTable[string, bool] ## statement names this connection prepared, oldest first
     busy: bool
     broken*: bool   ## set once the connection has failed; it is not used again
@@ -323,14 +329,6 @@ proc nextResult(c: PgConnection): Future[libpq.PGresult] {.async.} =
     await c.waitReadable()
     c.consume()
   result = PQgetResult(c.conn)
-
-# Opening a connection
-
-proc redactedTarget(conninfo: string): string =
-  var parts: seq[string] = @[]
-  for p in conninfo.splitWhitespace:
-    if p.startsWith("password="): parts.add "password=…" else: parts.add p
-  parts.join(" ")
 
 # Off the loop (module header, OPENING A CONNECTION)
 
@@ -472,11 +470,21 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
                 timeoutMs = 10_000; offLoop = false): Future[
                     PgConnection] {.async.} =
   ## Opens a connection without blocking the calling thread. Raises
-  ## `PgDriverError` with SQLSTATE 08001 if the server is unreachable, refuses
-  ## the credentials, or the connection is not ready within `timeoutMs`. With
-  ## `offLoop`, the handshake and its CPU work happen on a helper thread
-  ## instead of the loop (module header, OPENING A CONNECTION).
-  let c = PgConnection(profile: profile, target: redactedTarget(conninfo),
+  ## `PgDriverError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
+  ## the server is unreachable or refuses the credentials, or the connection
+  ## is not ready within `timeoutMs`; the error names the target with every
+  ## secret masked. With `offLoop`, the handshake and its CPU work happen on
+  ## a helper thread instead of the loop (module header, OPENING A
+  ## CONNECTION).
+  let shown = redactedConnInfo(conninfo)
+  if shown.isNone:
+    # libpq would refuse it too, with a message that can quote the string,
+    # the password included (private/conninfo.nim).
+    raise driverError("cannot connect to PostgreSQL: libpq cannot parse the " &
+                      "connection string (its message is not shown, since " &
+                      "it can quote the string, the password included)",
+                      "08001")
+  let c = PgConnection(profile: profile, target: shown.get,
                        preparedLimit: (if profile ==
                            session: SessionStatementCache else: high(int)))
   if offLoop:
