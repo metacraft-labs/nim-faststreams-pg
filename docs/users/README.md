@@ -87,6 +87,12 @@ no code of their own: tell them apart by their type. On chronos, a future you
 cancel ends as cancelled, with chronos's own `CancelledError`, not with an
 error of the library.
 
+An event loop's own error does not reach you: when `std/asyncdispatch`, or
+`poll(2)` in the blocking facade, fails to watch a connection's socket, as it
+can when the process has run out of descriptors, the library raises a
+`PgConnectionError` in its place, which keeps its message: `08001` while the
+connection opens, `08006` once it is open.
+
 ## What it is being built to provide
 
 - **Batches over libpq pipelines.** Statements reach the server in batches,

@@ -2,7 +2,8 @@
 
 ## Test switches: the faults the test suite injects into the library to show
 ## that each test can fail, and stand-ins for what a test cannot bring about
-## on cue: work that is slow, and a libpq that is not thread-safe.
+## on cue: work that is slow, a libpq that is not thread-safe, and an event
+## loop that the system refuses.
 ##
 ## They exist only in a build with `-d:faststreamsPgTestSwitches`, which the
 ## test programs are compiled with (tests/config.nims). Every read of a
@@ -51,8 +52,18 @@
 ##   verified-TLS policy's refusal as errors that do not derive from
 ##   `PgError` (`OutsideError`); `server_as_connection` raises a statement
 ##   the server rejected as a `PgConnectionError`, with the server's
-##   SQLSTATE (`raiseFor`); and `connection_without_sqlstate` leaves every
-##   `PgConnectionError` without its SQLSTATE.
+##   SQLSTATE (`raiseFor`); `connection_without_sqlstate` leaves every
+##   `PgConnectionError` without its SQLSTATE; and `dispatcher_unwrapped`
+##   lets a failed call of the std/asyncdispatch dispatcher reach the
+##   caller as the dispatcher raised it, not as a `PgConnectionError`, and
+##   skips what the adapter cleans up after it (asyncdispatch.nim, ERRORS).
+## - `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` stands in for a call of the
+##   std/asyncdispatch dispatcher that the system refuses, which no test can
+##   bring about on cue without starving the whole process of descriptors:
+##   the std/asyncdispatch adapter's call of that name (`register`,
+##   `addRead`, `addWrite`, `addEvent`, or another it makes through
+##   `dispatcher`) raises an `OSError` instead of reaching the dispatcher
+##   (`dispatcherStandIn`; asyncdispatch.nim, ERRORS).
 ## - `FASTSTREAMS_PG_TEST_REDACT=password_token` masks a secret of a
 ##   connection string only in a whitespace-separated token that begins with
 ##   `password=`, and shows the rest of the string as written
@@ -122,9 +133,10 @@ const
   poolSwitch* = "FASTSTREAMS_PG_TEST_POOL"
   socketSwitch* = "FASTSTREAMS_PG_TEST_SOCKET"
   errorsSwitch* = "FASTSTREAMS_PG_TEST_ERRORS"
+  dispatcherSwitch* = "FASTSTREAMS_PG_TEST_DISPATCHER"
 
 when defined(faststreamsPgTestSwitches):
-  import std/os
+  import std/[os, posix]
 
   type OutsideError* = object of CatchableError
     ## What the fault `outside` of `FASTSTREAMS_PG_TEST_ERRORS` raises in
@@ -141,3 +153,13 @@ when defined(faststreamsPgTestSwitches):
     ## with it; otherwise does nothing.
     if switchValue(errorsSwitch) == "outside":
       raise newException(OutsideError, msg)
+
+  proc dispatcherStandIn*(call: string): ref OSError =
+    ## What the stand-in `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` raises in
+    ## place of the dispatcher's `call`: the `OSError` the dispatcher raises
+    ## when the process has run out of descriptors (EMFILE), as it does when
+    ## it cannot create the thread's dispatcher. Its message names the
+    ## stand-in, so that a test can tell it apart from any real failure.
+    result = (ref OSError)(errorCode: EMFILE,
+                           msg: osErrorMsg(OSErrorCode(EMFILE)) & " (" &
+                                dispatcherSwitch & "=" & call & ")")

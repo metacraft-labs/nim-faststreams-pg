@@ -131,10 +131,11 @@ type
     ##   the connection or its credential, or does not answer within the
     ##   connect timeout; or the connection string is refused before anything
     ##   is sent, because libpq cannot parse it or because the verified-TLS
-    ##   policy refuses it (core/verified_tls.nim). The message names the
+    ##   policy refuses it (core/verified_tls.nim); or the event loop cannot
+    ##   watch its socket (asyncdispatch.nim, ERRORS). The message names the
     ##   target with every secret masked.
-    ## * `08006`: it failed while in use, and is broken: it is not used
-    ##   again.
+    ## * `08006`: it failed while in use, the event loop's failure to watch
+    ##   its socket included, and is broken: it is not used again.
     ## * `08003`: an operation found it closed.
 
   PgDeadlineExceeded* = object of PgError

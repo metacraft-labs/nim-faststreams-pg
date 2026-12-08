@@ -56,6 +56,33 @@
 ## * Procedures (core/procedures.nim): `drive` performs each step a
 ##   procedure yields, with `connectPg`, `runBatch` or the pool's sleeper.
 ##
+## ERRORS. Every error its procedures raise derives from `PgError`
+## (core/types.nim, ERRORS), besides what the caller's own code raises
+## inside them. The dispatcher's calls raise std/asyncdispatch's and
+## std/selectors' own errors (`OSError`, `IOSelectorsException`,
+## `ValueError`) when the system refuses them: the thread's dispatcher,
+## created at the adapter's first call on the thread, cannot be created,
+## the process has run out of descriptors, or the kernel will not watch one
+## more. The adapter makes each call on the loop's thread through
+## `dispatcher`, and the operation that made it raises a
+## `PgConnectionError` in place of what it raised, which keeps its message
+## after the call's name: 08001 while a connection opens, which is then
+## closed; 08006 once it is open, which is then broken and not used again,
+## and a batch in flight is abandoned, which closes it (core/batch.nim,
+## `abandon`).
+## Where a call only cleans up, its failure is ignored, not reported.
+## Taking a socket off the dispatcher (`unbind`) runs while a connection
+## closes, which must go on, often with an error on its way to the caller,
+## which the failure must not replace; and an off-loop handshake's event is
+## released once the caller's outcome is decided. An event the dispatcher
+## may still record after a failure is left open, so that its number is
+## not given to another descriptor while it is recorded (core/connection.nim,
+## THE ADAPTER'S HOLD ON THE SOCKET). The helper thread ignores a failure to
+## wake the loop as well, which would otherwise end the process: the
+## caller's wait then ends at its deadline. The timers (`sleepAsync`,
+## `withTimeout`) and `callSoon` could fail only in creating the thread's
+## dispatcher, which the calls above have created before any of them runs.
+##
 ## Every future it returns is a std/asyncdispatch future, and it registers
 ## its sockets with the dispatcher of the thread that opened them. A
 ## connection or a pool is used only on the thread that created it, never
@@ -96,19 +123,59 @@ type
     ## A caller waiting in `acquire`.
     fut: Future[PgConnection]
 
+  DispatcherError = object of CatchableError
+    ## A call of the dispatcher failed (`dispatcher`). It never leaves this
+    ## module: the operation that made the call raises the
+    ## `PgConnectionError` of its phase in its place, or, where the call
+    ## only cleans up, ignores it (module header, ERRORS).
+
+# Calls of the dispatcher (module header, ERRORS)
+
+template dispatcher(call: static string; body: untyped) =
+  ## Makes `body`, the dispatcher's call named `call`, and raises what it
+  ## raised as a `DispatcherError`, whose message is the call's name and
+  ## the original message.
+  try:
+    when defined(faststreamsPgTestSwitches):
+      # The stand-in `FASTSTREAMS_PG_TEST_DISPATCHER=<call>`
+      # (private/test_switches.nim): the call fails, as the system refusing
+      # it would make it.
+      if switchValue(dispatcherSwitch) == call:
+        raise dispatcherStandIn(call)
+    body
+  except CatchableError as e:
+    when defined(faststreamsPgTestSwitches):
+      # The fault `dispatcher_unwrapped` of `FASTSTREAMS_PG_TEST_ERRORS`: the
+      # error leaves as the dispatcher raised it.
+      if switchValue(errorsSwitch) == "dispatcher_unwrapped": raise e
+    raise newException(DispatcherError, call & " failed: " & e.msg, e)
+
+proc cannotWatch(e: ref DispatcherError): string =
+  ## What the `PgConnectionError` raised in place of `e` says.
+  "the event loop cannot watch the socket: " & e.msg
+
+proc watchLost(c: PgConnection; e: ref DispatcherError): ref PgConnectionError =
+  ## The error of a connection in use whose socket the dispatcher failed to
+  ## watch (08006): it is marked broken, and is not used again.
+  c.broken = true
+  connectionError(cannotWatch(e), "08006")
+
 method unbind(b: AsyncBinding) =
   if b.registered:
     b.registered = false
     b.pendingRead = nil
     b.pendingWrite = nil
     try:
-      unregister(b.fd)
+      dispatcher("unregister"):
+        unregister(b.fd)
     except CatchableError:
-      # Taking the socket off does not fail: before libpq closes it, the
+      # A failure is ignored, not reported (module header, ERRORS): closing
+      # the connection must go on, and so must the error already on its way
+      # to the caller, if any (core/connection.nim, `unbind`). Taking the
+      # socket off does not fail anyway: before libpq closes it, the
       # dispatcher removes it from the kernel's set; once libpq has closed
       # it, nothing is armed on it (`disarm`), and the dispatcher only
-      # forgets it. Were it to fail, closing the connection must still go
-      # on (core/connection.nim, `unbind`).
+      # forgets it.
       discard
 
 method deliver(w: AsyncWaiter; c: PgConnection) =
@@ -127,39 +194,46 @@ proc asyncPool(p: PgPool): AsyncPool = AsyncPool(p.binding)
 proc watch(b: AsyncBinding; fd: cint) =
   ## Registers `fd` with the dispatcher. When libpq replaced the socket
   ## registered before, the core has normally let go of it already
-  ## (`unbind`); one still registered is taken off here.
+  ## (`unbind`); one still registered is taken off here. Raises
+  ## `DispatcherError` when the dispatcher fails; `registered` still says
+  ## whether it holds a socket.
   if b.registered and b.fd == AsyncFD(fd): return
   if b.registered:
-    unregister(b.fd)
+    dispatcher("unregister"):
+      unregister(b.fd)
     b.registered = false
     b.pendingRead = nil
     b.pendingWrite = nil
   b.fd = AsyncFD(fd)
-  register(b.fd)
+  dispatcher("register"):
+    register(b.fd)
   b.registered = true
 
 proc waitReadable(b: AsyncBinding): Future[void] =
   ## A socket has at most one read callback registered at a time. A wait
   ## that gave up early (`pumpNotifications`, a connect timeout) leaves its
   ## callback in place, and the next wait shares it rather than registering
-  ## a second one.
+  ## a second one. Raises `DispatcherError` when the dispatcher fails, and
+  ## then leaves no wait to share.
   if b.pendingRead != nil and not b.pendingRead.finished:
     return b.pendingRead
   let fut = newFuture[void]("pg.readable")
+  dispatcher("addRead"):
+    addRead(b.fd, proc (fd: AsyncFD): bool =
+      if not fut.finished: fut.complete()
+      true)
   b.pendingRead = fut
-  addRead(b.fd, proc (fd: AsyncFD): bool =
-    if not fut.finished: fut.complete()
-    true)
   fut
 
 proc waitWritable(b: AsyncBinding): Future[void] =
   if b.pendingWrite != nil and not b.pendingWrite.finished:
     return b.pendingWrite
   let fut = newFuture[void]("pg.writable")
+  dispatcher("addWrite"):
+    addWrite(b.fd, proc (fd: AsyncFD): bool =
+      if not fut.finished: fut.complete()
+      true)
   b.pendingWrite = fut
-  addWrite(b.fd, proc (fd: AsyncFD): bool =
-    if not fut.finished: fut.complete()
-    true)
   fut
 
 proc disarm(b: AsyncBinding) =
@@ -174,6 +248,8 @@ proc disarm(b: AsyncBinding) =
   ## socket, still open here, is registered again, which removes them all.
   ## A future that a callback left armed would have completed is not
   ## completed any more: a wait that still shares one ends at its deadline.
+  ## Raises `DispatcherError` when the dispatcher fails; `registered` still
+  ## says whether it holds the socket.
   if not b.registered: return
   let armed = (b.pendingRead != nil and not b.pendingRead.finished) or
               (b.pendingWrite != nil and not b.pendingWrite.finished)
@@ -184,8 +260,12 @@ proc disarm(b: AsyncBinding) =
   b.pendingRead = nil
   b.pendingWrite = nil
   if armed:
-    unregister(b.fd)
-    register(b.fd)
+    dispatcher("unregister"):
+      unregister(b.fd)
+    b.registered = false
+    dispatcher("register"):
+      register(b.fd)
+    b.registered = true
 
 proc finishedWithin(fut: FutureBase; ms: int): Future[bool] =
   ## Completes with true when `fut` finishes and with false after `ms`
@@ -207,20 +287,55 @@ proc openOnLoop(c: PgConnection; b: AsyncBinding; conninfo: string;
                 timeoutMs: int) {.async.} =
   var (opening, need) = c.startOnLoop(conninfo, timeoutMs)
   while need.wait != waitNone:
-    b.watch(need.fd)
-    let w = if need.wait == waitRead: b.waitReadable() else: b.waitWritable()
+    var w: Future[void]
+    try:
+      b.watch(need.fd)
+      w = if need.wait == waitRead: b.waitReadable() else: b.waitWritable()
+    except DispatcherError as e:
+      # Closing the half-open connection takes its socket off the
+      # dispatcher, if it holds it (module header, ERRORS).
+      opening.abandon()
+      raise c.openError(cannotWatch(e))
     let remaining = millisUntil(need.deadline.get)
     if remaining <= 0 or not await withTimeout(w, remaining):
       # Closing the connection takes its socket off the dispatcher, which
       # also removes the callback still waiting on it.
       raise opening.timedOut()
     need = opening.resume()
-  b.watch(need.fd)
+  try:
+    b.watch(need.fd)
+  except DispatcherError as e:
+    c.closeConnection()
+    raise c.openError(cannotWatch(e))
 
 proc wakeLoop(ctx: pointer) {.nimcall, gcsafe.} =
   ## Runs on the helper thread, once its result is in the channel: wakes the
-  ## loop through the handshake's event.
-  trigger(cast[AsyncEvent](ctx))
+  ## loop through the handshake's event. A failure is ignored (module
+  ## header, ERRORS): raised on this thread, it would end the process, and
+  ## the loop, not woken, gives up on the handshake at its deadline, as the
+  ## chronos adapter does when it cannot wake its own. The call does not go
+  ## through `dispatcher`, which reads the test switches' environment on
+  ## the calling thread.
+  try:
+    trigger(cast[AsyncEvent](ctx))
+  except CatchableError:
+    discard
+
+proc releaseEvent(ev: AsyncEvent) =
+  ## Takes an off-loop handshake's event off the dispatcher, and closes it.
+  ## A failure is ignored, not reported (module header, ERRORS): the
+  ## caller's outcome is decided by then. An event the dispatcher could not
+  ## take off stays open, since the dispatcher still records its number.
+  try:
+    dispatcher("unregister"):
+      unregister(ev)
+  except CatchableError:
+    return
+  try:
+    dispatcher("close"):
+      close(ev)
+  except CatchableError:
+    discard # nothing records the event any more, which is freed regardless
 
 proc joinWhenEnded(o: OffLoopOpen) {.gcsafe.} =
   ## Joins the helper thread once it has finished, polling rather than
@@ -235,8 +350,14 @@ proc openOffLoop(c: PgConnection; b: AsyncBinding; conninfo: string;
   let opening = c.prepareOffLoop(conninfo, timeoutMs)
   var ev: AsyncEvent
   try:
-    ev = newAsyncEvent()
-  except CatchableError as e:
+    # The thread's dispatcher is created at its first use: here, before the
+    # event exists, so that a dispatcher that cannot be created leaves no
+    # event behind (below).
+    dispatcher("getGlobalDispatcher"):
+      discard getGlobalDispatcher()
+    dispatcher("newAsyncEvent"):
+      ev = newAsyncEvent()
+  except DispatcherError as e:
     opening.dispose()
     raise c.openError("cannot start the handshake thread: " & e.msg)
   # When the event fires on the loop: take the thread's result, release the
@@ -244,40 +365,51 @@ proc openOffLoop(c: PgConnection; b: AsyncBinding; conninfo: string;
   # join the thread once it has finished. These callbacks keep `opening`
   # alive until then, even when the caller is no longer waiting.
   let arrived = newFuture[void]("pg.handshake")
-  addEvent(ev, proc (fd: AsyncFD): bool {.gcsafe.} =
-    if not opening.receive():
-      return false # woken without a result: keep listening
-    unregister(ev)
-    close(ev)
-    if opening.abandoned: opening.closeLate()
-    else: arrived.complete()
-    joinWhenEnded(opening)
-    true)
+  try:
+    dispatcher("addEvent"):
+      addEvent(ev, proc (fd: AsyncFD): bool {.gcsafe.} =
+        if not opening.receive():
+          return false # woken without a result: keep listening
+        releaseEvent(ev)
+        if opening.abandoned: opening.closeLate()
+        else: arrived.complete()
+        joinWhenEnded(opening)
+        true)
+  except DispatcherError as e:
+    # The event stays open: std/selectors records an event before the
+    # kernel accepts it, and keeps the record when the kernel refuses
+    # (module header, ERRORS).
+    opening.dispose()
+    raise c.openError("cannot start the handshake thread: " & e.msg)
   try:
     opening.startThread(wakeLoop, cast[pointer](ev))
   except CatchableError as e:
-    unregister(ev)
-    close(ev)
+    releaseEvent(ev)
     raise c.openError("cannot start the handshake thread: " & e.msg)
   if not await finishedWithin(arrived, millisUntil(opening.deadline)):
     # The deadline wins, also over a result that reached the loop in the
     # same turn, which the event's callback has taken already: `timedOut`
     # closes that connection, and the callback closes one that comes later.
     raise opening.timedOut()
-  b.watch(opening.adopt())
+  let fd = opening.adopt()
+  try:
+    b.watch(fd)
+  except DispatcherError as e:
+    c.closeConnection()
+    raise c.openError(cannotWatch(e))
 
 proc connectPg*(conninfo: string; profile: PoolProfile;
                 timeoutMs = 10_000; offLoop = false): Future[
                     PgConnection] {.async.} =
   ## Opens a connection without blocking the calling thread. Raises
   ## `PgConnectionError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
-  ## the server is unreachable or refuses the credentials, or the connection
-  ## is not ready within `timeoutMs`; the error names the target with every
-  ## secret masked. With `offLoop`, the handshake and its CPU work happen on
-  ## a helper thread instead of the loop, and so does every handshake to a
-  ## target that names a host without `hostaddr`, whose name libpq would
-  ## otherwise look up on the loop (core/connection.nim, OPENING A
-  ## CONNECTION).
+  ## the server is unreachable or refuses the credentials, the connection
+  ## is not ready within `timeoutMs`, or the dispatcher fails (module
+  ## header, ERRORS); the error names the target with every secret masked.
+  ## With `offLoop`, the handshake and its CPU work happen on a helper
+  ## thread instead of the loop, and so does every handshake to a target
+  ## that names a host without `hostaddr`, whose name libpq would otherwise
+  ## look up on the loop (core/connection.nim, OPENING A CONNECTION).
   let b = AsyncBinding(adapter: adapterName)
   let c = newConnection(conninfo, profile, b)
   if opensOffLoop(conninfo, offLoop):
@@ -304,26 +436,37 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
   # Nothing may be armed on the socket while libpq writes the batch, or
   # reads, which it can do then too (`disarm`); a busy connection's batch
   # keeps what it armed, and `beginBatch` refuses this one.
-  if not c.busy: b.disarm()
+  if not c.busy:
+    try:
+      b.disarm()
+    except DispatcherError as e:
+      raise c.watchLost(e)
   let run = c.beginBatch(items)
   var readable = false
   while true:
     let need = run.step(readable)
-    case need.wait
-    of waitNone:
-      return run.outcomes()
-    of waitRead:
-      await b.waitReadable()
-      readable = true
-    of waitWrite:
-      await b.waitWritable()
-      readable = false
-    of waitReadWrite:
-      let w = b.waitWritable()
-      let rd = b.waitReadable()
-      await w or rd
-      readable = rd.finished
-    b.disarm() # the callback of the event that did not come, after `w or rd`
+    try:
+      case need.wait
+      of waitNone:
+        return run.outcomes()
+      of waitRead:
+        await b.waitReadable()
+        readable = true
+      of waitWrite:
+        await b.waitWritable()
+        readable = false
+      of waitReadWrite:
+        let w = b.waitWritable()
+        let rd = b.waitReadable()
+        await w or rd
+        readable = rd.finished
+      b.disarm() # the callback of the event that did not come, after `w or rd`
+    except DispatcherError as e:
+      # Only the dispatcher's calls raise it here: the futures awaited only
+      # complete. The batch is abandoned, which closes the connection
+      # (module header, ERRORS).
+      run.abandon()
+      raise c.watchLost(e)
 
 proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam]): Future[
     PgResult] {.async.} =
@@ -390,9 +533,16 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): Future[
   c.checkUse(adapterName)
   let need = c.beginNotificationWait(timeoutMs)
   let b = asyncBinding(c)
-  let r = b.waitReadable()
+  var r: Future[void]
+  try:
+    r = b.waitReadable()
+  except DispatcherError as e:
+    raise c.watchLost(e)
   if await withTimeout(r, millisUntil(need.deadline.get)):
-    b.disarm()
+    try:
+      b.disarm()
+    except DispatcherError as e:
+      raise c.watchLost(e)
     c.consume()
     return true
   return false
