@@ -31,7 +31,9 @@
 ##   re-resolution: `no_retry`, `stale`, `unbounded`, `widen`, `no_sasl` and
 ##   `echo_candidate` (rotating_target.nim) and `selftest_bypass` (pool.nim).
 ## - `FASTSTREAMS_PG_TEST_VERIFIED_TLS` injects faults into the verified-TLS
-##   policy: `skip` and `ignore_env` (verified_tls.nim).
+##   policy: `skip`, `ignore_env`, and `libpq_message`, which adds libpq's
+##   own message (it can quote the password) to the refusal of a string
+##   libpq cannot parse (verified_tls.nim).
 ## - `FASTSTREAMS_PG_TEST_REDACT=password_token` masks a secret of a
 ##   connection string only in a whitespace-separated token that begins with
 ##   `password=`, and shows the rest of the string as written

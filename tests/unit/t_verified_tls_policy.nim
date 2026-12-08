@@ -21,12 +21,21 @@
 ##   this test, which must see no connection at all: nothing was sent;
 ## - a service: named in the string (`service=`), named by PGSERVICE for a
 ##   string without a host, PGSERVICEFILE set for a string that names a
-##   socket directory, and libpq 18's `servicefile=` keyword (which libpq 17
-##   cannot parse, which the policy refuses too);
+##   socket directory, and libpq 18's `servicefile=` keyword: libpq 17 cannot
+##   parse it, and the policy refuses the string as one that "could not be
+##   parsed"; libpq 18 parses it, and the policy names the service;
 ## - a string that names only a socket directory, sent over TCP by
 ##   PGHOSTADDR, and a string without a host, sent over TCP by PGHOST, with
 ##   PGSSLMODE=disable;
-## - PGSSLNEGOTIATION=direct beside an otherwise verifying string.
+## - PGSSLNEGOTIATION=direct beside an otherwise verifying string;
+## - STRINGS LIBPQ CANNOT PARSE, each carrying random secret words, the way a
+##   mistyped or badly re-resolved credential does: a password with an
+##   unquoted space in it, one whose second word reads as a keyword, an
+##   unterminated quoted password, and URIs with an unclosed IPv6 bracket,
+##   with a bad percent-encoding in the password and with an `&` in a
+##   password parameter. Each is refused as one that "could not be parsed",
+##   and neither the refusal nor `verifiedTlsProblem` holds any of its
+##   secret words.
 ##
 ## Acceptances, each connecting to the server:
 ## - a Unix socket;
@@ -37,10 +46,22 @@
 ## name the certificate does not carry, or with another CA, is refused by
 ## libpq.
 ##
+## THE LEAK CHECK: a child process of this test runs every string libpq
+## cannot parse through each path by which the policy's refusal leaves the
+## library: a rotating target's `connect`, a pool's `start` and an on-demand
+## pool's `acquire`, whose errors it writes out in full, and a warm pool's
+## refill, which writes its own line about the failed replacement to
+## standard error. The child's whole output (standard output and error) must
+## hold none of the secret words.
+##
 ## Vacuity guard: the listener does see a connection when a target is not
 ## under the policy, and every environment-dependent case is accepted by the
 ## policy without its environment variables, so each refusal comes from what
-## libpq would have taken from the environment.
+## libpq would have taken from the environment. libpq cannot parse any of the
+## strings above, and its own message about each of them but the
+## unterminated quote quotes a secret word, so a refusal that repeated it
+## would leak. The leak check's output holds every refusal and every pool's
+## line.
 ##
 ## Falsifying mutations, each run by this program in a child process of its
 ## own (src/faststreams_pg/private/test_switches.nim):
@@ -50,16 +71,138 @@
 ##   environment cases with it; the refusals that need no environment still
 ##   pass;
 ## - `FASTSTREAMS_PG_TEST_VERIFIED_TLS=skip` skips the policy: every refusal
-##   fails, while every acceptance still passes.
+##   fails, while every acceptance still passes;
+## - `FASTSTREAMS_PG_TEST_VERIFIED_TLS=libpq_message` adds libpq's own
+##   message to the refusal of a string libpq cannot parse: the refusals of
+##   the strings whose message quotes a secret word fail, the unterminated
+##   quote and every other refusal still pass, and the leak check, run again
+##   under the same fault, finds secret words in the child's output.
 ##
 ## Stand-ins: the listener, which accepts TCP connections and closes them, is
 ## there only to count connection attempts. The servers are real.
 
 import std/[asyncdispatch, asyncnet, exitprocs, nativesockets, net, os,
-            strutils, tables, unittest]
+            sequtils, strutils, sysrand, tables, unittest]
 import faststreams_pg/asyncdispatch
-import faststreams_pg/private/test_switches
-import ../harness, ../harness/tls, ../helpers/faults
+import faststreams_pg/private/[libpq, test_switches]
+import ../harness, ../harness/ports, ../harness/tls, ../helpers/faults
+
+const
+  unparsableReason = "the connection string could not be parsed"
+    ## what the refusal of a string libpq cannot parse says
+  # What the leak scenario's child process is given: the run's secret words,
+  # a port nothing listens on, and the argument that makes it run.
+  wordsVar = "FASTSTREAMS_PG_TEST_SECRET_WORDS"
+  portVar = "FASTSTREAMS_PG_TEST_DEAD_PORT"
+  leakScenarioArg = "leak-scenario"
+  wordCount = 12
+
+type Unparsable = object
+  ## A connection string libpq cannot parse, carrying secret words.
+  name: string         ## the case, as its tests name it
+  conninfo: string
+  secrets: seq[string] ## the secret's words: none of them may appear
+  quoted: string       ## the word libpq's own message quotes, or ""
+
+proc newWords(): seq[string] =
+  ## Random words to build the secrets from, so that no text of the library
+  ## or of libpq can hold one by chance.
+  for _ in 1 .. wordCount:
+    var bytes: array[8, byte]
+    doAssert urandom(bytes)
+    result.add "w" & bytes.mapIt(toHex(it).toLowerAscii).join
+
+proc unparsableForms(w: seq[string]; port: int): seq[Unparsable] =
+  ## The strings libpq cannot parse, each naming 127.0.0.1:`port` where it
+  ## names a server at all.
+  let kv = "host=127.0.0.1 port=" & $port & " dbname=postgres user=postgres"
+  let netloc = "127.0.0.1:" & $port
+  @[Unparsable(name: "a password with an unquoted space in it",
+               conninfo: kv & " password=" & w[0] & " " & w[1] &
+                 " sslmode=verify-full", secrets: @[w[0], w[1]], quoted: w[1]),
+    Unparsable(name: "a password whose second word reads as a keyword",
+               conninfo: kv & " password=" & w[2] & " " & w[3] & "=" & w[4],
+               secrets: @[w[2], w[3], w[4]], quoted: w[3]),
+    Unparsable(name: "an unterminated quoted password",
+               conninfo: kv & " sslmode=verify-full password='" & w[5] & " " &
+                 w[6], secrets: @[w[5], w[6]], quoted: ""),
+    Unparsable(name: "a URI with an unclosed IPv6 bracket",
+               conninfo: "postgresql://postgres:" & w[7] & "@[::1/postgres",
+               secrets: @[w[7]], quoted: w[7]),
+    Unparsable(name: "a URI with a bad percent-encoding in its password",
+               conninfo: "postgresql://postgres:" & w[8] & "%zz" & w[9] & "@" &
+                 netloc & "/postgres", secrets: @[w[8], w[9]], quoted: w[8]),
+    Unparsable(name: "a URI with an & in its password parameter",
+               conninfo: "postgresql://" & netloc &
+                 "/postgres?user=postgres&password=" & w[10] & "&" & w[11],
+               secrets: @[w[10], w[11]], quoted: w[11])]
+
+proc libpqMessage(conninfo: string): string =
+  ## libpq's own message about a string it cannot parse; "" when it parses
+  ## it.
+  var err: cstring = nil
+  let opts = PQconninfoParse(conninfo.cstring, addr err)
+  if opts != nil:
+    PQconninfoFree(opts)
+    return ""
+  if err == nil: return "(no message)"
+  result = $err
+  PQfreemem(err)
+
+proc leaks(output: string; forms: openArray[Unparsable]): seq[string] =
+  ## The secret words of `forms` that appear in `output`.
+  for f in forms:
+    for word in f.secrets:
+      if word in output: result.add word
+
+proc unparsableTest(f: Unparsable): string =
+  "refuses " & f.name & " before anything is sent, quoting none of it"
+
+proc leakScenario(forms: seq[Unparsable]) =
+  ## The leak check's child (module header): every string through each path
+  ## by which the policy's refusal leaves the library, every error written
+  ## out in full.
+  for i, f in forms:
+    let rt = newRotatingTarget(f.conninfo)
+    rt.requireVerifiedTls = true
+    try:
+      let c = waitFor rt.connect(session, timeoutMs = 5000)
+      c.close()
+      echo "form ", i, " connect: connected"
+    except CatchableError as e:
+      echo "form ", i, " connect: ", e.msg
+    let started = newPgPool("policy-start-" & $i, f.conninfo, session)
+    started.rotation.requireVerifiedTls = true
+    try:
+      waitFor started.start()
+      echo "form ", i, " start: passed"
+    except CatchableError as e:
+      echo "form ", i, " start (", e.name, "): ", e.msg
+    let onDemand = newPgPool("policy-acquire-" & $i, f.conninfo, session)
+    onDemand.rotation.requireVerifiedTls = true
+    onDemand.started = true # skips the self-test: acquire is under test here
+    try:
+      let c = waitFor onDemand.acquire()
+      onDemand.release(c)
+      echo "form ", i, " acquire: connected"
+    except CatchableError as e:
+      echo "form ", i, " acquire: ", e.msg
+    # One failed replacement: the pool's sleeper never completes, so the
+    # refill makes a single attempt and writes a single line. The guard's
+    # timer bounds the wait and keeps the dispatcher from running dry.
+    var failures = 0
+    let warm = newPgPool("policy-refill-" & $i, f.conninfo, session,
+                         maxSize = 1, warm = true)
+    warm.rotation.requireVerifiedTls = true
+    warm.sleeper = proc (ms: int): Future[void] {.gcsafe.} =
+      inc failures
+      newFuture[void]("policy-leak.never")
+    warm.refill()
+    let guard = sleepAsync(5000)
+    while failures == 0 and not guard.finished:
+      poll(10)
+    warm.close()
+    if failures == 0: echo "form ", i, ": the warm pool made no attempt"
 
 type Verdict = object
   connected: bool
@@ -157,6 +300,13 @@ proc serverRefusals(c: PgCluster; verifying, serviceFile: string): seq[Refusal] 
   let hostless = "dbname=postgres user=postgres"
   let socketDir = "host=" & c.socketDir & " port=" & $c.port &
                   " dbname=postgres user=postgres"
+  # libpq 17 cannot parse the servicefile= keyword, and the policy refuses
+  # the string as unparsable, without libpq's message (which names the
+  # keyword); libpq 18 parses it, and the policy names the service, the
+  # string's `service=` first.
+  let viaKeyword = "servicefile=" & quoteConnValue(serviceFile) & " service=app"
+  let viaKeywordReason = if libpqMessage(viaKeyword).len > 0: unparsableReason
+                         else: "names a service ("
   @[(name: "a service named in the string",
      conninfo: "service=app dbname=postgres",
      env: @[("PGSERVICEFILE", serviceFile)],
@@ -166,10 +316,8 @@ proc serverRefusals(c: PgCluster; verifying, serviceFile: string): seq[Refusal] 
      reason: "PGSERVICE is set"),
     (name: "a socket-directory string under PGSERVICEFILE", conninfo: socketDir,
      env: @[("PGSERVICEFILE", serviceFile)], reason: "PGSERVICEFILE is set"),
-    # libpq 17 cannot parse the keyword; libpq 18 parses it as a service.
-    (name: "the servicefile= keyword",
-     conninfo: "servicefile=" & quoteConnValue(serviceFile) & " service=app",
-     env: newSeq[(string, string)](), reason: "servicefile"),
+    (name: "the servicefile= keyword", conninfo: viaKeyword,
+     env: newSeq[(string, string)](), reason: viaKeywordReason),
     (name: "a socket-directory string that PGHOSTADDR sends over TCP",
      conninfo: socketDir, env: @[("PGHOSTADDR", "127.0.0.1"), ("PGPORT", $c.port),
                                  ("PGSSLMODE", "disable")],
@@ -205,6 +353,13 @@ proc refusalTest(name: string): string =
 
 recordResultsIfChild()
 
+let words = if existsEnv(wordsVar): getEnv(wordsVar).split(',') else: newWords()
+
+if paramCount() >= 1 and paramStr(1) == leakScenarioArg:
+  # The leak check's child: no servers, no tests, only the output.
+  leakScenario(unparsableForms(words, parseInt(getEnv(portVar))))
+  quit(QuitSuccess)
+
 var cfg = defaultConfig()
 cfg.majors = @majors
 cfg.bouncers = @[]
@@ -232,6 +387,26 @@ try:
         checkpoint v.describe
         check v.refusedBefore
         check r.reason in v.message
+        check listenerAccepts == 0
+
+  suite "test_verified_tls_policy_refusals: strings libpq cannot parse, quoted nowhere":
+    for f in unparsableForms(words, listenerPort):
+      test "vacuity: libpq cannot parse " & f.name:
+        let message = libpqMessage(f.conninfo)
+        checkpoint message
+        check message.len > 0
+        if f.quoted.len > 0: check f.quoted in message
+      test unparsableTest(f):
+        listenerAccepts = 0
+        let v = attempt(f.conninfo)
+        checkpoint v.describe
+        check v.refusedBefore
+        check unparsableReason in v.message
+        check leaks(v.message, [f]).len == 0
+        let problem = verifiedTlsProblem(f.conninfo)
+        checkpoint problem
+        check problem.startsWith(unparsableReason)
+        check leaks(problem, [f]).len == 0
         check listenerAccepts == 0
 
   for c in h.clusters:
@@ -301,6 +476,10 @@ proc serverTests(names: openArray[string]): seq[string] =
       result.add pm(major) & "refuses " & name
 
 if not isChild():
+  # The names of the refusals of strings libpq cannot parse, which do not
+  # depend on the port they name.
+  let unparsableNames = unparsableForms(words, 0).mapIt(unparsableTest(it))
+
   suite "test_verified_tls_policy_refusals: falsifying mutation ignore_env":
     let run = runChild({verifiedTlsSwitch: "ignore_env"})
     test "the run with FASTSTREAMS_PG_TEST_VERIFIED_TLS=ignore_env reported its tests":
@@ -310,7 +489,8 @@ if not isChild():
       test "killed by ignore_env: " & name:
         check run.results.hasKey(name)
         check not run.results.getOrDefault(name, true)
-    for name in listenerNames & serverTests(nonEnvironmentServerCases):
+    for name in listenerNames & unparsableNames &
+        serverTests(nonEnvironmentServerCases):
       test "still passes under ignore_env: " & name:
         check run.results.getOrDefault(name, false)
 
@@ -319,8 +499,8 @@ if not isChild():
     test "the run with FASTSTREAMS_PG_TEST_VERIFIED_TLS=skip reported its tests":
       checkpoint run.report
       check run.results.len > 0
-    for name in listenerNames & serverTests(environmentCases) &
-        serverTests(nonEnvironmentServerCases):
+    for name in listenerNames & unparsableNames &
+        serverTests(environmentCases) & serverTests(nonEnvironmentServerCases):
       test "killed by skip: " & name:
         check run.results.hasKey(name)
         check not run.results.getOrDefault(name, true)
@@ -328,3 +508,58 @@ if not isChild():
       for name in acceptances:
         test "still passes under skip: " & pm(major) & name:
           check run.results.getOrDefault(pm(major) & name, false)
+
+  # The leak check (module header), and the fault that quotes libpq's
+  # message.
+  let deadPort = pickPort()
+  let leakForms = unparsableForms(words, deadPort)
+  let childEnv = {wordsVar: words.join(","), portVar: $deadPort}
+
+  proc lineOf(run: ChildRun; prefix: string): string =
+    ## The child's output line that begins with `prefix`; "" when none
+    ## does.
+    for line in run.output.splitLines:
+      if line.startsWith(prefix): return line
+
+  suite "test_verified_tls_policy_refusals: THE LEAK CHECK (in a child process)":
+    let run = runChild(childEnv, [leakScenarioArg])
+    test "the child wrote out every refusal and every pool's line":
+      checkpoint run.report
+      check run.exitCode == 0
+      for i in 0 ..< leakForms.len:
+        for path in ["connect: ", "start (", "acquire: "]:
+          let line = run.lineOf("form " & $i & " " & path)
+          checkpoint "form " & $i & " " & path & line
+          check ("refused before connecting: " & unparsableReason) in line
+        let logged = run.lineOf("faststreams_pg: pool policy-refill-" & $i &
+                                ": a replacement connection failed (")
+        check ("refused before connecting: " & unparsableReason) in logged
+    test "THE LEAK CHECK: no part of any secret in the child's output":
+      let found = leaks(run.output, leakForms)
+      checkpoint $found.len & " secret words found"
+      check found.len == 0
+
+  suite "test_verified_tls_policy_refusals: falsifying mutation libpq_message":
+    let run = runChild({verifiedTlsSwitch: "libpq_message"})
+    test "the run with FASTSTREAMS_PG_TEST_VERIFIED_TLS=libpq_message reported its tests":
+      checkpoint run.report
+      check run.results.len > 0
+    for f in unparsableForms(words, 0):
+      if f.quoted.len > 0:
+        test "killed by libpq_message: " & unparsableTest(f):
+          check run.results.hasKey(unparsableTest(f))
+          check not run.results.getOrDefault(unparsableTest(f), true)
+      else:
+        # libpq's message about an unterminated quote quotes nothing.
+        test "still passes under libpq_message: " & unparsableTest(f):
+          check run.results.getOrDefault(unparsableTest(f), false)
+    for name in listenerNames & serverTests(environmentCases) &
+        serverTests(nonEnvironmentServerCases):
+      test "still passes under libpq_message: " & name:
+        check run.results.getOrDefault(name, false)
+    let leakRun = runChild(@childEnv & @[(verifiedTlsSwitch, "libpq_message")],
+                           [leakScenarioArg])
+    test "killed by libpq_message: THE LEAK CHECK":
+      checkpoint $leaks(leakRun.output, leakForms).len & " secret words found"
+      check leakRun.exitCode == 0
+      check leaks(leakRun.output, leakForms).len > 0

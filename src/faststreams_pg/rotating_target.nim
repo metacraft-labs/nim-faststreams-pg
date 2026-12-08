@@ -24,7 +24,9 @@
 ##
 ## A target may also require verified TLS (`requireVerifiedTls`,
 ## verified_tls.nim): then every connection string it connects with, the
-## re-resolved one included, is judged before anything is sent.
+## re-resolved one included, is judged before anything is sent, and a
+## refusal quotes none of the string's secrets, not even of a string libpq
+## cannot parse.
 ##
 ## TEST BUILDS (private/test_switches.nim) read `FASTSTREAMS_PG_TEST_RERESOLVE`,
 ## the faults tests/integration/t_credential_reresolution.nim must catch:

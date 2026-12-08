@@ -47,10 +47,25 @@
 ##   and which a string for libpq 16 cannot pin (it has no such keyword), is
 ##   refused unless it is `postgres`, libpq's default.
 ##
+## WHAT A REFUSAL QUOTES. A refusal says what is wrong without quoting the
+## string's secrets: besides the names of keywords and environment
+## variables, it quotes only the value of `sslmode` and that of
+## PGSSLNEGOTIATION. A string libpq cannot parse is refused as "the
+## connection string could not be parsed", without libpq's message about
+## it, which can quote the string, the password included (for some mistakes
+## in a URI it quotes the whole of it); the library's connection errors
+## leave that message out for the same reason (private/conninfo.nim). The
+## string may be a credential the pool re-resolved (rotating_target.nim),
+## and the refusal may reach a log: a warm pool's refill writes it to
+## standard error.
+##
 ## TEST BUILDS (private/test_switches.nim) read
 ## `FASTSTREAMS_PG_TEST_VERIFIED_TLS`, the faults
 ## tests/unit/t_verified_tls_policy.nim must catch: `skip` skips the guard,
-## and `ignore_env` judges the string without the environment.
+## `ignore_env` judges the string without the environment, and
+## `libpq_message` adds libpq's message to the refusal of a string it cannot
+## parse, which tests/integration/t_credential_reresolution.nim must catch
+## too.
 
 import std/[os, strutils]
 import ./private/libpq
@@ -72,14 +87,28 @@ proc quoteConnValue*(v: string): string =
 proc parseConnInfo*(conninfo: string): seq[(string, string)] =
   ## The keyword/value pairs a connection string sets, as libpq's own parser
   ## reads them, in either the keyword/value or the URI form; nothing is
-  ## connected. Raises VerifiedTlsError when libpq cannot parse the string.
+  ## connected. Raises VerifiedTlsError when libpq cannot parse the string,
+  ## with a message that holds no part of it (module header).
   var err: cstring = nil
   let opts = PQconninfoParse(conninfo.cstring, addr err)
   if opts == nil:
-    let msg = if err != nil: ($err).strip else: "out of memory"
-    if err != nil: PQfreemem(err)
-    raise newException(VerifiedTlsError,
-        "the connection string cannot be parsed: " & msg)
+    # libpq returns no message only when it ran out of memory
+    # (https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNINFOPARSE).
+    # Its message about a string it cannot parse is not read: it can quote
+    # the string, the password included (module header).
+    var reason = "the connection string could not be parsed"
+    if err == nil:
+      reason.add ": libpq ran out of memory"
+    else:
+      var detail = " (libpq's message about it is not shown, since it can " &
+                   "quote the string, the password included)"
+      when defined(faststreamsPgTestSwitches):
+        # The fault `libpq_message`: the refusal quotes libpq's message.
+        if switchValue(verifiedTlsSwitch) == "libpq_message":
+          detail = ": " & ($err).strip
+      reason.add detail
+      PQfreemem(err)
+    raise newException(VerifiedTlsError, reason)
   defer: PQconninfoFree(opts)
   var i = 0
   while opts[i].keyword != nil:

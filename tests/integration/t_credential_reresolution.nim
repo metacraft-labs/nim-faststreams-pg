@@ -35,13 +35,23 @@
 ##    refused) passes its self-test through re-resolution and then reads by
 ##    one retry;
 ## 6. a target that requires verified TLS judges the re-resolved connection
-##    string by that policy too, and refuses it before connecting.
+##    string by that policy too, and refuses it before connecting;
+## 7. pools that require verified TLS, whose configured credential the
+##    server refuses, and whose `reresolve` answers a string libpq cannot
+##    parse: the application's record holds a password with a space in it
+##    and writes it into the string unquoted, and libpq's own message about
+##    such a string quotes the word after the space. The policy refuses the
+##    string, as one that "could not be parsed", when the pool starts, when
+##    an on-demand pool opens a connection for `acquire`, and when a warm
+##    pool's refill opens a replacement and writes its line about the
+##    failure to standard error.
 ## And through PgBouncer, with a `txPrepared` pool: case 1 and the bound of
 ## case 3, PgBouncer's own refusal being what the pool recognizes.
 ##
 ## THE LEAK CHECK: the cases run in a child process of this test, whose whole
 ## output (standard output and error: the library's errors, and every
-## refusal written out in full) must hold none of the passwords the run used.
+## refusal written out in full, case 7's from `start`, `acquire` and the
+## refill included) must hold none of the passwords the run used.
 ##
 ## Vacuity guard: before each read, the server refuses the credential the
 ## pool holds, so the read needed the rotated one; and the pool's idle
@@ -50,7 +60,10 @@
 ## library's classifier: it says "SASL authentication failed" and not
 ## "password authentication failed", so only the classifier's SCRAM branch
 ## can recognize it. The leak check holds the run's passwords and the full
-## messages of its refusals.
+## messages of its refusals: case 7's refusal from each of its three paths
+## is in the child's output. In case 7 the configured string passes the
+## policy and the server refuses its credential, so each refusal is that of
+## the re-resolved string, which libpq cannot parse.
 ##
 ## Falsifying mutations, each run in a child process
 ## (src/faststreams_pg/private/test_switches.nim,
@@ -65,7 +78,10 @@
 ## recognized) fails case 1 through PgBouncer while every case against
 ## PostgreSQL still passes, which shows that only the PgBouncer cases guard
 ## that branch; `echo_candidate` (the retried connection string written to
-## stderr) fails the leak check.
+## stderr) fails the leak check. And the fault `libpq_message` of
+## `FASTSTREAMS_PG_TEST_VERIFIED_TLS` (the policy's refusal of a string
+## libpq cannot parse quotes libpq's message) fails the leak check, while
+## case 7 still passes: the string is still refused.
 ##
 ## Stand-ins: none. The servers are a real PostgreSQL and a real PgBouncer;
 ## the "unreachable server" is a port nothing listens on.
@@ -81,8 +97,8 @@ const
   role = "app_user"      ## authenticated by PostgreSQL
   poolRole = "pool_user" ## authenticated by PgBouncer
   majors = [16, 17]
-  passwordsPerMajor = 12
-  testsPerMajor = 24     ## the tests `cases` runs for one server
+  passwordsPerMajor = 15
+  testsPerMajor = 28     ## the tests `cases` runs for one server
   bouncerRefusal = "SASL authentication failed"
   serverRefusal = "password authentication failed"
 
@@ -103,6 +119,12 @@ const
   lateStart = "a pool started inside a rotation passes its self-test"
   lateRead = "and it reads, its target moved by one retry"
   policyAgain = "a re-resolved connection string is judged by the verified-TLS policy too"
+  heldRefusedTls = "vacuity: the server refuses the credential of the pools under the verified-TLS policy"
+  unparsableAtStart = "a re-resolved string libpq cannot parse is refused by the policy when the pool starts"
+  unparsableAtAcquire = "and when an on-demand pool opens a connection for acquire"
+  unparsableInRefill = "and when a warm pool's refill opens a replacement"
+  refusedUnparsable = "refused before connecting: the connection string could not be parsed"
+    ## how the policy's refusal of a string libpq cannot parse begins
   viaBouncer = "through PgBouncer: "
   bouncerRefuses = "set-up: PgBouncer refuses a wrong password with its own SCRAM refusal"
   bouncerSetUp = "the txPrepared pool starts and reads before any rotation"
@@ -124,6 +146,14 @@ proc resolver(d: Delivery): Reresolver =
   ## one already tried.
   result = proc (tried: string): string {.gcsafe.} =
     let candidate = d.conninfo(d.password)
+    if candidate == tried: "" else: candidate
+
+proc unquotedResolver(d: Delivery): Reresolver =
+  ## Like `resolver`, but writes the recorded password into the connection
+  ## string without quoting it (case 7): a password with a space in it then
+  ## makes a string libpq cannot parse.
+  result = proc (tried: string): string {.gcsafe.} =
+    let candidate = d.prefix & " password=" & d.password
     if candidate == tried: "" else: candidate
 
 proc newPassword(): string =
@@ -191,6 +221,17 @@ proc readOnce(p: PgPool; user: string): Future[bool] {.async.} =
   except CatchableError as e:
     echo "read failed: ", e.msg
     return false
+
+proc acquireFailure(p: PgPool; label: string): Future[string] {.async.} =
+  ## The message of a failed `acquire`, written out in full after `label`, as
+  ## `readOnce` writes its failure; "" when a connection was acquired.
+  try:
+    let c = await p.acquire()
+    p.release(c)
+    return ""
+  except CatchableError as e:
+    echo label, "acquire failed: ", e.msg
+    return e.msg
 
 proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
   ## Every case of the module header against cluster `c`, directly and
@@ -304,6 +345,50 @@ proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
       check "refused before connecting" in message
       check rt.retries == 0
 
+    # 7. A re-resolved string libpq cannot parse, under the verified-TLS
+    # policy: the record's password has a space in it, written unquoted.
+    let tlsPrefix = h.target(c, tcpVerifyFull, user = role)
+    let heldTls = Delivery(password: pw[12], prefix: tlsPrefix).conninfo(pw[12])
+    let spaced = Delivery(password: pw[13] & " " & pw[14], prefix: tlsPrefix)
+    proc underPolicy(name: string; warm = false): PgPool =
+      ## A pool of the held credential that requires verified TLS.
+      result = newPgPool(name & "-" & $c.major, heldTls, session, maxSize = 1,
+                         reresolve = spaced.unquotedResolver, warm = warm)
+      result.rotation.requireVerifiedTls = true
+    test pm & heldRefusedTls:
+      check verifiedTlsProblem(heldTls) == ""
+      check waitFor waitRefused(heldTls)
+      let reresolved = unquotedResolver(spaced)(heldTls)
+      check "could not be parsed" in verifiedTlsProblem(reresolved)
+    let atStart = underPolicy("unparsable-at-start")
+    var startError = ""
+    try:
+      waitFor atStart.start()
+    except CatchableError as e:
+      startError = e.msg
+      echo pm, "start failed (", e.name, "): ", e.msg
+    test pm & unparsableAtStart:
+      check refusedUnparsable in startError
+      check atStart.rotation.retries == 0
+    let onDemand = underPolicy("unparsable-at-acquire")
+    onDemand.started = true # skips the self-test, which the test above runs; acquire is under test
+    test pm & unparsableAtAcquire:
+      check refusedUnparsable in waitFor onDemand.acquireFailure(pm)
+      check onDemand.rotation.retries == 0
+    let refilling = underPolicy("unparsable-in-refill", warm = true)
+    let attempted = newFuture[void]("unparsable-in-refill.attempted")
+    refilling.sleeper = proc (ms: int): Future[void] {.gcsafe.} =
+      # One failed replacement: this wait never ends, so the refill makes a
+      # single attempt and writes a single line.
+      if not attempted.finished: attempted.complete()
+      newFuture[void]("unparsable-in-refill.never")
+    test pm & unparsableInRefill:
+      refilling.refill()
+      check waitFor withTimeout(attempted, 10_000)
+      check refilling.refillFailures == 1
+      check refilling.rotation.retries == 0
+    refilling.close()
+
     # Through PgBouncer, which checks the password itself (module header).
     let bouncer = h.bouncer("scram")
     bouncer.setAuthUsers([(poolRole, pw[8])])
@@ -397,7 +482,9 @@ else:
   proc faults(pm: string): seq[Fault] =
     ## The faults, and what each must do to the tests of one server.
     let direct = @[pm & case1, pm & retained, pm & case2, pm & bound,
-                   pm & trigger, pm & lateStart, pm & policyAgain]
+                   pm & trigger, pm & lateStart, pm & policyAgain,
+                   pm & unparsableAtStart, pm & unparsableAtAcquire,
+                   pm & unparsableInRefill]
     @[Fault(name: "no_retry", mustFail: @[pm & case1, pm & viaBouncer & case1],
             mustPass: @[pm & setUp], vacuity: pm & rotated),
       Fault(name: "stale", mustFail: @[pm & case1, pm & viaBouncer & case1],
@@ -422,6 +509,18 @@ else:
     test "vacuity: the leak check has the run's passwords and its refusals' messages":
       check passwords.len == majors.len * passwordsPerMajor
       check "read failed: " in run.output
+    test "vacuity: the leak check has case 7's refusals from start, acquire and the refill":
+      for major in majors:
+        let pm = "PostgreSQL " & $major & ": "
+        for prefix in [pm & "start failed (", pm & "acquire failed: ",
+                       "faststreams_pg: pool unparsable-in-refill-" & $major &
+                         ": a replacement connection failed ("]:
+          var found = false
+          for line in run.output.splitLines:
+            if line.startsWith(prefix) and refusedUnparsable in line:
+              found = true
+          checkpoint prefix
+          check found
     test "THE LEAK CHECK: no password in the run's output or its results":
       check leaks(run) == 0
 
@@ -457,4 +556,19 @@ else:
       test "still passes under echo_candidate: " & pm & viaBouncer & case1:
         check run.results.getOrDefault(pm & viaBouncer & case1, false)
     test "killed by the leak check under echo_candidate":
+      check leaks(run) > 0
+
+  suite "test_credential_reresolution_retries_once: falsifying mutation libpq_message":
+    let run = runChild({passwordsVar: passwords.join(","),
+                        verifiedTlsSwitch: "libpq_message"})
+    test "the run with FASTSTREAMS_PG_TEST_VERIFIED_TLS=libpq_message reported its tests":
+      checkpoint run.report
+      check run.results.len == majors.len * testsPerMajor
+    for major in majors:
+      let pm = "PostgreSQL " & $major & ": "
+      for name in [heldRefusedTls, unparsableAtStart, unparsableAtAcquire,
+                   unparsableInRefill]:
+        test "still passes under libpq_message: " & pm & name:
+          check run.results.getOrDefault(pm & name, false)
+    test "killed by the leak check under libpq_message":
       check leaks(run) > 0
