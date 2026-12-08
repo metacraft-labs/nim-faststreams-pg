@@ -25,28 +25,55 @@
 ##    NEGATIVE CONTROL: the on-loop connect closes its connection itself when
 ##    its timeout passes, and the same server sees that end of stream at
 ##    once, so the server's detection is not what makes the test pass.
+## 3. A CONNECTION DELIVERED IN THE TURN ITS DEADLINE FIRES. An off-loop
+##    `connectPg` with a 300 ms timeout is started against the stand-in
+##    server (tests/helpers/standin_server.nim), which answers its
+##    handshake, and the loop's thread is then held up until the stand-in
+##    has accepted the connection and for 500 ms more: the helper thread
+##    delivers the connection meanwhile, and the deadline passes, so that
+##    both reach the loop in the one turn in which it runs again. The
+##    deadline wins (`connectPg` raises the timeout), and the connection the
+##    helper thread delivered is closed: the stand-in sees its client close
+##    it. CONTROL: a handshake that the helper thread starts only after
+##    600 ms (`FASTSTREAMS_PG_TEST_HANDSHAKE_MS`), with the loop running,
+##    delivers its connection after the deadline, and the loop closes it when
+##    it arrives; so the stand-in's report of a closed connection tells a
+##    closed connection from a leaked one.
 ##
 ## In every run the end of stream must arrive within the observation window
 ## (6 s after the loop gave up). The timing bounds inside it, within 1 s for
 ## the on-loop connect and within 4 s for the off-loop one, are asserted only
 ## when the loop stayed quiet meanwhile (tests/helpers/quiet.nim), and are
-## reported NOT MEASURED otherwise.
+## reported NOT MEASURED otherwise. In 3, and in its control, the stand-in
+## must see the close within 3 s of the timeout.
+## VACUITY: in 3 the stand-in had accepted the connection while the loop was
+## held up, and `connectPg` raised the timeout, so the connection was
+## delivered before the loop saw the deadline; the falsifying mutation below
+## shows that it was the timeout that closed it.
 ##
-## FALSIFYING MUTATION: with `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout`
-## the off-loop handshake gets the connection string without the appended
-## `connect_timeout`. The program runs itself again under that fault and
-## asserts that the off-loop end of stream never arrives there, while the
-## off-loop connect still times out on the loop.
+## FALSIFYING MUTATIONS, each run by this program in a child process of its
+## own: with `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout` the off-loop
+## handshake gets the connection string without the appended
+## `connect_timeout`, and the program asserts that the off-loop end of
+## stream never arrives there, while the off-loop connect still times out on
+## the loop. With `FASTSTREAMS_PG_TEST_OFFLOOP=keep_at_deadline` the timeout
+## leaves open a connection that reached the loop in its turn, and the
+## program asserts that 3 fails there, while its control passes.
 ##
 ## STAND-INS: the silent server stands in for an unresponsive PostgreSQL. It
 ## is the only way to hold a handshake open on demand, and it sends nothing,
-## so nothing of the PostgreSQL protocol is simulated.
+## so nothing of the PostgreSQL protocol is simulated. In 3, the stand-in
+## server answers the handshake as a server that trusts every client does,
+## and reports when its client closes the connection, which is what the
+## test observes; it runs on a thread of its own, so it answers while the
+## test holds its loop's thread up. Nothing after the handshake is
+## simulated.
 
-import std/[asyncdispatch, asyncnet, nativesockets, net, strutils, tables,
+import std/[asyncdispatch, asyncnet, nativesockets, net, os, strutils, tables,
             times, unittest]
 import faststreams_pg/asyncdispatch
 import faststreams_pg/private/test_switches
-import ../helpers/[faults, quiet]
+import ../helpers/[faults, quiet, standin_server]
 
 const
   TimeoutMs = 1000 ## the loop's timeout, under libpq's 2 s minimum (module header)
@@ -155,7 +182,73 @@ suite "test_off_loop_handshake_ends_after_its_loop_gave_up":
 
 server.close()
 
+const
+  DeadlineMs = 300 ## the timeout in 3
+  raceClosed = "3. a connection delivered in the turn its deadline fires is closed"
+  lateClosed = "3. control: a connection delivered after its deadline is closed when it arrives"
+
+proc closedWithin(standin: StandInServer; seconds: float): bool =
+  ## Runs the loop until the stand-in sees its client close the connection,
+  ## for at most `seconds`.
+  let deadline = epochTime() + seconds
+  while standin.peerClosed == 0 and epochTime() < deadline:
+    waitFor sleepAsync(20)
+  standin.peerClosed > 0
+
+proc attempt(holdMs: int; delayMs: int): tuple[message: string;
+    accepted, closed: bool] =
+  ## An off-loop connect with a `DeadlineMs` timeout to a stand-in that
+  ## answers its handshake (module header, 3), whose helper thread blocks
+  ## `delayMs` before its handshake. With `holdMs`, the loop's thread is
+  ## held up from the start of the connect until the stand-in has accepted
+  ## the connection, which `accepted` reports, and for `holdMs` more.
+  ## `closed` says the stand-in saw its client close the connection.
+  let standin = startStandIn(refusing, trustOn = 1)
+  if delayMs > 0: putEnv(handshakeDelaySwitch, $delayMs)
+  let opening = connectPg(standin.target, txUnnamed, DeadlineMs,
+                          offLoop = true)
+  delEnv(handshakeDelaySwitch)
+  if holdMs > 0:
+    let giveUp = epochTime() + 5.0
+    while standin.accepts == 0 and epochTime() < giveUp: sleep(10)
+    result.accepted = standin.accepts == 1
+    sleep(holdMs)
+  try:
+    let c = waitFor opening
+    result.message = "connected"
+    c.close()
+  except PgDriverError as e:
+    result.message = e.msg.splitLines()[0]
+  result.closed = standin.closedWithin(3.0)
+  standin.stop()
+
+suite "test_off_loop_connection_delivered_at_its_deadline_is_closed":
+  let race = attempt(holdMs = 500, delayMs = 0)
+  let late = attempt(holdMs = 0, delayMs = 600)
+  echo "    in the deadline's turn: ", race, "; after the deadline: ", late
+  test raceClosed:
+    check race.accepted
+    check ("timed out after " & $DeadlineMs & " ms") in race.message
+    check race.closed
+  test lateClosed:
+    check ("timed out after " & $DeadlineMs & " ms") in late.message
+    check late.closed
+
 if not isChild():
+  suite "test_off_loop_connection_delivered_at_its_deadline_is_closed: falsifying mutation":
+    let run = runChild({offLoopSwitch: "keep_at_deadline"})
+    test "the run with FASTSTREAMS_PG_TEST_OFFLOOP=keep_at_deadline reported its tests":
+      checkpoint run.report
+      check run.results.len > 0
+    test "killed by keep_at_deadline: " & raceClosed:
+      check run.results.hasKey(raceClosed)
+      check not run.results.getOrDefault(raceClosed, true)
+    test "still passes under keep_at_deadline: " & lateClosed:
+      check run.results.getOrDefault(lateClosed, false)
+    test "still passes under keep_at_deadline: off the loop: the abandoned handshake ends by itself":
+      check run.results.getOrDefault(
+        "off the loop: the abandoned handshake ends by itself", false)
+
   suite "test_off_loop_handshake_ends_after_its_loop_gave_up: falsifying mutation":
     let run = runChild({offLoopSwitch: "no_connect_timeout"})
     test "the run with FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout reported its tests":

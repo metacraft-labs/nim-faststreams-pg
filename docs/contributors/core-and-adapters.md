@@ -77,8 +77,11 @@ Their states:
   once the result is in the channel. The adapter waits for that until the
   handshake's `deadline`. It then `receive`s the result, and either `adopt`s
   the connection, or, if it stopped waiting first (`timedOut`), closes the
-  late connection when it arrives (`closeLate`). Either way it joins
-  the thread once the thread has ended, without blocking its loop.
+  late connection when it arrives (`closeLate`). When the result and the
+  deadline reach the loop in the same turn, the deadline wins, and
+  `timedOut` closes the connection the adapter has taken already. Either
+  way it joins the thread once the thread has ended, without blocking its
+  loop.
 - **A batch** marks its connection busy, queues its commands and a Sync, and
   then moves through three phases: flushing (it needs `waitReadWrite` until
   `PQflush` is done), reading each command's results in order (`waitRead`

@@ -260,6 +260,9 @@ proc openOffLoop(c: PgConnection; b: AsyncBinding; conninfo: string;
     close(ev)
     raise c.openError("cannot start the handshake thread: " & e.msg)
   if not await finishedWithin(arrived, millisUntil(opening.deadline)):
+    # The deadline wins, also over a result that reached the loop in the
+    # same turn, which the event's callback has taken already: `timedOut`
+    # closes that connection, and the callback closes one that comes later.
     raise opening.timedOut()
   b.watch(opening.adopt())
 

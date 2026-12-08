@@ -84,7 +84,10 @@
 ## the handshake began. Without it, a server that accepts the TCP connection
 ## but never replies would keep the thread forever, and an unreachable one
 ## would keep it for the operating system's TCP connect timeout: one more
-## stuck thread for every retry while an outage lasts.
+## stuck thread for every retry while an outage lasts. And when the thread
+## finished in time, but its result reaches the loop in the same turn as
+## the deadline, the deadline wins: the loop closes the connection the
+## thread delivered as it gives up (`timedOut`).
 ##
 ## A connection belongs to the thread and the process that opened it
 ## (core/ownership.nim): its operations raise `PgUsageError` anywhere else.
@@ -636,15 +639,24 @@ proc receive*(o: OffLoopOpen): bool =
 
 proc closeLate*(o: OffLoopOpen) =
   ## Closes the connection of a handshake the loop gave up on, which
-  ## arrived after all.
+  ## arrived after all; does nothing while none has arrived (`receive`).
   if o.outcome.conn != nil:
     PQfinish(PGconn(o.outcome.conn))
     o.outcome.conn = nil
 
 proc timedOut*(o: OffLoopOpen): ref PgDriverError =
-  ## The loop gives up waiting for the handshake: a connection that arrives
-  ## later is closed then (`closeLate`). Returns the error to raise.
+  ## The loop gives up waiting for the handshake, and gets the error to
+  ## raise. A connection that has arrived already is closed now: the loop
+  ## can take the thread's result in the same turn as the deadline, which
+  ## wins (module header, OPENING A CONNECTION). One that arrives later is
+  ## closed then (`closeLate`).
   o.abandoned = true
+  var close = true
+  when defined(faststreamsPgTestSwitches):
+    # The fault `keep_at_deadline` (private/test_switches.nim): a
+    # connection that arrived in the deadline's turn is left open.
+    close = switchValue(offLoopSwitch) != "keep_at_deadline"
+  if close: o.closeLate()
   o.c.openError("timed out after " & $o.timeoutMs & " ms")
 
 proc threadRunning*(o: OffLoopOpen): bool = running(o.thread)

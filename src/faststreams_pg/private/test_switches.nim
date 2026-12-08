@@ -31,8 +31,10 @@
 ## - `FASTSTREAMS_PG_TEST_OFFLOOP` injects faults into opening a connection
 ##   off the loop (core/connection.nim): `no_connect_timeout` gives an
 ##   off-loop handshake the connection string without the appended
-##   `connect_timeout`, and `names_on_loop` opens a target that names a host
-##   on the loop when the caller did not ask for a helper thread.
+##   `connect_timeout`; `names_on_loop` opens a target that names a host
+##   on the loop when the caller did not ask for a helper thread; and
+##   `keep_at_deadline` leaves open a connection the helper thread
+##   delivered when the loop gives up on it in the same turn (`timedOut`).
 ## - `FASTSTREAMS_PG_TEST_RERESOLVE` injects faults into credential
 ##   re-resolution: `no_retry`, `stale`, `unbounded`, `widen`, `no_sasl` and
 ##   `echo_candidate` (core/rotating_target.nim) and `selftest_bypass`

@@ -333,9 +333,9 @@ proc openOffLoop(c: PgConnection; b: ChronosBinding; conninfo: string;
       opening.closeLate()
       raise e
   if not ready:
-    let e = opening.timedOut()
-    opening.closeLate()
-    raise e
+    # A connection that has arrived already is closed here (`timedOut`),
+    # and one that arrives later by `collect`.
+    raise opening.timedOut()
   if not b.attach(opening.adopt()):
     c.closeConnection()
     raise c.openError("the event loop cannot watch the socket")
