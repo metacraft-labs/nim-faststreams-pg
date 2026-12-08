@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## Test switches: the faults the test suite injects into the library to show
+## that each test can fail, and one stand-in for work a test cannot make slow
+## on cue.
+##
+## They exist only in a build with `-d:faststreamsPgTestSwitches`, which the
+## test programs are compiled with (tests/config.nims). Every read of a
+## switch sits inside `when defined(faststreamsPgTestSwitches)`, so a build
+## without the define holds neither the reads nor the code they select. In a
+## build with it, an unset variable means the library's own behaviour: a test
+## program runs as the product unless a variable is set, which the tests do
+## only in child processes of their own.
+##
+## - `FASTSTREAMS_PG_TEST_HANDSHAKE_MS=<milliseconds>` blocks the thread that
+##   runs a connection's handshake for that long: the event loop's thread for
+##   an on-loop connect, the helper thread for an off-loop one. It stands in
+##   for the CPU work libpq does there (SCRAM, TLS) at a size no host's noise
+##   can hide.
+## - `FASTSTREAMS_PG_TEST_BORROWED=copy` hands a row callback a copy of the
+##   row instead of a view into libpq's result (driver.nim).
+## - `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout` gives an off-loop
+##   handshake the connection string without the appended `connect_timeout`
+##   (driver.nim).
+## - `FASTSTREAMS_PG_TEST_RERESOLVE` injects faults into credential
+##   re-resolution: `no_retry`, `stale`, `unbounded`, `widen`, `no_sasl` and
+##   `echo_candidate` (rotating_target.nim) and `selftest_bypass` (pool.nim).
+## - `FASTSTREAMS_PG_TEST_VERIFIED_TLS` injects faults into the verified-TLS
+##   policy: `skip` and `ignore_env` (verified_tls.nim).
+
+const
+  handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"
+  borrowedSwitch* = "FASTSTREAMS_PG_TEST_BORROWED"
+  offLoopSwitch* = "FASTSTREAMS_PG_TEST_OFFLOOP"
+  reresolveSwitch* = "FASTSTREAMS_PG_TEST_RERESOLVE"
+  verifiedTlsSwitch* = "FASTSTREAMS_PG_TEST_VERIFIED_TLS"
+
+when defined(faststreamsPgTestSwitches):
+  import std/os
+
+  proc switchValue*(name: string): string =
+    ## The switch's value; "" when it is not set.
+    getEnv(name)

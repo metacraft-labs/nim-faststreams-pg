@@ -18,6 +18,20 @@
       inputs.nixos-modules.follows = "nixos-modules";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    # The Nim libraries the library is built on, as source trees at their
+    # upstream releases (flake.lock records the commits): faststreams, and
+    # stew, which faststreams imports. The nimble file declares the same
+    # dependency for Nimble users; docs/contributors/dependencies.md says how
+    # the two are kept in step and how to move them.
+    nim-faststreams = {
+      url = "github:status-im/nim-faststreams/v0.6.0";
+      flake = false;
+    };
+    nim-stew = {
+      url = "github:status-im/nim-stew/v0.6.5";
+      flake = false;
+    };
   };
 
   outputs =
@@ -87,6 +101,13 @@
             # runs (`-lpq`). PostgreSQL 17's libpq is the oldest the library
             # supports.
             buildInputs = [ postgresql17 ];
+
+            # The source trees of the Nim libraries above, which config.nims
+            # puts on Nim's search path.
+            FASTSTREAMS_PG_NIM_PATHS = lib.concatStringsSep ":" [
+              "${inputs.nim-faststreams}"
+              "${inputs.nim-stew}"
+            ];
 
             FASTSTREAMS_PG_TEST_PG16_BINDIR = "${postgresql16}/bin";
             FASTSTREAMS_PG_TEST_PG17_BINDIR = "${postgresql17}/bin";

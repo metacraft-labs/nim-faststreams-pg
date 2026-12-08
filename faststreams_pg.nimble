@@ -9,10 +9,12 @@ license = "Apache-2.0"
 srcDir = "src"
 skipDirs = @["tests"]
 
-# Dependencies are added together with the code that uses them. The library
-# links libpq 17 or later, which is a system library rather than a Nimble
-# package (see docs/users/README.md).
-requires "nim >= 2.2.0"
+# Dependencies are added together with the code that uses them; the dev
+# shell pins the same ones in flake.lock (docs/contributors/dependencies.md).
+# The library also links libpq 17 or later, which is a system library rather
+# than a Nimble package (see docs/users/README.md).
+requires "nim >= 2.2.0",
+         "faststreams >= 0.6.0"
 
 task test, "Run the test suite (starts PostgreSQL and PgBouncer servers)":
   exec "just test"

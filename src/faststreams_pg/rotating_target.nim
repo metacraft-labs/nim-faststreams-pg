@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## A connection target whose credential is rotated outside the process, and
+## the credential re-resolution that follows a rotation.
+##
+## A password can be changed under a running process: a secret store issues
+## a new one, the server's role or a PgBouncer auth file is updated, and the
+## old password is refused from then on. A process that read its connection
+## string before the rotation still holds the old password, and must move to
+## the new one itself, at the first connection the server refuses.
+##
+## `RotatingTarget` holds the connection string a pool or a session connects
+## with, and a `reresolve` callback that answers the connection string to try
+## after one was refused: the application's own lookup of the credential (a
+## file it rereads, a secret store), which returns "" when it knows no other.
+## `connect` opens a connection with the target; when the server refuses the
+## authentication (`isAuthFailure`), it asks `reresolve` ONCE and, if that
+## names another connection string, connects ONCE more with it, which becomes
+## the target on success. It never loops: a credential that fails twice
+## raises, and the caller's next connection starts again from the target it
+## holds. The connection strings carry passwords, so nothing here writes them
+## anywhere: the driver's errors name the target redacted, and `retries`
+## counts without content.
+##
+## A target may also require verified TLS (`requireVerifiedTls`,
+## verified_tls.nim): then every connection string it connects with, the
+## re-resolved one included, is judged before anything is sent.
+##
+## TEST BUILDS (private/test_switches.nim) read `FASTSTREAMS_PG_TEST_RERESOLVE`,
+## the faults tests/integration/t_credential_reresolution.nim must catch:
+## `no_retry` raises the refusal; `stale` retries with the credential that was
+## refused; `unbounded` asks again and retries until a credential is accepted
+## (at most `UnboundedMutantCap` times, so the faulty run ends); `widen` takes
+## any failed connection (08001) for a refused credential; `no_sasl` no
+## longer recognizes PgBouncer's SCRAM refusal ("SASL authentication
+## failed") as a refused credential; `echo_candidate` writes the connection
+## string it retries with, password included, to stderr; pool.nim reads
+## `selftest_bypass` (the self-test's first connection made without
+## re-resolution).
+
+import std/[asyncdispatch, strutils]
+import ./driver, ./verified_tls
+when defined(faststreamsPgTestSwitches):
+  import ./private/test_switches
+
+type
+  Reresolver* = proc (tried: string): string {.closure, gcsafe.}
+    ## The connection string of the credential to try after `tried` was
+    ## refused, or "" when there is no other.
+
+  RotatingTarget* = ref object
+    target*: string ## the connection string connections are opened with (holds the password)
+    reresolve*: Reresolver ## nil: a target that is never re-resolved
+    retries*: int          ## connections retried with a re-resolved credential
+    adopted*: int          ## of those, how many succeeded, making their credential the target
+    requireVerifiedTls*: bool ## every connection, the retried one included, must pass
+                           ## the verified-TLS policy (verified_tls.nim)
+    offLoop*: bool         ## open each connection with its handshake on a helper thread
+                           ## (driver.nim, OPENING A CONNECTION)
+
+const UnboundedMutantCap = 16
+
+proc newRotatingTarget*(target: string; reresolve: Reresolver = nil;
+                        offLoop = false): RotatingTarget =
+  RotatingTarget(target: target, reresolve: reresolve, offLoop: offLoop)
+
+proc isAuthFailure*(e: ref PgDriverError): bool =
+  ## True when a connection failed because PostgreSQL or PgBouncer refused
+  ## its credential: SQLSTATE 28P01 or 28000, which libpq
+  ## reports only in the message of a failed connection
+  ## (https://www.postgresql.org/docs/17/errcodes-appendix.html). PostgreSQL
+  ## and PgBouncer word it "password authentication failed" or "SASL
+  ## authentication failed"; PgBouncer uses the second when it checks the
+  ## password with SCRAM-SHA-256.
+  when defined(faststreamsPgTestSwitches):
+    # The fault `no_sasl`: PgBouncer's SCRAM refusal is not recognized.
+    if switchValue(reresolveSwitch) == "no_sasl":
+      return e.sqlState == "08001" and
+        e.msg.contains("password authentication failed")
+  e.sqlState == "08001" and
+    (e.msg.contains("password authentication failed") or
+     e.msg.contains("SASL authentication failed"))
+
+when defined(faststreamsPgTestSwitches):
+  proc mutantConnect(rt: RotatingTarget; profile: PoolProfile; timeoutMs: int;
+                     m: string): Future[PgConnection] {.async.} =
+    ## TEST BUILDS: the faults (module header), after a refusal.
+    if m == "no_retry": raise newException(PgDriverError,
+        "refused (fault no_retry)")
+    var candidate = if m == "stale": rt.target else: rt.reresolve(rt.target)
+    if candidate.len == 0: raise newException(PgDriverError,
+        "refused (fault: no other credential)")
+    inc rt.retries
+    var attempts = 1
+    while true:
+      try:
+        let c = await connectPg(candidate, profile, timeoutMs, rt.offLoop)
+        rt.target = candidate
+        inc rt.adopted
+        return c
+      except PgDriverError as again:
+        if m != "unbounded" or not isAuthFailure(again) or attempts >=
+            UnboundedMutantCap: raise
+        inc attempts
+        inc rt.retries
+        let other = rt.reresolve(rt.target)
+        if other.len > 0: candidate = other
+
+proc connect*(rt: RotatingTarget; profile: PoolProfile;
+              timeoutMs = 10_000): Future[PgConnection] {.async.} =
+  ## A connection with the target; on a refused credential, one
+  ## re-resolution and at most one more attempt (module header). A target
+  ## that requires verified TLS and does not pass the policy is refused
+  ## before anything is sent (`VerifiedTlsError`).
+  if rt.requireVerifiedTls: requireVerifiedTls(rt.target)
+  try:
+    return await connectPg(rt.target, profile, timeoutMs, rt.offLoop)
+  except PgDriverError as e:
+    var authRefused = isAuthFailure(e)
+    when defined(faststreamsPgTestSwitches):
+      let m = switchValue(reresolveSwitch)
+      if m == "widen": authRefused = e.sqlState ==
+          "08001" # any failed connection taken for a refusal
+    if rt.reresolve == nil or not authRefused: raise
+    when defined(faststreamsPgTestSwitches):
+      if m in ["no_retry", "stale", "unbounded"]:
+        return await rt.mutantConnect(profile, timeoutMs, m)
+    let candidate = rt.reresolve(rt.target)
+    if candidate.len == 0 or candidate == rt.target: raise
+    when defined(faststreamsPgTestSwitches):
+      if m == "echo_candidate": stderr.writeLine "retrying with " &
+          candidate # the secret written out
+    if rt.requireVerifiedTls: requireVerifiedTls(candidate)
+    inc rt.retries
+    let c = await connectPg(candidate, profile, timeoutMs, rt.offLoop)
+    rt.target = candidate
+    inc rt.adopted
+    return c

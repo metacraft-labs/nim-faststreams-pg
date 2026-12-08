@@ -39,6 +39,41 @@ in-process fake of libpq, of PostgreSQL or of the wire protocol.
 `startHarness()` returns once every server accepts connections on both its
 socket and its TCP port (`pg_isready`).
 
+A test that needs less, or something else, passes its own `HarnessConfig`:
+only the PostgreSQL majors it uses (`majors`), and the PgBouncer instances it
+needs (`bouncers`), standard or not. A `BouncerSpec` with
+`poolMode = sessionPooling` starts an instance in session pooling, where a
+client keeps one server connection for as long as it stays connected; the
+profile tests use one to show that a profile meant for transaction pooling
+fails its self-test there.
+
+## Requiring a password
+
+The clusters and the standard PgBouncer instances trust every connection. A
+test that needs a password to be refused has two ways, and PostgreSQL and
+PgBouncer word their refusals differently, so a test of password handling
+may need both:
+
+- **PostgreSQL refuses it.** The test creates the role with a password and
+  calls `cluster.prependHbaRules(rules)`: the rules go to the top of the
+  cluster's `pg_hba.conf`, where the first matching line decides how a
+  connection authenticates, and the server reloads its configuration
+  ([pg_hba.conf](https://www.postgresql.org/docs/17/auth-pg-hba-conf.html)).
+  A wrong password is refused with "password authentication failed".
+- **PgBouncer refuses it.** The test asks for an instance with
+  `auth = scramAuth`, which checks every client's password with
+  SCRAM-SHA-256 against its auth file (`auth_type = scram-sha-256`,
+  [PgBouncer's settings](https://www.pgbouncer.org/config.html)), and sets
+  the users and their passwords with `bouncer.setAuthUsers(users)`, which
+  replaces the file and has PgBouncer reload it (SIGHUP). A wrong password
+  is refused by PgBouncer itself, with "SASL authentication failed".
+  PgBouncer still reaches the clusters over their trusted Unix sockets, so
+  the role needs no password in PostgreSQL. Such an instance's console
+  admits no one.
+
+Either reload is asynchronous, so the test waits until a connection with a
+wrong password is refused before it relies on the change.
+
 ## Connecting
 
 `h.target(cluster, transport)` and `h.target(bouncer, database, transport)`

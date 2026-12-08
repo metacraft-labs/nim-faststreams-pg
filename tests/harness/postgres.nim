@@ -153,6 +153,25 @@ proc start*(c: var PgCluster; tls: TestCa; usedPorts: var seq[int]) =
   raise newException(PgClusterError,
     "PostgreSQL " & $c.major & " found its port taken five times")
 
+proc prependHbaRules*(c: PgCluster; rules: openArray[string]) =
+  ## Puts `rules` at the top of the cluster's `pg_hba.conf` and has the
+  ## server reload its configuration (SIGHUP to the postmaster). The first
+  ## line that matches a connection decides how it authenticates, so these
+  ## rules take precedence over the `trust` rules `initdb` wrote: a test can
+  ## require a password of one role, over one transport, and leave every
+  ## other connection trusted.
+  ## https://www.postgresql.org/docs/17/auth-pg-hba-conf.html
+  ##
+  ## The server applies a reload asynchronously; a test that depends on the
+  ## new rules waits until a connection shows them in force.
+  let path = c.dataDir / "pg_hba.conf"
+  let previous = readFile(path)
+  writeFile(path, "# Rules added by a test (tests/harness/postgres.nim).\n" &
+            rules.join("\n") & "\n" & previous)
+  if c.server.pid <= 0 or posix.kill(c.server.pid, SIGHUP) != 0:
+    raise newException(PgClusterError, "cannot signal PostgreSQL " &
+      $c.major & " to reload its configuration")
+
 proc stop*(c: var PgCluster) =
   ## A fast shutdown (SIGINT: open sessions are ended), then SIGKILL if the
   ## server is still there after 15 seconds.

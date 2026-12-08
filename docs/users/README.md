@@ -4,12 +4,31 @@ nim-faststreams-pg is a PostgreSQL client library for [Nim](https://nim-lang.org
 programs that must not block the event loop they run on, and for the
 command-line tools beside them.
 
-> **Status:** there is no release yet, and the repository holds no library code
-> so far: only its build, its test environment and this documentation. The
-> sections below describe what the library is being built to do. Nothing here
-> is ready to use.
+> **Status:** there is no release yet. The first part of the library is in
+> place (see [What works today](#what-works-today)), and its interface will
+> still change before the first release. The rest of what this guide describes
+> is being built.
 
-## What it will provide
+## What works today
+
+`import faststreams_pg/asyncdispatch` gives a program on `std/asyncdispatch`:
+
+- connections opened without blocking the event loop, or with their whole
+  handshake on a helper thread (`offLoop`), bounded by a connect timeout;
+- batches of statements in libpq's pipeline mode, with owned results that
+  outlive any number of awaits and borrowed rows that are views into libpq's
+  buffer, and a value written into a faststreams `OutputStream`
+  (`streamColumnTo`);
+- `LISTEN` and notifications on a session;
+- pools whose capability profile (`txPrepared` and `txUnnamed` for PgBouncer's
+  transaction pooling, `session` otherwise) is proved by a self-test when the
+  pool starts, on demand or kept warm with a jittered background refill;
+- re-resolution of a credential rotated outside the process, after the server
+  refuses a password;
+- a policy that refuses, before connecting, a connection string that does not
+  verify the server's certificate and name.
+
+## What it is being built to provide
 
 - **Batches over libpq pipelines.** Statements reach the server in batches,
   over [libpq](https://www.postgresql.org/docs/current/libpq.html) connections
@@ -33,6 +52,9 @@ command-line tools beside them.
 ## Requirements
 
 - Nim 2.2 or later.
+- [nim-faststreams](https://github.com/status-im/nim-faststreams) 0.6 or later,
+  and [nim-stew](https://github.com/status-im/nim-stew), which it requires;
+  Nimble installs both from the package's `requires`.
 - libpq 17 or later, the PostgreSQL client library: it is the first libpq
   that cancels a running statement without blocking
   ([PQcancelStart](https://www.postgresql.org/docs/17/libpq-cancel.html)). The

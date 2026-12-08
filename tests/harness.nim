@@ -14,6 +14,14 @@
 ##   Unix socket and on a loopback TCP port, with TLS (postgres.nim);
 ## - three PgBouncer instances in transaction pooling mode, pooling every
 ##   cluster, with `max_prepared_statements` 256, 2 and 0 (pgbouncer.nim).
+##   A test may ask for other instances, or none, in its `HarnessConfig`,
+##   such as one in session pooling, or one that requires passwords.
+##
+## The clusters trust every connection, and so do the standard PgBouncer
+## instances. A test that needs a server to refuse a password adds its own
+## rules to a cluster's `pg_hba.conf` (`prependHbaRules`, postgres.nim), or
+## asks for a PgBouncer instance that checks passwords with SCRAM and sets
+## them with `setAuthUsers` (pgbouncer.nim).
 ##
 ## `stop` tears all of it down: the servers are stopped and reaped and the
 ## directory is removed. `startHarness` does the same itself when it fails
@@ -46,8 +54,9 @@ import harness/[procs, ports, rundir, tls, postgres, pgbouncer]
 export procs.Child, procs.logTail
 export ports.portIsFree
 export tls.TestCa, tls.serverNames
-export postgres.PgCluster
-export pgbouncer.Bouncer, pgbouncer.BouncerSpec, pgbouncer.standardBouncers
+export postgres.PgCluster, postgres.prependHbaRules
+export pgbouncer.Bouncer, pgbouncer.BouncerSpec, pgbouncer.PoolMode,
+  pgbouncer.BouncerAuth, pgbouncer.setAuthUsers, pgbouncer.standardBouncers
 export pgbouncer.adminDatabase, pgbouncer.poolDatabase
 
 type

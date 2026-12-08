@@ -7,25 +7,32 @@ the rules for branches, commit messages and this public repository.
 ## The development environment
 
 Everything comes from the repository's Nix flake: Nim 2.2.4, libpq 17
-(headers and library), PostgreSQL 16 and 17 servers, PgBouncer 1.25, nginx,
-OpenSSL, `just`, and the linters and formatters. Enter it with
+(headers and library), the source trees of the Nim libraries the library
+builds on (faststreams and stew), PostgreSQL 16 and 17 servers, PgBouncer
+1.25, nginx, OpenSSL, `just`, and the linters and formatters. Enter it with
 `nix develop`, or let [direnv](https://direnv.net/) do it (`.envrc` is
 `use flake`; run `direnv allow` once). Every command below runs inside it.
+[dependencies.md](dependencies.md) says where each dependency comes from and
+how to move its pin.
 
 ## Building and testing
 
-| Command               | What it does                                                                                    |
-| --------------------- | ----------------------------------------------------------------------------------------------- |
-| `just build`          | Compiles every test program (`tests/t_*.nim`) into `build/tests/`.                              |
-| `just test`           | Builds, then runs every test program, each with real servers of its own.                        |
-| `just test-one NAME`  | Builds and runs one test program, for example `just test-one t_harness_smoke`.                  |
-| `just lint`           | Runs every check CI runs (see below). Changes nothing.                                          |
-| `just fmt`            | Formats the Nim files (nimpretty), `flake.nix` (nixfmt) and Markdown, YAML and JSON (prettier). |
-| `nix build .#default` | Builds the source package consumers use.                                                        |
+| Command               | What it does                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `just build`          | Compiles every test program (`t_*.nim` in `tests/`, `tests/unit/` and `tests/integration/`) into `build/tests/`.          |
+| `just test`           | Builds, then runs every test program, each with real servers of its own, and names every failed program and skipped test. |
+| `just test-one NAME`  | Builds and runs one test program, for example `just test-one t_profiles`.                                                 |
+| `just lint`           | Runs every check CI runs (see below). Changes nothing.                                                                    |
+| `just fmt`            | Formats the Nim files (nimpretty), `flake.nix` (nixfmt) and Markdown, YAML and JSON (prettier).                           |
+| `nix build .#default` | Builds the source package consumers use.                                                                                  |
 
-Output also goes to `test-logs/`. The tests start real PostgreSQL and
-PgBouncer servers and stop them when they end; [test-harness.md](test-harness.md)
-explains how, and what the environment variables it reads do.
+Output also goes to `test-logs/`, one file per test program and all of it
+in `test.log`. `just test` ends with a summary: the programs that failed, and
+every test that was skipped, which is how a timing bound reported NOT
+MEASURED shows up (see below); "all passed, none skipped" is the only fully
+green result. The tests start real PostgreSQL and PgBouncer servers and stop
+them when they end; [test-harness.md](test-harness.md) explains how, and what
+the environment variables it reads do.
 
 Tests run against real servers only. Do not write an in-process fake of libpq,
 of PostgreSQL or of the wire protocol. A test that stands something in for a
@@ -33,11 +40,36 @@ real component (a server that never answers, a relay that stops forwarding)
 says why in its header comment, and every test file opens with a comment that
 describes its scenarios, its set-up and what it asserts.
 
+### Showing that a test can fail
+
+A test of the library names what keeps it from passing vacuously, and, where
+a fault in the library can be named, shows that the fault makes it fail. The
+faults are the library's test switches
+(`src/faststreams_pg/private/test_switches.nim`): environment variables that
+only a build with `-d:faststreamsPgTestSwitches` reads, which every test
+program is built with (`tests/config.nims`). An unset switch means the
+library's own behaviour. A test program runs itself again as a child process
+with one switch set (`tests/helpers/faults.nim`) and asserts that the tests
+the fault must break failed there, while the tests that show the child ran
+its cases still passed. Run a fault by hand by setting its variable, for
+example
+`FASTSTREAMS_PG_TEST_BORROWED=copy build/tests/t_borrowed_and_owned`.
+
+### Timing bounds
+
+A test asserts a timing bound only over a quiet window, and reports it NOT
+MEASURED (the test is skipped) otherwise; it never loosens a bound to pass.
+`tests/helpers/quiet.nim` measures the window by how late the test's own
+event loop runs its timers. Keep every check that is not about timing out of
+a test that can be skipped this way: a skip replaces whatever the test found
+before it, a failure included.
+
 ## The checks
 
 `just lint` runs:
 
-- `nim check` over every Nim module, and a nimpretty check that fails when
+- `nim check` over every Nim module (the library without the test switches,
+  the test programs with them), and a nimpretty check that fails when
   `just fmt` would change a Nim file;
 - `scripts/check-license.sh`: the Apache-2.0 `LICENSE`, the nimble file's
   `license`, and an `SPDX-License-Identifier: Apache-2.0` line at the top of
@@ -69,15 +101,23 @@ before pushing there.
 
 ## Repository layout
 
-| Path                      | Contents                                                                    |
-| ------------------------- | --------------------------------------------------------------------------- |
-| `src/`                    | The library (not yet present).                                              |
-| `tests/harness.nim`       | The test harness that tests import.                                         |
-| `tests/harness/`          | Its parts: processes, ports, the run directory, TLS, PostgreSQL, PgBouncer. |
-| `tests/t_*.nim`           | The test programs `just test` runs.                                         |
-| `scripts/`                | The licence and public-hygiene checks.                                      |
-| `docs/users/`             | Documentation for users of the library.                                     |
-| `docs/contributors/`      | This guide and the design notes behind the tests.                           |
-| `faststreams_pg.nimble`   | The Nimble package; its `version` is the package's one version number.      |
-| `repro.nim`               | The package declaration for projects built with Reprobuild.                 |
-| `flake.nix`, `flake.lock` | The development environment and the source package.                         |
+| Path                                     | Contents                                                                                                   |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `src/faststreams_pg/asyncdispatch.nim`   | The module a program imports to use the library on std/asyncdispatch.                                      |
+| `src/faststreams_pg/driver.nim`          | Connections: opening them on or off the loop, batches, owned and borrowed results, LISTEN.                 |
+| `src/faststreams_pg/pool.nim`            | Pools: capability profiles and their self-tests, warm and on-demand pools, the refill, withheld pools.     |
+| `src/faststreams_pg/rotating_target.nim` | Credential re-resolution after a refused password.                                                         |
+| `src/faststreams_pg/verified_tls.nim`    | The verified-TLS policy for connection strings.                                                            |
+| `src/faststreams_pg/private/`            | libpq bindings, SHA-256 (statement names) and the test switches.                                           |
+| `tests/harness.nim`                      | The test harness that tests import.                                                                        |
+| `tests/harness/`                         | Its parts: processes, ports, the run directory, TLS, PostgreSQL, PgBouncer.                                |
+| `tests/t_*.nim`                          | The harness's own test programs.                                                                           |
+| `tests/unit/`, `tests/integration/`      | The library's test programs. `just test` runs every `t_*.nim` of all three directories.                    |
+| `tests/helpers/`                         | Fault runs in child processes (`faults.nim`) and the quiet-window measure for timing bounds (`quiet.nim`). |
+| `tests/config.nims`                      | Builds every test program with the library's test switches.                                                |
+| `scripts/`                               | The licence and public-hygiene checks.                                                                     |
+| `docs/users/`                            | Documentation for users of the library.                                                                    |
+| `docs/contributors/`                     | This guide, the test harness and the dependencies.                                                         |
+| `faststreams_pg.nimble`                  | The Nimble package; its `version` is the package's one version number.                                     |
+| `repro.nim`                              | The package declaration for projects built with Reprobuild.                                                |
+| `flake.nix`, `flake.lock`                | The development environment and the source package.                                                        |

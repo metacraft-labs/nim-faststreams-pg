@@ -3,11 +3,12 @@
 ## PgBouncer instances in front of the run's PostgreSQL clusters.
 ##
 ## Each instance pools every cluster of the run, as the database `pg<major>`
-## (`pg16`, `pg17`), in transaction pooling mode, and listens on the run's
+## (`pg16`, `pg17`), in the pool mode of its spec, and listens on the run's
 ## socket directory and on 127.0.0.1, where it also accepts TLS with the run's
-## server certificate. The instances differ in `max_prepared_statements`,
-## which PgBouncer reads for the whole process and not per database, so each
-## value the tests need is an instance of its own:
+## server certificate. The standard instances use transaction pooling and
+## differ in `max_prepared_statements`, which PgBouncer reads for the whole
+## process and not per database, so each value the tests need is an instance
+## of its own:
 ##
 ## - 256: PgBouncer tracks the protocol-level prepared statements of each
 ##   client and prepares them again on whichever server connection a
@@ -17,9 +18,24 @@
 ## - 0: no tracking; only unnamed statements work across transactions. It is
 ##   also where a client relying on named statements must fail.
 ##
-## PgBouncer connects to the clusters over their Unix sockets and authenticates
-## no one (`auth_type = trust`, the clusters trust local connections too).
-## Its console, the database `pgbouncer`, admits the user `postgres`.
+## Those three are the standard instances every run starts. A test that needs
+## another kind passes a spec of its own in its `HarnessConfig`: one in
+## session pooling (`poolMode = sessionPooling`), where a client keeps one
+## server connection for as long as it stays connected, or one that requires
+## passwords (`auth = scramAuth`, below).
+##
+## PgBouncer connects to the clusters over their Unix sockets, where the
+## clusters trust every connection, so it never needs a password of its own
+## to reach them. By default it authenticates no client either
+## (`auth_type = trust`), and its console, the database `pgbouncer`, admits
+## the user `postgres`.
+##
+## An instance with `auth = scramAuth` checks every client's password with
+## SCRAM-SHA-256 against its auth file instead (`auth_type = scram-sha-256`),
+## and refuses a wrong one itself, with its own message ("SASL authentication
+## failed"). The file starts with no password for anyone; a test sets the
+## users and their passwords, and changes them later, with `setAuthUsers`.
+## Its console then admits no one, since `postgres` has no password there.
 ## https://www.pgbouncer.org/config.html, https://www.pgbouncer.org/usage.html
 
 import std/[monotimes, os, osproc, posix, strutils, times]
@@ -28,9 +44,19 @@ import procs, ports, tls, postgres
 type
   PgBouncerError* = object of CatchableError
 
+  PoolMode* = enum ## PgBouncer's `pool_mode`.
+    transactionPooling = "transaction"
+    sessionPooling = "session"
+
+  BouncerAuth* = enum           ## PgBouncer's `auth_type`, as the harness offers it.
+    trustAuth = "trust"         ## no client authentication
+    scramAuth = "scram-sha-256" ## SCRAM against the passwords of the auth file
+
   BouncerSpec* = object ## One PgBouncer instance a test run needs.
     name*: string       ## Names its directory and log: "tx256".
     maxPreparedStatements*: int
+    poolMode*: PoolMode ## Transaction pooling unless a spec says otherwise.
+    auth*: BouncerAuth  ## No client authentication unless a spec says otherwise.
 
   Bouncer* = object
     spec*: BouncerSpec
@@ -40,6 +66,7 @@ type
     socketDir*: string
     port*: int
     configPath*: string
+    authFile*: string       ## Its `auth_file` (`setAuthUsers` rewrites it).
     databases*: seq[string] ## The pooled databases: "pg16", "pg17".
     server*: Child
 
@@ -89,7 +116,15 @@ proc newBouncer*(spec: BouncerSpec; exe, version, runDir,
   let root = runDir / ("pgbouncer-" & spec.name)
   createDir(root)
   Bouncer(spec: spec, exe: exe, version: version, root: root,
-          socketDir: socketDir, configPath: root / "pgbouncer.ini")
+          socketDir: socketDir, configPath: root / "pgbouncer.ini",
+          authFile: root / "userlist.txt")
+
+proc authFileLine(user, password: string): string =
+  ## One line of an auth file: the user name and the password, each in double
+  ## quotes, a double quote inside either written twice
+  ## (https://www.pgbouncer.org/config.html#authentication-file-format).
+  "\"" & user.replace("\"", "\"\"") & "\" \"" &
+    password.replace("\"", "\"\"") & "\"\n"
 
 proc writeConfig(b: var Bouncer; clusters: openArray[PgCluster];
                  tls: TestCa) =
@@ -103,18 +138,18 @@ proc writeConfig(b: var Bouncer; clusters: openArray[PgCluster];
     b.databases.add name
     lines.add name & " = host=" & c.socketDir & " port=" & $c.port &
       " dbname=postgres"
-  let userlist = b.root / "userlist.txt"
-  writeFile(userlist, "\"postgres\" \"\"\n")
+  # `postgres`, with no password: the console's user under `trust`.
+  writeFile(b.authFile, authFileLine("postgres", ""))
   lines.add [
     "",
     "[pgbouncer]",
     "listen_addr = 127.0.0.1",
     "listen_port = " & $b.port,
     "unix_socket_dir = " & b.socketDir,
-    "auth_type = trust",
-    "auth_file = " & userlist,
+    "auth_type = " & $b.spec.auth,
+    "auth_file = " & b.authFile,
     "admin_users = postgres",
-    "pool_mode = transaction",
+    "pool_mode = " & $b.spec.poolMode,
     "max_prepared_statements = " & $b.spec.maxPreparedStatements,
     "max_client_conn = 200",
     "default_pool_size = 10",
@@ -168,6 +203,28 @@ proc start*(b: var Bouncer; clusters: openArray[PgCluster]; tls: TestCa;
       return
   raise newException(PgBouncerError,
     "PgBouncer " & b.spec.name & " found its port taken five times")
+
+proc setAuthUsers*(b: Bouncer; users: openArray[(string, string)]) =
+  ## Replaces the instance's auth file with `users`, each a user name and its
+  ## password in plain text (which PgBouncer accepts for SCRAM), and has
+  ## PgBouncer reload its configuration (SIGHUP), which reads the file again.
+  ##
+  ## PgBouncer reads the file again only when the file looks changed to it:
+  ## another inode, size or modification time in whole seconds (`auth_loaded`
+  ## in https://github.com/pgbouncer/pgbouncer/blob/pgbouncer_1_25_1/src/loader.c).
+  ## Two passwords of the same length written within one second would look
+  ## alike, so the new file is written beside the old one and renamed over
+  ## it, which gives it an inode of its own. The reload is asynchronous: a
+  ## test waits until a connection shows the change in force.
+  var content = authFileLine("postgres", "")
+  for (user, password) in users:
+    content.add authFileLine(user, password)
+  let fresh = b.authFile & ".new"
+  writeFile(fresh, content)
+  moveFile(fresh, b.authFile)
+  if b.server.pid <= 0 or posix.kill(b.server.pid, SIGHUP) != 0:
+    raise newException(PgBouncerError, "cannot signal PgBouncer " &
+      b.spec.name & " to reload its configuration")
 
 proc stop*(b: var Bouncer) =
   ## SIGQUIT, PgBouncer's immediate shutdown, then SIGKILL after five seconds.

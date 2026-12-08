@@ -1188,6 +1188,40 @@
         "type": "github"
       }
     },
+    "nim-faststreams": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791228811,
+        "narHash": "sha256-e9OWd4ZAIUExqxsm7lQBFX/1V4vRPbR5aGONamaa/y4=",
+        "owner": "status-im",
+        "repo": "nim-faststreams",
+        "rev": "5bdef9939b483435a61aa91a6422c1a9852127b4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "status-im",
+        "ref": "v0.6.0",
+        "repo": "nim-faststreams",
+        "type": "github"
+      }
+    },
+    "nim-stew": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793287964,
+        "narHash": "sha256-jb1Oba76XRFA6gayJo71RnxH5WGQZwewPuqowXlLXgg=",
+        "owner": "status-im",
+        "repo": "nim-stew",
+        "rev": "29c11c7264289cc4c423f0e0662effbc5fdc6f61",
+        "type": "github"
+      },
+      "original": {
+        "owner": "status-im",
+        "ref": "v0.6.5",
+        "repo": "nim-stew",
+        "type": "github"
+      }
+    },
     "nix": {
       "inputs": {
         "flake-compat": [
@@ -2067,6 +2101,8 @@
           "nixos-modules",
           "git-hooks-nix"
         ],
+        "nim-faststreams": "nim-faststreams",
+        "nim-stew": "nim-stew",
         "nix-nim-development": "nix-nim-development",
         "nixos-modules": "nixos-modules",
         "nixpkgs": [

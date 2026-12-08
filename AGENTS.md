@@ -4,8 +4,9 @@ nim-faststreams-pg is a non-blocking PostgreSQL client library for Nim: libpq
 pipelines, connection pools, deadlines and cancellation, and faststreams
 buffering and output, with adapters for `std/asyncdispatch`, chronos, nginx
 worker processes and blocking code. It is in early development: the
-repository holds its build, its test harness and its documentation, and no
-library code yet.
+repository holds the first part of the library (connections, batches, pools
+and their profiles on `std/asyncdispatch`), its build, its test harness and
+its documentation.
 
 ## This repository is public
 
@@ -33,14 +34,14 @@ Work inside the dev shell: `nix develop`, or direnv (`.envrc` is
 PgBouncer 1.25, nginx, OpenSSL and every linter. The first `nix develop` on a
 machine builds the Nim compiler, which takes about five minutes.
 
-| Command               | What it does                                                       |
-| --------------------- | ------------------------------------------------------------------ |
-| `just build`          | Compiles every test program (`tests/t_*.nim`) into `build/tests/`. |
-| `just test`           | Builds, then runs every test program; each starts its own servers. |
-| `just test-one NAME`  | Builds and runs one test program: `just test-one t_harness_smoke`. |
-| `just lint`           | Runs every check CI runs, and changes nothing.                     |
-| `just fmt`            | Formats the Nim, Nix, Markdown, YAML and JSON files.               |
-| `nix build .#default` | Builds the source package consumers use.                           |
+| Command               | What it does                                                                                                     |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `just build`          | Compiles every test program (`t_*.nim` in `tests/`, `tests/unit/` and `tests/integration/`) into `build/tests/`. |
+| `just test`           | Builds, then runs every test program; each starts its own servers.                                               |
+| `just test-one NAME`  | Builds and runs one test program: `just test-one t_profiles`.                                                    |
+| `just lint`           | Runs every check CI runs, and changes nothing.                                                                   |
+| `just fmt`            | Formats the Nim, Nix, Markdown, YAML and JSON files.                                                             |
+| `nix build .#default` | Builds the source package consumers use.                                                                         |
 
 `just lint` covers Nim (`nim check` and nimpretty), the licence statements,
 public-tree hygiene, Nix, shell scripts, workflows, Markdown/YAML/JSON and
@@ -51,13 +52,15 @@ They run `just lint` and check commit messages for private references.
 
 ## Tests
 
-- The complete suite (`just test`) takes about 20 seconds on a clean
-  checkout and about 10 once compiled; the three test programs themselves
-  run in about 3 seconds, and the rest is compiling them. It is quick enough
-  to run in full before every push. While working on one test, use
-  `just test-one NAME`.
+- The complete suite (`just test`) took about 95 seconds on a clean
+  checkout when last measured, most of it compiling; the ten test programs
+  themselves run in about 30 seconds, 11 of which are the real timeouts of
+  `t_offloop_connect_timeout`. It is quick enough to run in full before every
+  push. While working on one test, use `just test-one NAME`.
 - Tests run through `just test` (not `repro test` or `ct test`), and their
-  output is also kept in `test-logs/`.
+  output is also kept in `test-logs/`. Its summary names every failed program
+  and every skipped test (a timing bound NOT MEASURED on a busy host is a
+  skipped test); only "all passed, none skipped" is fully green.
 - Tests run against real PostgreSQL 16 and 17 servers and real PgBouncer
   instances, which the harness (`tests/harness.nim`) starts for each test
   program and stops at its end. Do not write an in-process fake of libpq, of
@@ -74,14 +77,21 @@ They run `just lint` and check commit messages for private references.
   never answers or a relay that stops forwarding, says why in its header
   comment.
 - Assert a timing bound only on a quiet host, and report it as not measured
-  otherwise. Never loosen a bound to make a test pass.
+  otherwise (`tests/helpers/quiet.nim`). Never loosen a bound to make a test
+  pass.
+- Where a fault in the library can be named, show that it makes the test
+  fail: add a test switch to `src/faststreams_pg/private/test_switches.nim`
+  (read only in builds with `-d:faststreamsPgTestSwitches`, which the tests
+  are), and have the test program run itself again with the switch set
+  (`tests/helpers/faults.nim`) and assert which of its tests the fault broke.
 
 ## Layout
 
-`tests/` holds the test programs (`t_*.nim`) and the harness;
-`scripts/` the licence and public-hygiene checks; `docs/users/` and
-`docs/contributors/` the documentation, the latter with a full map of the
-repository. Library code will live in `src/`.
+`src/faststreams_pg/` holds the library; `tests/` the harness and its own
+test programs, `tests/unit/` and `tests/integration/` the library's, and
+`tests/helpers/` what they share; `scripts/` the licence and public-hygiene
+checks; `docs/users/` and `docs/contributors/` the documentation, the latter
+with a full map of the repository.
 
 ## Branches
 
