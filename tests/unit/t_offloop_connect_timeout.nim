@@ -2,7 +2,7 @@
 
 ## test_off_loop_handshake_ends_after_its_loop_gave_up: an off-loop
 ## connection handshake that the event loop stopped waiting for still ends
-## (src/faststreams_pg/driver.nim, OPENING A CONNECTION), because its
+## (src/faststreams_pg/core/connection.nim, OPENING A CONNECTION), because its
 ## connection string carries libpq's `connect_timeout`
 ## (`withConnectTimeout`): the loop's own timeout in whole seconds, at least
 ## 2 (https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-CONNECT-CONNECT-TIMEOUT).

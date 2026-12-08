@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ## test_verified_tls_policy_refusals: a target that requires verified TLS
-## (src/faststreams_pg/verified_tls.nim) is refused before anything is sent
+## (src/faststreams_pg/core/verified_tls.nim) is refused before anything is sent
 ## unless its connection never leaves the host or verifies the server's
 ## certificate and name against a CA its string names; and the policy judges
 ## what libpq would really use, the environment and service files included

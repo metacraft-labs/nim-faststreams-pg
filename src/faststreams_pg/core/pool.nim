@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## A pool of connections (core/connection.nim) to a single target, a
+## PostgreSQL server or a PgBouncer database, as the core holds it: its
+## bookkeeping, the decisions of `acquire` and `release`, and its handshake
+## and refill as procedures (core/procedures.nim). The adapter
+## (asyncdispatch.nim) owns everything that waits: the futures of callers
+## waiting in `acquire`, the timers, and running the procedures.
+##
+## A pool proves its capability profile when it starts (the self-test,
+## core/selftest.nim): a pool whose self-test failed refuses every `acquire`
+## with the reason.
+##
+## A connection that failed, or that comes back still inside a transaction,
+## is closed instead of being reused: with transaction pooling, one caller's
+## transaction must never reach the server connection the next caller gets.
+##
+## ON DEMAND OR WARM:
+## * ON DEMAND (the default; a good fit when handshakes run off the loop):
+##   `acquire` opens a new connection when none is idle and the pool has not
+##   reached its size, and `release` opens one for a waiting caller when it
+##   has to close the connection it got back.
+## * WARM (`warm = true`; a good fit when handshakes run on the loop and a
+##   request must never wait for one): requests never run a handshake.
+##   `start` opens the pool to its full size once the self-test has passed,
+##   and `acquire` never opens a connection itself: it takes an idle one, or
+##   waits until one is released or opened, for at most `acquireTimeoutMs`,
+##   even while the pool is not full. Whenever the pool closes a connection
+##   (it failed, came back inside a transaction, or was retired), the REFILL
+##   opens its replacement in the background, ONE CONNECTION AFTER ANOTHER,
+##   so a pool never has more than one handshake in progress. The adapter
+##   starts the refill from its loop, never inside the call that closed the
+##   connection, so a request that returns a broken connection does not pay
+##   for the new handshake either. After a failed attempt the refill waits a
+##   RANDOM time, drawn uniformly between 0 and the current STEP (full
+##   jitter, `refillWaitMs`; see
+##   https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/),
+##   so that processes which lost their connections at the same moment, for
+##   instance when a PgBouncer restarted, spread their retries out. The step
+##   (`refillDelayMs`) is 1 s after the first failure, doubles with each
+##   further one up to 30 s, and drops back to 1 s after a success. Each pool
+##   draws from a random generator of its own, a std/random state seeded from
+##   the operating system's random source (std/sysrand) rather than from a
+##   fixed value, so pools in processes forked from the same parent do not
+##   draw the same waits. Tests replace that source (`jitter`) and the clock
+##   the adapter waits on. Every replacement is opened through the pool's
+##   rotating target (core/rotating_target.nim), so the refill also picks up
+##   a rotated credential. `close` stops the refill, and a replacement that
+##   finishes afterwards is closed.
+##
+## A WITHHELD POOL (`withhold`) is one its owner must not open, for example
+## because its credential has no share of the server's connection budget.
+## `start` does nothing for it (no self-test, no connection), and every
+## `acquire` is refused with the reason given (`PoolRefused`), just as for a
+## pool whose self-test failed.
+##
+## COUNTERS, for tests and status reports: `opened` (connections the pool
+## has opened in all, not counting the self-test's), `handshaking`
+## (handshakes in progress now) and `maxHandshaking` (the highest that number
+## has been), and `refillFailures` (replacements that failed in a row).
+
+import std/[deques, monotimes, random, sysrand, times]
+import ../private/libpq
+import ./[types, connection, procedures, rotating_target]
+
+type
+  PoolBinding* = ref object of RootObj
+    ## An adapter's own state for a pool.
+
+  PoolWaiter* = ref object of RootObj
+    ## A caller waiting in `acquire`, as the adapter represents it.
+    abandoned*: bool ## the caller stopped waiting; no connection goes to it
+
+  Jitter* = proc (): float {.closure, gcsafe.}
+    ## Replaces the random source of a warm pool's refill: each call returns
+    ## the fraction, in [0, 1], of the current step to wait (full jitter,
+    ## module header). Left nil outside tests, which means the pool's own
+    ## `rng`; tests set it to know the waits in advance.
+
+  PgPool* = ref object
+    rt: RotatingTarget ## the target and how its credential is re-resolved
+                       ## (core/rotating_target.nim); every new connection
+                       ## goes through it
+    binding: PoolBinding
+    name*: string      ## for messages; never a secret
+    profile*: PoolProfile
+    maxSize*: int
+    acquireTimeoutMs*: int
+    idle: seq[PgConnection]
+    open*: int         ## connections open right now, idle or lent out
+    waiters: Deque[PoolWaiter]
+    started*: bool
+    refused*: string ## why the pool refuses to serve (a failed self-test, or why it is withheld); "" when it serves
+    withheld*: bool    ## set by `withhold`: the pool must never be opened (module header)
+    opened*: int       ## how many connections the pool has opened in all
+    warm*: bool        ## kept at its full size by a background refill (module header)
+    handshaking*: int  ## handshakes in progress
+    maxHandshaking*: int ## the most handshakes that were ever in progress together
+    refillFailures*: int ## replacements that failed in a row; a success resets it to 0
+    refilling: bool    ## a refill is running (never more than one per pool)
+    refillQueued: bool ## a refill is scheduled on the loop but has not started
+    closed: bool       ## set by `close`, cleared by the next `start`
+    jitter*: Jitter    ## where the random fraction of the step comes from; nil means `rng`
+    rng: Rand          ## this pool's own random generator (module header)
+
+  AcquireKind* = enum
+    acquireIdle ## `conn` is an idle connection for the caller
+    acquireOpen ## open a connection for the caller (already counted open)
+    acquireWait ## wait until one is handed out
+
+  AcquireDecision* = object
+    kind*: AcquireKind
+    conn*: PgConnection ## for `acquireIdle`
+    refill*: bool       ## the pool closed a connection: schedule the refill
+    deadline*: MonoTime ## for `acquireWait`: when the caller stops waiting (`PoolTimeout`)
+
+  ReleaseDecision* = object
+    refill*: bool ## schedule the refill
+    reopenFor*: PoolWaiter ## open a connection for this caller (already counted open)
+
+method deliver*(w: PoolWaiter; c: PgConnection) {.base, gcsafe.} =
+  ## Hands `c` to the waiting caller.
+  discard
+
+const
+  RefillFirstDelayMs* = 1_000 ## the step after the first failed replacement
+  RefillMaxDelayMs* = 30_000  ## the step doubles up to this
+  PoolConnectTimeoutMs = 10_000 ## how long each of the pool's connections may take to open
+
+proc refillDelayMs*(failures: int): int =
+  ## The STEP that follows `failures` failed replacements in a row: 1 s,
+  ## doubled for each further failure, capped at 30 s, and 0 when nothing
+  ## failed. The refill waits a random part of it (`refillWaitMs`), never
+  ## longer.
+  if failures <= 0: return 0
+  # A shift of 5 already passes the cap (32 s), so it cannot overflow.
+  min(RefillMaxDelayMs, RefillFirstDelayMs shl min(failures - 1, 5))
+
+proc jitteredMs*(stepMs: int; fraction: float): int =
+  ## `fraction` times `stepMs`, truncated to milliseconds: a wait between 0
+  ## and `stepMs` (full jitter,
+  ## https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/).
+  ## An injected source that returns a fraction outside [0, 1], or NaN, is
+  ## clamped into range, so a wait is never negative and never longer than
+  ## the step.
+  let f = if fraction >= 0.0: min(fraction, 1.0) else: 0.0 # a NaN fails every comparison: 0
+  int(f * float(stepMs))
+
+proc poolRand(): Rand =
+  ## A random generator for one pool, seeded with 8 bytes from the operating
+  ## system (std/sysrand). Seeding it here, instead of using std/random's
+  ## process-wide state, keeps processes forked from one parent from sharing
+  ## a sequence when that state was first used before the fork. Should the
+  ## operating system's source fail, which it does not on the supported
+  ## hosts, std/random seeds the generator itself (`initRand()`, which also
+  ## reads the operating system): never a fixed seed.
+  var bytes: array[8, byte]
+  var seed: int64 = 0
+  if urandom(bytes):
+    copyMem(seed.addr, bytes[0].addr, sizeof(seed))
+  if seed == 0: initRand() else: initRand(seed)
+
+proc createPool*(name, target: string; profile: PoolProfile; maxSize: int;
+                 acquireTimeoutMs: int; reresolve: Reresolver;
+                 offLoopConnect, warm: bool; binding: PoolBinding): PgPool =
+  ## A pool for an adapter, which keeps its own state in `binding`. The
+  ## adapter's `newPgPool` documents the parameters.
+  PgPool(name: name, rt: newRotatingTarget(target, reresolve, offLoopConnect),
+         binding: binding, profile: profile, maxSize: maxSize,
+         acquireTimeoutMs: acquireTimeoutMs, waiters: initDeque[PoolWaiter](),
+         warm: warm, rng: poolRand())
+
+proc binding*(p: PgPool): PoolBinding = p.binding
+  ## The adapter's state for the pool.
+
+proc refillWaitMs*(p: PgPool; failures: int): int =
+  ## How long the refill waits after `failures` failed replacements in a
+  ## row: a uniform draw between 0 and the step `refillDelayMs(failures)`,
+  ## from the pool's random generator, or from `jitter` when it is set
+  ## (module header). 0 when nothing failed.
+  let step = refillDelayMs(failures)
+  if step == 0: return 0
+  jitteredMs(step, if p.jitter != nil: p.jitter() else: p.rng.rand(1.0))
+
+proc rotation*(p: PgPool): RotatingTarget = p.rt
+  ## The pool's rotating target, whose counters tests read.
+
+proc idleCount*(p: PgPool): int = p.idle.len
+
+proc withhold*(p: PgPool; reason: string) =
+  ## Marks the pool as withheld (module header): it will not start, and every
+  ## `acquire` is refused with `reason`.
+  p.withheld = true
+  p.refused = reason
+
+proc close*(p: PgPool) =
+  ## Closes the idle connections. A warm pool also stops refilling until the
+  ## next `start`; a replacement still being opened is closed when it
+  ## arrives.
+  p.closed = true
+  for c in p.idle: c.closeConnection()
+  p.open -= p.idle.len
+  p.idle.setLen(0)
+
+proc handOut(p: PgPool; c: PgConnection): bool =
+  ## Hands `c` to the earliest caller still waiting in `acquire`; false if
+  ## there is none.
+  while p.waiters.len > 0:
+    let w = p.waiters.popFirst()
+    if w.abandoned: continue # that caller's acquire timed out
+    w.deliver(c)
+    return true
+  false
+
+# Starting
+
+proc finishStart*(p: PgPool; reason: string) =
+  ## Records the self-test's verdict. If it failed, for any reason the
+  ## self-test reports, the verified-TLS policy's refusal of a connection
+  ## string included, the pool refuses every `acquire` with the reason
+  ## (`PoolRefused`), and this raises `PoolSelfTestError` carrying it; a
+  ## later `start` that passes makes it serve again. The adapter then starts
+  ## a warm pool's refill.
+  p.started = true
+  p.refused = reason
+  if reason.len > 0:
+    raise newException(PoolSelfTestError, "pool " & p.name & " (" &
+                       $p.profile & ") failed its self-test: " & reason)
+  p.closed = false
+
+# Acquiring and releasing
+
+proc beginAcquire*(p: PgPool): AcquireDecision =
+  ## How `acquire` serves its caller: an idle connection, or else, for an
+  ## on-demand pool that is not full, a new one, or else the first one
+  ## released (or, in a warm pool, opened by the refill). A warm pool never
+  ## opens one here. Raises `PoolRefused` when the pool refuses to serve.
+  # Check the refusal first, so that a withheld pool, which is never
+  # started, reports its reason.
+  if p.refused.len > 0:
+    raise newException(PoolRefused, "pool " & p.name &
+                       " refuses to serve: " & p.refused)
+  if not p.started:
+    raise newException(PoolRefused, "pool " & p.name &
+                       " was not started (no self-test)")
+  while p.idle.len > 0:
+    let c = p.idle.pop()
+    if c.isOpen: return AcquireDecision(kind: acquireIdle, conn: c,
+                                        refill: result.refill)
+    dec p.open
+    result.refill = true
+  if not p.warm and p.open < p.maxSize:
+    inc p.open
+    result.kind = acquireOpen
+    return
+  result.kind = acquireWait
+  result.deadline = getMonoTime() + initDuration(
+      milliseconds = p.acquireTimeoutMs)
+
+proc wait*(p: PgPool; w: PoolWaiter) =
+  ## Queues a caller of `acquire` that waits for a connection.
+  p.waiters.addLast w
+
+proc openFailed*(p: PgPool) =
+  ## A connection the pool counted open could not be opened.
+  dec p.open
+
+proc timeoutMessage*(p: PgPool): string =
+  ## What `PoolTimeout` says when `acquire` waited in vain.
+  "no connection of pool " & p.name & " within " & $p.acquireTimeoutMs & " ms"
+
+proc beginRelease*(p: PgPool; c: PgConnection): ReleaseDecision =
+  ## Takes a connection back. A connection that failed, is retired or is
+  ## still inside a transaction is closed instead of reused; a warm pool
+  ## then refills in the background, and an on-demand pool opens a
+  ## replacement for the first caller waiting.
+  let reuse = c.isOpen and not c.retire and c.transactionStatus == PQTRANS_IDLE
+  if not reuse:
+    c.closeConnection()
+    dec p.open
+  if p.warm:
+    if reuse:
+      if not p.handOut(c): p.idle.add c
+    else:
+      result.refill = true
+    return
+  while p.waiters.len > 0:
+    let w = p.waiters.popFirst()
+    if w.abandoned: continue
+    if reuse:
+      w.deliver(c)
+      return
+    # Open a new connection for that caller in place of the closed one.
+    inc p.open
+    result.reopenFor = w
+    return
+  if reuse: p.idle.add c
+
+# The handshake and the refill
+
+proc handshakeProcedure*(p: PgPool; ctx: StepContext): Procedure =
+  ## Opens one new connection for the pool through its rotating target, and
+  ## counts it; the connection is left in `ctx` (`connected`).
+  result = iterator (): Step {.closure.} =
+    inc p.handshaking
+    p.maxHandshaking = max(p.maxHandshaking, p.handshaking)
+    try:
+      let connecting = p.rt.connectProcedure(p.profile, PoolConnectTimeoutMs,
+                                             ctx)
+      for s in connecting(): yield s
+      discard ctx.connected()
+      inc p.opened
+    finally:
+      dec p.handshaking
+
+proc requestRefill*(p: PgPool): bool =
+  ## Whether the adapter must schedule a warm pool's refill on its loop: not
+  ## for an on-demand or closed pool, nor when one is running or scheduled
+  ## already. A true answer counts the refill as scheduled.
+  if not p.warm or p.closed or p.refilling or p.refillQueued: return false
+  p.refillQueued = true
+  true
+
+proc refillDue*(p: PgPool): bool =
+  ## Called from the loop where the adapter scheduled the refill: whether to
+  ## run it now (`refillProcedure`), since the pool may have been filled or
+  ## closed meanwhile.
+  p.refillQueued = false
+  not p.refilling and not p.closed and p.open < p.maxSize
+
+proc logRefillFailure(p: PgPool; msg: string; waitMs: int) =
+  try:
+    stderr.writeLine "faststreams_pg: pool ", p.name,
+                     ": a replacement connection failed (", msg,
+                     "); retrying in ", waitMs,
+                     " ms (a random wait within the step of ",
+                     refillDelayMs(p.refillFailures), " ms)"
+  except IOError: discard # failing to log must not stop the refill
+
+proc refillProcedure*(p: PgPool; ctx: StepContext): Procedure =
+  ## Opens replacements, one at a time, until the pool is back at its size,
+  ## waiting `refillWaitMs` (a random part of the step `refillDelayMs`) after
+  ## every failure (module header). Ends once the pool is full or closed.
+  result = iterator (): Step {.closure.} =
+    p.refilling = true
+    try:
+      while not p.closed and p.open < p.maxSize:
+        inc p.open # a connection counts as open while it is being opened
+        var c: PgConnection = nil
+        var failure: ref CatchableError = nil
+        try:
+          let opening = p.handshakeProcedure(ctx)
+          for s in opening(): yield s
+          c = ctx.connected()
+        except CatchableError as e:
+          failure = e
+        if failure != nil:
+          dec p.open
+          inc p.refillFailures
+          let ms = p.refillWaitMs(p.refillFailures)
+          p.logRefillFailure(failure.msg, ms)
+          yield sleepStep(ms)
+          continue
+        p.refillFailures = 0
+        if p.closed:
+          c.closeConnection()
+          dec p.open
+          break
+        if not p.handOut(c): p.idle.add c
+    finally:
+      p.refilling = false

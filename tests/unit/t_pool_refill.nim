@@ -2,7 +2,7 @@
 
 ## test_warm_pool_refill_schedule: a warm pool's request path never opens a
 ## connection, and its background refill retries on a jittered, doubling
-## schedule (src/faststreams_pg/pool.nim, ON DEMAND OR WARM).
+## schedule (src/faststreams_pg/core/pool.nim, ON DEMAND OR WARM).
 ##
 ## 1. THE STEP: `refillDelayMs` gives 1 s after one failed replacement,
 ##    doubles with each further failure until it reaches 30 s at the sixth,

@@ -1,0 +1,498 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## PostgreSQL connections over libpq, as the core holds them: how one is
+## opened (on the event loop's thread or on a helper thread), switched to
+## non-blocking pipeline mode, watched for notifications and closed.
+##
+## NO WAITING. A connection is put into libpq's non-blocking mode
+## (`PQsetnonblocking`), and nothing here ever waits. An operation that
+## would have to wait for its socket reports what it needs instead (`Need`):
+## the socket readable, the socket writable, or nothing because it has
+## finished; which socket, since the socket can change while a connection is
+## being opened (libpq says so of `PQsocket`,
+## https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS);
+## and, when time bounds the operation, the instant by which it must be
+## resumed whatever the socket does. The adapter (asyncdispatch.nim) waits
+## for that in its own loop's way and calls the core again. The adapter
+## also holds the socket's registration with its loop (`ConnBinding`), which
+## the core removes (`unbind`) before libpq closes the socket.
+## Reference: https://www.postgresql.org/docs/17/libpq-async.html
+##
+## OPENING A CONNECTION. Even without any waiting, a handshake costs CPU
+## time: libpq does the authentication's computation inside `PQconnectPoll`,
+## synchronously. For SCRAM-SHA-256 that means PBKDF2 over the password, by
+## default 4096 rounds of HMAC-SHA-256 (RFC 5802 §3, RFC 7677;
+## https://www.postgresql.org/docs/17/sasl-authentication.html), and for TLS
+## the key exchange and the certificate checks; a single `PQconnectPoll` call
+## has been measured taking 1.7 to 2.3 ms on a 32-CPU host. A connection
+## therefore opens in one of two ways:
+## * ON THE LOOP (`OnLoopOpen`): `PQconnectStart` and then `PQconnectPoll`,
+##   each step reporting the socket it waits on. Nothing blocks, but the loop
+##   pays for the work of every `PQconnectPoll` call.
+## * OFF THE LOOP (`OffLoopOpen`): a helper thread runs the entire
+##   handshake, name resolution included, with a blocking `PQconnectdb`, and
+##   passes the finished connection back to the loop over a channel, waking
+##   the loop through the adapter's own means (`WakeProc`). The loop then
+##   turns on non-blocking pipeline mode and treats the connection like any
+##   other. libpq permits handing a connection from one thread to another
+##   provided only one thread uses it at any time
+##   (https://www.postgresql.org/docs/17/libpq-threading.html).
+## Either way the loop waits no longer than the connect timeout. If the
+## helper thread finishes after that, the loop closes the late connection
+## when it arrives. A program whose loop must answer within a latency bound
+## opens its connections off the loop. A pool counts a connection being
+## opened as open, so its size also bounds the helper threads the loop is
+## waiting for. Once the loop has given up on a handshake, though, nothing
+## counts it any more, and libpq itself has to bring it to an end: the
+## helper thread's connection string carries a `connect_timeout`
+## (`withConnectTimeout`), the loop's timeout in whole seconds, rounded down
+## but never below libpq's minimum of 2. libpq counts it from the start of
+## the handshake, so the thread finishes by about the time the loop gives up
+## or, when the loop's timeout is below that minimum, about 2 seconds after
+## the handshake began. Without it, a server that accepts the TCP connection
+## but never replies would keep the thread forever, and an unreachable one
+## would keep it for the operating system's TCP connect timeout: one more
+## stuck thread for every retry while an outage lasts.
+##
+## A connection error names the target as libpq reads it, with the password
+## and every other secret masked (private/conninfo.nim), so that it can be
+## logged. A connection string libpq cannot parse is refused before anything
+## is sent, without libpq's message about it, which can quote the string,
+## the password included.
+##
+## LISTEN/NOTIFY. `subscribe` adds a channel to the session's
+## subscriptions. libpq collects notifications whenever it reads from the
+## connection (`consume`), while a batch runs or while a notification wait
+## (`beginNotificationWait`) lasts, and each one goes to the handlers
+## subscribed to its channel. Subscriptions need a session of their own (the
+## `session` profile), because a transaction pooler moves a client between
+## server connections (https://www.postgresql.org/docs/17/sql-listen.html).
+
+import std/[monotimes, options, strutils, tables, times]
+import ../private/[conninfo, libpq]
+import ./types
+when defined(faststreamsPgTestSwitches):
+  import std/os
+  import ../private/test_switches
+
+type
+  Wait* = enum
+    ## What an operation waits for before the core can go on with it.
+    waitNone      ## nothing: the operation has finished
+    waitRead      ## the socket readable
+    waitWrite     ## the socket writable
+    waitReadWrite ## either: a flush, which must also read what the server sends
+
+  Need* = object
+    ## What the core needs before it is called again (module header, NO
+    ## WAITING).
+    wait*: Wait
+    fd*: cint ## the socket to wait on
+    deadline*: Option[MonoTime] ## resume by then, ready or not
+
+  ConnBinding* = ref object of RootObj
+    ## An adapter's hold on a connection's socket: its registration with the
+    ## adapter's event loop. The core calls `unbind` before libpq closes the
+    ## socket.
+
+  PgConnection* = ref object
+    conn: PGconn
+    binding: ConnBinding
+    profile*: PoolProfile
+    target*: string ## its connection string, every secret masked
+    prepared: OrderedTable[string, bool] ## statement names this connection prepared, oldest first
+    busy: bool
+    broken*: bool   ## set once the connection has failed; it is not used again
+    retire*: bool   ## its holder may go on using it, but the pool closes it on release
+    subscribers: Table[string, seq[NotifyHandler]]
+    preparedLimit: int
+
+method unbind*(b: ConnBinding) {.base, gcsafe.} =
+  ## Removes the socket from the adapter's event loop, without closing it:
+  ## libpq closes it right after.
+  discard
+
+proc millisUntil*(deadline: MonoTime): int =
+  ## The milliseconds left until `deadline`, rounded up, so that a wait of
+  ## that length never ends before the deadline; 0 or less once it has
+  ## passed.
+  let ns = (deadline - getMonoTime()).inNanoseconds
+  if ns <= 0: int(ns div 1_000_000)
+  else: int((ns + 999_999) div 1_000_000)
+
+# Errors
+
+proc lost*(c: PgConnection; what: string): ref PgDriverError =
+  ## The error of a connection that failed while in use: it is marked broken
+  ## and is not used again.
+  c.broken = true
+  driverError(what & ": " & ($PQerrorMessage(c.conn)).strip, "08006")
+
+proc openError*(c: PgConnection; msg: string): ref PgDriverError =
+  ## The error of a connection that could not be opened, naming its target
+  ## with every secret masked (module header).
+  driverError("cannot connect to PostgreSQL (" & c.target & "): " & msg,
+              "08001")
+
+# The connection as the core and its adapter see it
+
+proc newConnection*(conninfo: string; profile: PoolProfile;
+                    binding: ConnBinding): PgConnection =
+  ## A connection to `conninfo`, not yet opened, whose socket the adapter
+  ## holds through `binding`. Raises `PgDriverError` with SQLSTATE 08001 if
+  ## libpq cannot parse `conninfo` (module header).
+  let shown = redactedConnInfo(conninfo)
+  if shown.isNone:
+    # libpq would refuse it too, with a message that can quote the string,
+    # the password included (private/conninfo.nim).
+    raise driverError("cannot connect to PostgreSQL: libpq cannot parse the " &
+                      "connection string (its message is not shown, since " &
+                      "it can quote the string, the password included)",
+                      "08001")
+  PgConnection(profile: profile, target: shown.get, binding: binding,
+               preparedLimit: (if profile ==
+                   session: SessionStatementCache else: high(int)))
+
+proc binding*(c: PgConnection): ConnBinding = c.binding
+  ## The adapter's hold on the connection's socket.
+
+proc libpqConn*(c: PgConnection): PGconn = c.conn
+  ## The libpq connection, for the core's batches (core/batch.nim).
+
+proc busy*(c: PgConnection): bool = c.busy
+  ## A batch or a notification wait is using the connection.
+
+proc `busy=`*(c: PgConnection; value: bool) = c.busy = value
+
+proc preparedSet*(c: PgConnection): var OrderedTable[string, bool] =
+  ## The statement names the connection has prepared, oldest first: the
+  ## record a batch keeps exact (core/batch.nim, BATCHES).
+  c.prepared
+
+proc preparedLimit*(c: PgConnection): int = c.preparedLimit
+  ## How many named statements the connection keeps prepared at most.
+
+proc closeConnection*(c: PgConnection) =
+  ## Removes the socket from the adapter's loop, then closes the libpq
+  ## connection. Does nothing when it is closed already.
+  if c.conn.isNil: return
+  if c.binding != nil: c.binding.unbind()
+  PQfinish(c.conn)
+  c.conn = PGconn(nil)
+  c.broken = true
+
+proc close*(c: PgConnection) =
+  ## Closes the connection; it is not used again.
+  c.closeConnection()
+
+proc isOpen*(c: PgConnection): bool = not c.conn.isNil and not c.broken
+
+proc backendPid*(c: PgConnection): int =
+  ## The backend process id the server reported when the connection opened.
+  ## Through PgBouncer it is not a server process's id; ask
+  ## `SELECT pg_backend_pid()` for that.
+  int(PQbackendPID(c.conn))
+
+proc transactionStatus*(c: PgConnection): PGTransactionStatusType =
+  PQtransactionStatus(c.conn)
+
+proc preparedNames*(c: PgConnection): seq[string] =
+  for k in c.prepared.keys: result.add k
+
+# Opening on the loop (module header, OPENING A CONNECTION)
+
+const
+  MinConnectTimeoutS = 2
+    ## libpq treats a `connect_timeout` of 1 as 2 seconds
+    ## (https://www.postgresql.org/docs/16/libpq-connect.html#LIBPQ-CONNECT-CONNECT-TIMEOUT),
+    ## so 2 is the smallest value it applies as given.
+
+proc withConnectTimeout*(conninfo: string; timeoutMs: int): string =
+  ## Returns `conninfo` with libpq's `connect_timeout` added: `timeoutMs` in
+  ## whole seconds, rounded down so that libpq never waits longer than the
+  ## caller, but never below `MinConnectTimeoutS` (module header, OPENING A
+  ## CONNECTION). When a keyword appears twice libpq uses the last one, so
+  ## appending it bounds the handshake whatever `conninfo` already contains.
+  ## A URI gets it as a query parameter.
+  let seconds = max(MinConnectTimeoutS, timeoutMs div 1000)
+  if conninfo.startsWith("postgresql://") or conninfo.startsWith("postgres://"):
+    conninfo & (if '?' in conninfo: "&" else: "?") & "connect_timeout=" & $seconds
+  elif conninfo.len == 0:
+    "connect_timeout=" & $seconds
+  else:
+    conninfo & " connect_timeout=" & $seconds
+
+proc testHandshakeDelayMs(): int =
+  ## Test builds only: the delay `FASTSTREAMS_PG_TEST_HANDSHAKE_MS` asks for
+  ## before a handshake (private/test_switches.nim), spent on the loop for an
+  ## on-loop connect and on the helper thread for an off-loop one. Always 0
+  ## in other builds.
+  when defined(faststreamsPgTestSwitches):
+    try: max(0, parseInt(switchValue(handshakeDelaySwitch)))
+    except ValueError: 0
+  else:
+    0
+
+proc enterPipelineMode(c: PgConnection): string =
+  ## Switches a finished handshake's connection to non-blocking pipeline
+  ## mode; "" when that worked, otherwise what failed.
+  if PQsetnonblocking(c.conn, 1) != 0:
+    return "cannot switch to non-blocking mode"
+  if PQenterPipelineMode(c.conn) != 1:
+    return "cannot enter pipeline mode"
+  ""
+
+type
+  OnLoopOpen* = ref object
+    ## A handshake on the loop: `PQconnectStart`, then a `PQconnectPoll` each
+    ## time the socket it waits on is ready, until the deadline.
+    c: PgConnection
+    timeoutMs: int
+    deadline: MonoTime
+    status: PostgresPollingStatusType
+
+proc fail(o: OnLoopOpen; msg: string): ref PgDriverError =
+  ## Closes the half-open connection and returns its error.
+  result = o.c.openError(msg)
+  o.c.closeConnection()
+
+proc advance(o: OnLoopOpen): Need =
+  ## Follows libpq's polling status until the handshake waits on its socket
+  ## or has finished.
+  while true:
+    case o.status
+    of PGRES_POLLING_OK:
+      let problem = o.c.enterPipelineMode()
+      if problem.len > 0: raise o.fail(problem)
+      return Need(wait: waitNone, fd: PQsocket(o.c.conn))
+    of PGRES_POLLING_FAILED:
+      raise o.fail(($PQerrorMessage(o.c.conn)).strip)
+    of PGRES_POLLING_READING, PGRES_POLLING_WRITING:
+      let fd = PQsocket(o.c.conn)
+      if fd < 0: raise o.fail("no socket")
+      let wait = if o.status == PGRES_POLLING_READING: waitRead else: waitWrite
+      return Need(wait: wait, fd: fd, deadline: some(o.deadline))
+    of PGRES_POLLING_ACTIVE:
+      discard
+    o.status = PQconnectPoll(o.c.conn)
+
+proc startOnLoop*(c: PgConnection; conninfo: string;
+                  timeoutMs: int): (OnLoopOpen, Need) =
+  ## Starts `c`'s handshake on the calling thread and returns it with what
+  ## it needs first: the socket writable (libpq's first polling status), or,
+  ## once `timeoutMs` has passed, `timedOut`. Raises `PgDriverError` (08001)
+  ## when libpq refuses at once.
+  c.conn = PQconnectStart(conninfo.cstring)
+  if c.conn.isNil:
+    raise driverError("libpq could not allocate a connection", "08001")
+  when defined(faststreamsPgTestSwitches):
+    let delay = testHandshakeDelayMs()
+    if delay > 0: sleep(delay) # on the loop, where this mode does the handshake's work
+  let o = OnLoopOpen(c: c, timeoutMs: timeoutMs, status: PGRES_POLLING_WRITING,
+                     deadline: getMonoTime() + initDuration(
+                         milliseconds = timeoutMs))
+  if PQstatus(c.conn) == CONNECTION_BAD:
+    raise o.fail(($PQerrorMessage(c.conn)).strip)
+  (o, o.advance())
+
+proc resume*(o: OnLoopOpen): Need =
+  ## Goes on with the handshake once the socket is ready, and returns what
+  ## it needs next; `waitNone` once the connection is open, in non-blocking
+  ## pipeline mode, on the socket the need names. Raises `PgDriverError`
+  ## (08001), having closed the connection, when the handshake fails.
+  o.status = PQconnectPoll(o.c.conn)
+  o.advance()
+
+proc timedOut*(o: OnLoopOpen): ref PgDriverError =
+  ## The deadline passed before the handshake finished: closes the
+  ## connection, which also takes its socket off the adapter's loop, and
+  ## returns the error to raise.
+  o.fail("timed out after " & $o.timeoutMs & " ms")
+
+# Opening off the loop (module header, OPENING A CONNECTION)
+
+type
+  WakeProc* = proc (ctx: pointer) {.nimcall, gcsafe.}
+    ## Wakes the adapter's loop from the helper thread once the handshake's
+    ## result is in the channel; `ctx` is what the adapter passed with it.
+
+  HandshakeOutcome = object
+    ## The result of a helper thread's handshake: the connection, or nil and
+    ## libpq's error message.
+    conn: pointer
+    error: string
+
+  HandshakeArgs = object
+    conninfo: string
+    ch: ptr Channel[HandshakeOutcome]
+    wake: WakeProc
+    wakeCtx: pointer
+    testDelayMs: int ## test builds only: how long to block first (`testHandshakeDelayMs`)
+
+  OffLoopOpen* = ref object
+    ## A handshake running on a helper thread, tracked from its start until
+    ## the loop has joined the thread.
+    c: PgConnection
+    conninfo: string ## what the thread connects with: the caller's, bounded by `connect_timeout`
+    timeoutMs: int
+    deadline*: MonoTime ## when the loop stops waiting for it (`timedOut`)
+    thread: Thread[HandshakeArgs]
+    ch: ptr Channel[HandshakeOutcome]
+    outcome: HandshakeOutcome
+    abandoned*: bool ## the loop gave up waiting; a connection that arrives later is closed
+
+proc handshakeThread(a: HandshakeArgs) {.thread.} =
+  ## Runs on the helper thread: a blocking handshake (name resolution, TLS,
+  ## authentication), whose result is sent to the loop before the loop is
+  ## woken. It raises nothing.
+  var o: HandshakeOutcome
+  when defined(faststreamsPgTestSwitches):
+    if a.testDelayMs > 0: sleep(a.testDelayMs)
+  let conn = PQconnectdb(a.conninfo.cstring)
+  if conn.isNil:
+    o.error = "libpq could not allocate a connection"
+  elif PQstatus(conn) != CONNECTION_OK:
+    o.error = ($PQerrorMessage(conn)).strip
+    PQfinish(conn)
+  else:
+    o.conn = pointer(conn)
+  a.ch[].send(o)
+  a.wake(a.wakeCtx)
+
+proc prepareOffLoop*(c: PgConnection; conninfo: string;
+                     timeoutMs: int): OffLoopOpen =
+  ## A handshake of `c` for a helper thread, with its channel; `startThread`
+  ## starts it. The thread's connection string carries libpq's own time
+  ## limit as well, so the handshake still ends after the loop stops waiting
+  ## for it (module header, OPENING A CONNECTION).
+  var bounded = withConnectTimeout(conninfo, timeoutMs)
+  when defined(faststreamsPgTestSwitches):
+    # The fault of test_off_loop_handshake_ends_after_its_loop_gave_up:
+    # libpq is not told to give up.
+    if switchValue(offLoopSwitch) == "no_connect_timeout":
+      bounded = conninfo
+  result = OffLoopOpen(c: c, conninfo: bounded, timeoutMs: timeoutMs,
+                       deadline: getMonoTime() + initDuration(
+                           milliseconds = timeoutMs))
+  result.ch = createShared(Channel[HandshakeOutcome])
+  result.ch[].open()
+
+proc freeChannel(o: OffLoopOpen) =
+  if o.ch != nil:
+    o.ch[].close()
+    deallocShared(o.ch)
+    o.ch = nil
+
+proc dispose*(o: OffLoopOpen) =
+  ## Frees the channel of a handshake whose thread was never started.
+  o.freeChannel()
+
+proc startThread*(o: OffLoopOpen; wake: WakeProc; wakeCtx: pointer) =
+  ## Starts the handshake on a new helper thread, which calls
+  ## `wake(wakeCtx)` once its result is in the channel. Raises, having freed
+  ## the channel, when the thread cannot be created.
+  try:
+    createThread(o.thread, handshakeThread, HandshakeArgs(
+        conninfo: o.conninfo, ch: o.ch, wake: wake, wakeCtx: wakeCtx,
+        testDelayMs: testHandshakeDelayMs()))
+  except CatchableError:
+    o.freeChannel()
+    raise
+
+proc receive*(o: OffLoopOpen): bool =
+  ## Takes the thread's result from the channel, once the loop was woken,
+  ## and frees the channel (sending it was the last thing the thread did
+  ## with it); false when there is no result yet.
+  if o.ch == nil: return false
+  let (ok, outcome) = o.ch[].tryRecv()
+  if not ok: return false
+  o.outcome = outcome
+  o.freeChannel()
+  true
+
+proc closeLate*(o: OffLoopOpen) =
+  ## Closes the connection of a handshake the loop gave up on, which
+  ## arrived after all.
+  if o.outcome.conn != nil:
+    PQfinish(PGconn(o.outcome.conn))
+    o.outcome.conn = nil
+
+proc timedOut*(o: OffLoopOpen): ref PgDriverError =
+  ## The loop gives up waiting for the handshake: a connection that arrives
+  ## later is closed then (`closeLate`). Returns the error to raise.
+  o.abandoned = true
+  o.c.openError("timed out after " & $o.timeoutMs & " ms")
+
+proc threadRunning*(o: OffLoopOpen): bool = running(o.thread)
+
+proc joinThread*(o: OffLoopOpen) =
+  ## Joins the helper thread; call it once `threadRunning` is false.
+  joinThread(o.thread)
+
+proc adopt*(o: OffLoopOpen): cint =
+  ## Makes the thread's connection `c`'s, in non-blocking pipeline mode, and
+  ## returns its socket for the adapter's loop. Raises `PgDriverError`
+  ## (08001) when the handshake failed, or when the connection cannot be
+  ## switched, having closed it.
+  if o.outcome.error.len > 0:
+    raise o.c.openError(o.outcome.error)
+  let c = o.c
+  c.conn = PGconn(o.outcome.conn)
+  o.outcome.conn = nil
+  if PQsetnonblocking(c.conn, 1) != 0 or PQenterPipelineMode(c.conn) != 1:
+    let msg = ($PQerrorMessage(c.conn)).strip
+    c.closeConnection()
+    raise c.openError("cannot switch to non-blocking pipeline mode: " & msg)
+  PQsocket(c.conn)
+
+# LISTEN/NOTIFY (module header)
+
+proc dispatchNotifications*(c: PgConnection) =
+  ## Hands every notification libpq has collected to the handlers of its
+  ## channel.
+  while true:
+    let n = PQnotifies(c.conn)
+    if n.isNil: break
+    let channel = $n.relname
+    let payload = $n.extra
+    let pid = int(n.be_pid)
+    PQfreemem(n)
+    for h in c.subscribers.getOrDefault(channel):
+      h(channel, payload, pid)
+
+proc consume*(c: PgConnection) =
+  ## Reads what the server has sent, once the socket is readable, and
+  ## dispatches the notifications among it.
+  if PQconsumeInput(c.conn) == 0:
+    raise c.lost("reading from the server failed")
+  c.dispatchNotifications()
+
+proc quoteChannel(channel: string): string =
+  "\"" & channel.replace("\"", "\"\"") & "\""
+
+proc subscribe*(c: PgConnection; channel: string;
+                onNotify: NotifyHandler): string =
+  ## Adds `onNotify` to the handlers of `channel` and returns the `LISTEN`
+  ## the adapter sends for it: only for the channel's first handler, "" for
+  ## the others. Raises `PgDriverError` (0A000) for a connection that is not
+  ## a session.
+  if c.profile != session:
+    raise driverError("LISTEN needs a session connection, not a " &
+                      $c.profile & " pool", "0A000")
+  let first = not c.subscribers.hasKey(channel)
+  c.subscribers.mgetOrPut(channel, @[]).add onNotify
+  if first: "LISTEN " & quoteChannel(channel) else: ""
+
+proc channels*(c: PgConnection): seq[string] =
+  for k in c.subscribers.keys: result.add k
+
+proc beginNotificationWait*(c: PgConnection; timeoutMs: int): Need =
+  ## Starts waiting at most `timeoutMs` for data from the server: hands the
+  ## notifications collected so far to their handlers, and returns the wait
+  ## for the socket to become readable. Once it does, `consume` reads what
+  ## arrived; when the deadline passes first, there is nothing to do.
+  if c.busy:
+    raise driverError("the connection is in use by another operation", "55000")
+  c.dispatchNotifications()
+  Need(wait: waitRead, fd: PQsocket(c.conn), deadline: some(getMonoTime() +
+      initDuration(milliseconds = timeoutMs)))

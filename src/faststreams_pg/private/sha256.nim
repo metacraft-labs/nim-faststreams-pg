@@ -6,7 +6,7 @@
 ## https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf
 ##
 ## The library names its protocol-level prepared statements with it
-## (`stmtName` in driver.nim), and those names must be identical in every
+## (`stmtName` in core/types.nim), and those names must be identical in every
 ## process, on every host, in every version of the library: PgBouncer tracks a
 ## client's prepared statements by name. It is carried here, in a few dozen
 ## lines of plain Nim, so that naming a statement needs no cryptographic

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## The part of the public interface that every adapter shares: the core's
+## types and the procedures on them that need no event loop. An adapter
+## module (asyncdispatch.nim) re-exports this module beside its own
+## procedures, the ones that wait: they return the adapter's futures.
+##
+## The core's interface to adapters (the state machines, the procedures and
+## their steps, the bindings) is not part of it: an application never calls
+## it.
+
+import ./[types, connection, rotating_target, pool, verified_tls]
+
+export types except borrowedRow, driverError
+export connection.PgConnection, connection.close, connection.isOpen,
+  connection.backendPid, connection.transactionStatus,
+  connection.preparedNames, connection.channels, connection.withConnectTimeout
+export rotating_target.Reresolver, rotating_target.RotatingTarget,
+  rotating_target.newRotatingTarget, rotating_target.isAuthFailure
+export pool.PgPool, pool.Jitter, pool.RefillFirstDelayMs,
+  pool.RefillMaxDelayMs, pool.refillDelayMs, pool.jitteredMs,
+  pool.refillWaitMs, pool.rotation, pool.idleCount, pool.withhold, pool.close
+export verified_tls

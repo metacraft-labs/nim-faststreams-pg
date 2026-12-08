@@ -107,7 +107,8 @@ lint-nim:
     set -euo pipefail
     mkdir -p test-logs
     : > test-logs/lint-nim.log
-    for source in src/faststreams_pg/*.nim src/faststreams_pg/private/*.nim \
+    for source in src/faststreams_pg/*.nim src/faststreams_pg/core/*.nim \
+        src/faststreams_pg/private/*.nim \
         $(just test-files) tests/harness.nim tests/harness/*.nim tests/helpers/*.nim; do
       name="$(basename "$source" .nim)"
       nim check {{ nim-flags }} --nimcache:"build/nimcache/check-$name" "$source" \
@@ -165,10 +166,12 @@ fmt:
     nixfmt flake.nix
     prettier --write --log-level=warn "**/*.{md,yml,yaml,json}"
 
-# The Nim files the format check and `fmt` cover: tracked or new, not ignored.
+# The Nim files the format check and `fmt` cover: tracked or new, not ignored,
+# and not deleted from the working tree.
 [private]
 nim-files:
-    @git ls-files --cached --others --exclude-standard -- '*.nim' '*.nims' '*.nimble'
+    @git ls-files --cached --others --exclude-standard -- '*.nim' '*.nims' '*.nimble' | \
+      while IFS= read -r file; do if [[ -e "$file" ]]; then echo "$file"; fi; done
 
 # Set the package version (the `version` line of faststreams_pg.nimble).
 bump-version version:

@@ -3,7 +3,7 @@
 ## test_credential_reresolution_retries_once: a pool whose credential is
 ## rotated outside the process follows the rotation by asking its
 ## `reresolve` callback once when a new connection's password is refused,
-## and connecting once more (src/faststreams_pg/rotating_target.nim).
+## and connecting once more (src/faststreams_pg/core/rotating_target.nim).
 ##
 ## A password can be refused by two servers, and they word the refusal
 ## differently, so the cases run against both, on PostgreSQL 16 and 17:

@@ -5,7 +5,7 @@
 ## over TLS that verifies the server's certificate and name against a CA the
 ## string names (`sslmode=verify-full`). Which targets need the policy is the
 ## application's choice; a target opts in with
-## `RotatingTarget.requireVerifiedTls` (rotating_target.nim), or the
+## `RotatingTarget.requireVerifiedTls` (core/rotating_target.nim), or the
 ## application calls `requireVerifiedTls` itself.
 ##
 ## WHY VERIFICATION. Encryption alone (`sslmode=require`) does not stop a
@@ -55,10 +55,10 @@
 ## it, which can quote the string, the password included (for some mistakes
 ## in a URI it quotes the whole of it); the library's connection errors
 ## leave that message out for the same reason (private/conninfo.nim). The
-## string may be a credential the pool re-resolved (rotating_target.nim),
+## string may be a credential the pool re-resolved (core/rotating_target.nim),
 ## and the refusal may reach a log: a warm pool's refill writes it to
 ## standard error, and a pool whose self-test it fails repeats it in every
-## refusal of `acquire` (pool.nim).
+## refusal of `acquire` (core/pool.nim).
 ##
 ## TEST BUILDS (private/test_switches.nim) read
 ## `FASTSTREAMS_PG_TEST_VERIFIED_TLS`, the faults
@@ -66,14 +66,14 @@
 ## `ignore_env` judges the string without the environment, and
 ## `libpq_message` adds libpq's message to the refusal of a string it cannot
 ## parse, which tests/integration/t_credential_reresolution.nim must catch
-## too. pool.nim reads `selftest_uncaught` (the refusal escapes a pool's
+## too. core/selftest.nim reads `selftest_uncaught` (the refusal escapes a pool's
 ## self-test), which tests/integration/t_credential_reresolution.nim must
 ## catch.
 
 import std/[os, strutils]
-import ./private/libpq
+import ../private/libpq
 when defined(faststreamsPgTestSwitches):
-  import ./private/test_switches
+  import ../private/test_switches
 
 type
   VerifiedTlsError* = object of CatchableError

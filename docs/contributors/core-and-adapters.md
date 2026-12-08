@@ -1,0 +1,134 @@
+# The core and its adapters
+
+The library runs on more than one event loop: `std/asyncdispatch` today, and
+chronos, the event loop of nginx worker processes and blocking code later.
+Each loop has its own futures, timers and way of watching a socket, so the
+library is split in two:
+
+- **the core** (`src/faststreams_pg/core/`) holds every rule of the library
+  and never waits. It holds no future, no timer and no global state;
+- **an adapter** (`src/faststreams_pg/asyncdispatch.nim`) drives the core
+  with one loop's means. It owns the futures its callers await, waits for
+  what the core asks for, and calls the core again.
+
+An application imports one adapter module, which re-exports the core's
+public types and loop-free procedures (`core/surface.nim`) beside its own
+procedures that wait. The rest of the core is its interface to adapters,
+which an application never calls.
+
+## The core's modules
+
+| Module                     | Holds                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------- |
+| `core/types.nim`           | Profiles, statements, parameters, batch items and outcomes, owned results, borrowed rows.   |
+| `core/connection.nim`      | `PgConnection`; opening one on the loop or on a helper thread; closing; notifications.      |
+| `core/batch.nim`           | The batch state machine: queueing, flushing, reading results, the record of prepared names. |
+| `core/procedures.nim`      | Procedures: what takes several connections and batches in a row, written once (below).      |
+| `core/rotating_target.nim` | Credential re-resolution, as a procedure.                                                   |
+| `core/selftest.nim`        | A pool's self-test, as a procedure.                                                         |
+| `core/pool.nim`            | `PgPool`: its bookkeeping, the decisions of acquire and release, its handshake and refill.  |
+| `core/verified_tls.nim`    | The verified-TLS policy for connection strings.                                             |
+| `core/surface.nim`         | The public interface every adapter re-exports.                                              |
+
+## The contract: needs
+
+Every core operation that would have to wait returns a `Need`
+(`core/connection.nim`) instead:
+
+- `wait`: `waitRead` (the socket readable), `waitWrite` (writable),
+  `waitReadWrite` (either, for a flush, which must also read what the server
+  sends meanwhile), or `waitNone` (the operation has finished);
+- `fd`: the socket to wait on. It can change while a connection opens, so an
+  adapter takes it from every need rather than once;
+- `deadline`: when time bounds the operation, the monotonic instant by which
+  the adapter must call the core again, ready or not.
+
+The adapter waits for the need, then calls the core again, saying what
+happened. The core's state machines are:
+
+| Machine                                | Started by              | Advanced by                                      | Ends with                                                |
+| -------------------------------------- | ----------------------- | ------------------------------------------------ | -------------------------------------------------------- |
+| A handshake on the loop (`OnLoopOpen`) | `startOnLoop`           | `resume` when ready; `timedOut` at the deadline  | `waitNone`: open, in non-blocking pipeline mode, on `fd` |
+| A batch (`BatchRun`)                   | `beginBatch`            | `step(readable)`                                 | `waitNone`; then `outcomes`                              |
+| A wait for notifications               | `beginNotificationWait` | `consume` when readable; nothing at the deadline | the handlers have run                                    |
+
+Their states:
+
+- **A handshake on the loop** follows libpq's polling status: it waits for the
+  socket to become writable (`PQconnectStart`'s first status), then calls
+  `PQconnectPoll` each time the socket it waits on is ready, until libpq
+  reports the connection made or failed. At the deadline, `timedOut` closes
+  the connection and returns the error to raise.
+- **A handshake off the loop** (`OffLoopOpen`) is prepared (its connection
+  string bounded by libpq's `connect_timeout`, its channel created), then
+  started on a helper thread with a `WakeProc` that wakes the adapter's loop
+  once the result is in the channel. The adapter waits for that until the
+  handshake's `deadline`. It then `receive`s the result, and either `adopt`s
+  the connection, or, if it stopped waiting first (`timedOut`), closes the
+  late connection when it arrives (`closeLate`). Either way it joins
+  the thread once the thread has ended, without blocking its loop.
+- **A batch** marks its connection busy, queues its commands and a Sync, and
+  then moves through three phases: flushing (it needs `waitReadWrite` until
+  `PQflush` is done), reading each command's results in order (`waitRead`
+  whenever libpq is busy), and reading the Sync's result. Then it brings the
+  connection's record of prepared statements in line with what the server
+  ran, frees the connection, and has its outcomes. `step(readable)` is told
+  whether the socket became readable since the last step, and reads that
+  input first. Row callbacks and notification handlers run inside `step`.
+- **A connection** is open, and busy while a batch or a notification wait
+  uses it; broken once it failed (it is not used again); retired when its
+  holder may finish with it but its pool must close it on release; and
+  closed.
+
+When the core closes a connection, it first calls `unbind` on the adapter's
+`ConnBinding` (the adapter's hold on the socket), so the adapter can take
+the socket off its loop before libpq closes it.
+
+## The contract: procedures
+
+Some of the library's work takes several connections and batches in a row:
+following a rotated credential, a pool's self-test, a pool's handshake and
+its refill. Each is written once, in the core, as a procedure: a closure
+iterator that yields a `Step` (`core/procedures.nim`) whenever it would
+wait:
+
+- `stepConnect`: open a connection (the adapter's own `connectPg`);
+- `stepBatch`: run a batch on a connection (the adapter's `runBatch`);
+- `stepSleep`: wait some milliseconds (a pool's refill after a failure).
+
+The adapter performs the step, records the answer in the procedure's
+`StepContext` (the connection, the outcomes, or the error the step failed
+with), and resumes the procedure. The procedure reads the answer, and an
+error is raised right there, inside the procedure, where its own `try`
+statements handle it. A procedure that opens a connection for its caller
+leaves it in the context. Procedures nest: one runs another by yielding its
+steps.
+
+## The contract: pools
+
+A pool's decisions are the core's; what waits is the adapter's:
+
+- `beginAcquire` raises when the pool refuses to serve, and otherwise says
+  how to serve the caller: an idle connection, a new one to open (already
+  counted, with `openFailed` when it cannot be opened), or a wait until the
+  decision's `deadline`. A waiting caller is a `PoolWaiter` the adapter
+  queues (`wait`) and marks `abandoned` when it stops waiting; the core hands
+  it a connection with `deliver`.
+- `beginRelease` closes the connection when it cannot be reused, hands a
+  reusable one out or keeps it, and says whether to schedule the refill or
+  to open a connection for a waiting caller.
+- The refill: `requestRefill` says whether to schedule it; on the loop,
+  later, `refillDue` says whether to run `refillProcedure` now.
+- `start` runs the self-test procedure, then `finishStart` records its
+  verdict.
+
+## Writing an adapter
+
+An adapter module imports the core, re-exports `core/surface.nim`, and
+provides the procedures that wait: `connectPg`, `runBatch` and the
+one-statement procedures, `listen`, `pumpNotifications`, a rotating
+target's `connect`, and a pool's `newPgPool`, `selfTest`, `start`,
+`acquire`, `release` and `refill`. Each is a short loop over the core: ask
+for a need, wait for it, call the core again. Its own state hangs on the
+core's objects through `ConnBinding` and `PoolBinding`, and its waiting
+callers are `PoolWaiter`s.

@@ -13,18 +13,19 @@
 ## with, and a `reresolve` callback that answers the connection string to try
 ## after one was refused: the application's own lookup of the credential (a
 ## file it rereads, a secret store), which returns "" when it knows no other.
-## `connect` opens a connection with the target; when the server refuses the
-## authentication (`isAuthFailure`), it asks `reresolve` ONCE and, if that
-## names another connection string, connects ONCE more with it, which becomes
-## the target on success. It never loops: a credential that fails twice
-## raises, and the caller's next connection starts again from the target it
-## holds. The connection strings carry passwords, so nothing here writes them
-## anywhere: the driver's errors name the target redacted, and `retries`
-## counts without content.
+## Connecting through it (`connectProcedure`, which an adapter runs as
+## `connect`) opens a connection with the target; when the server refuses
+## the authentication (`isAuthFailure`), it asks `reresolve` ONCE and, if
+## that names another connection string, connects ONCE more with it, which
+## becomes the target on success. It never loops: a credential that fails
+## twice raises, and the caller's next connection starts again from the
+## target it holds. The connection strings carry passwords, so nothing here
+## writes them anywhere: the connection errors name the target redacted
+## (core/connection.nim), and `retries` counts without content.
 ##
 ## A target may also require verified TLS (`requireVerifiedTls`,
-## verified_tls.nim): then every connection string it connects with, the
-## re-resolved one included, is judged before anything is sent, and a
+## core/verified_tls.nim): then every connection string it connects with,
+## the re-resolved one included, is judged before anything is sent, and a
 ## refusal quotes none of the string's secrets, not even of a string libpq
 ## cannot parse.
 ##
@@ -36,14 +37,14 @@
 ## any failed connection (08001) for a refused credential; `no_sasl` no
 ## longer recognizes PgBouncer's SCRAM refusal ("SASL authentication
 ## failed") as a refused credential; `echo_candidate` writes the connection
-## string it retries with, password included, to stderr; pool.nim reads
-## `selftest_bypass` (the self-test's first connection made without
+## string it retries with, password included, to stderr; core/selftest.nim
+## reads `selftest_bypass` (the self-test's first connection made without
 ## re-resolution).
 
-import std/[asyncdispatch, strutils]
-import ./driver, ./verified_tls
+import std/strutils
+import ./[types, procedures, verified_tls]
 when defined(faststreamsPgTestSwitches):
-  import ./private/test_switches
+  import ../private/test_switches
 
 type
   Reresolver* = proc (tried: string): string {.closure, gcsafe.}
@@ -56,9 +57,9 @@ type
     retries*: int          ## connections retried with a re-resolved credential
     adopted*: int          ## of those, how many succeeded, making their credential the target
     requireVerifiedTls*: bool ## every connection, the retried one included, must pass
-                           ## the verified-TLS policy (verified_tls.nim)
+                           ## the verified-TLS policy (core/verified_tls.nim)
     offLoop*: bool         ## open each connection with its handshake on a helper thread
-                           ## (driver.nim, OPENING A CONNECTION)
+                           ## (core/connection.nim, OPENING A CONNECTION)
 
 const UnboundedMutantCap = 16
 
@@ -84,57 +85,71 @@ proc isAuthFailure*(e: ref PgDriverError): bool =
      e.msg.contains("SASL authentication failed"))
 
 when defined(faststreamsPgTestSwitches):
-  proc mutantConnect(rt: RotatingTarget; profile: PoolProfile; timeoutMs: int;
-                     m: string): Future[PgConnection] {.async.} =
+  proc mutantProcedure(rt: RotatingTarget; profile: PoolProfile;
+                       timeoutMs: int; m: string;
+                       ctx: StepContext): Procedure =
     ## TEST BUILDS: the faults (module header), after a refusal.
-    if m == "no_retry": raise newException(PgDriverError,
-        "refused (fault no_retry)")
-    var candidate = if m == "stale": rt.target else: rt.reresolve(rt.target)
-    if candidate.len == 0: raise newException(PgDriverError,
-        "refused (fault: no other credential)")
-    inc rt.retries
-    var attempts = 1
-    while true:
-      try:
-        let c = await connectPg(candidate, profile, timeoutMs, rt.offLoop)
-        rt.target = candidate
-        inc rt.adopted
-        return c
-      except PgDriverError as again:
+    result = iterator (): Step {.closure.} =
+      if m == "no_retry": raise newException(PgDriverError,
+          "refused (fault no_retry)")
+      var candidate = if m == "stale": rt.target else: rt.reresolve(rt.target)
+      if candidate.len == 0: raise newException(PgDriverError,
+          "refused (fault: no other credential)")
+      inc rt.retries
+      var attempts = 1
+      while true:
+        yield connectStep(candidate, profile, timeoutMs, rt.offLoop)
+        var again: ref PgDriverError = nil
+        try:
+          discard ctx.connected()
+        except PgDriverError as e:
+          again = e
+        if again == nil:
+          rt.target = candidate
+          inc rt.adopted
+          return
         if m != "unbounded" or not isAuthFailure(again) or attempts >=
-            UnboundedMutantCap: raise
+            UnboundedMutantCap: raise again
         inc attempts
         inc rt.retries
         let other = rt.reresolve(rt.target)
         if other.len > 0: candidate = other
 
-proc connect*(rt: RotatingTarget; profile: PoolProfile;
-              timeoutMs = 10_000): Future[PgConnection] {.async.} =
+proc connectProcedure*(rt: RotatingTarget; profile: PoolProfile;
+                       timeoutMs: int; ctx: StepContext): Procedure =
   ## A connection with the target; on a refused credential, one
-  ## re-resolution and at most one more attempt (module header). A target
-  ## that requires verified TLS and does not pass the policy is refused
-  ## before anything is sent (`VerifiedTlsError`).
-  if rt.requireVerifiedTls: requireVerifiedTls(rt.target)
-  try:
-    return await connectPg(rt.target, profile, timeoutMs, rt.offLoop)
-  except PgDriverError as e:
-    var authRefused = isAuthFailure(e)
+  ## re-resolution and at most one more attempt (module header). The
+  ## connection is left in `ctx` (`connected`). A target that requires
+  ## verified TLS and does not pass the policy is refused before anything
+  ## is sent (`VerifiedTlsError`).
+  result = iterator (): Step {.closure.} =
+    if rt.requireVerifiedTls: requireVerifiedTls(rt.target)
+    yield connectStep(rt.target, profile, timeoutMs, rt.offLoop)
+    var refused: ref PgDriverError = nil
+    try:
+      discard ctx.connected()
+    except PgDriverError as e:
+      refused = e
+    if refused == nil: return
+    var authRefused = isAuthFailure(refused)
     when defined(faststreamsPgTestSwitches):
       let m = switchValue(reresolveSwitch)
-      if m == "widen": authRefused = e.sqlState ==
+      if m == "widen": authRefused = refused.sqlState ==
           "08001" # any failed connection taken for a refusal
-    if rt.reresolve == nil or not authRefused: raise
+    if rt.reresolve == nil or not authRefused: raise refused
     when defined(faststreamsPgTestSwitches):
       if m in ["no_retry", "stale", "unbounded"]:
-        return await rt.mutantConnect(profile, timeoutMs, m)
+        let mutant = rt.mutantProcedure(profile, timeoutMs, m, ctx)
+        for s in mutant(): yield s
+        return
     let candidate = rt.reresolve(rt.target)
-    if candidate.len == 0 or candidate == rt.target: raise
+    if candidate.len == 0 or candidate == rt.target: raise refused
     when defined(faststreamsPgTestSwitches):
       if m == "echo_candidate": stderr.writeLine "retrying with " &
           candidate # the secret written out
     if rt.requireVerifiedTls: requireVerifiedTls(candidate)
     inc rt.retries
-    let c = await connectPg(candidate, profile, timeoutMs, rt.offLoop)
+    yield connectStep(candidate, profile, timeoutMs, rt.offLoop)
+    discard ctx.connected()
     rt.target = candidate
     inc rt.adopted
-    return c

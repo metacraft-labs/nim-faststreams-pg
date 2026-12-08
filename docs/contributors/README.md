@@ -3,6 +3,9 @@
 This guide covers building and testing the library and the checks a change
 must pass. Agents start with [AGENTS.md](../../AGENTS.md), which also states
 the rules for branches, commit messages and this public repository.
+[core-and-adapters.md](core-and-adapters.md) explains how the library is
+built: a core that never waits, and an adapter per event loop that drives
+it.
 
 ## The development environment
 
@@ -101,23 +104,20 @@ before pushing there.
 
 ## Repository layout
 
-| Path                                     | Contents                                                                                                   |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `src/faststreams_pg/asyncdispatch.nim`   | The module a program imports to use the library on std/asyncdispatch.                                      |
-| `src/faststreams_pg/driver.nim`          | Connections: opening them on or off the loop, batches, owned and borrowed results, LISTEN.                 |
-| `src/faststreams_pg/pool.nim`            | Pools: capability profiles and their self-tests, warm and on-demand pools, the refill, withheld pools.     |
-| `src/faststreams_pg/rotating_target.nim` | Credential re-resolution after a refused password.                                                         |
-| `src/faststreams_pg/verified_tls.nim`    | The verified-TLS policy for connection strings.                                                            |
-| `src/faststreams_pg/private/`            | libpq bindings, SHA-256 (statement names), secret masking in connection strings and the test switches.     |
-| `tests/harness.nim`                      | The test harness that tests import.                                                                        |
-| `tests/harness/`                         | Its parts: processes, ports, the run directory, TLS, PostgreSQL, PgBouncer.                                |
-| `tests/t_*.nim`                          | The harness's own test programs.                                                                           |
-| `tests/unit/`, `tests/integration/`      | The library's test programs. `just test` runs every `t_*.nim` of all three directories.                    |
-| `tests/helpers/`                         | Fault runs in child processes (`faults.nim`) and the quiet-window measure for timing bounds (`quiet.nim`). |
-| `tests/config.nims`                      | Builds every test program with the library's test switches.                                                |
-| `scripts/`                               | The licence and public-hygiene checks.                                                                     |
-| `docs/users/`                            | Documentation for users of the library.                                                                    |
-| `docs/contributors/`                     | This guide, the test harness and the dependencies.                                                         |
-| `faststreams_pg.nimble`                  | The Nimble package; its `version` is the package's one version number.                                     |
-| `repro.nim`                              | The package declaration for projects built with Reprobuild.                                                |
-| `flake.nix`, `flake.lock`                | The development environment and the source package.                                                        |
+| Path                                   | Contents                                                                                                   |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `src/faststreams_pg/asyncdispatch.nim` | The std/asyncdispatch adapter: the module a program imports to use the library on std/asyncdispatch.       |
+| `src/faststreams_pg/core/`             | The core, which every adapter drives: connections, batches, pools, profiles, credential re-resolution.     |
+| `src/faststreams_pg/private/`          | libpq bindings, SHA-256 (statement names), secret masking in connection strings and the test switches.     |
+| `tests/harness.nim`                    | The test harness that tests import.                                                                        |
+| `tests/harness/`                       | Its parts: processes, ports, the run directory, TLS, PostgreSQL, PgBouncer.                                |
+| `tests/t_*.nim`                        | The harness's own test programs.                                                                           |
+| `tests/unit/`, `tests/integration/`    | The library's test programs. `just test` runs every `t_*.nim` of all three directories.                    |
+| `tests/helpers/`                       | Fault runs in child processes (`faults.nim`) and the quiet-window measure for timing bounds (`quiet.nim`). |
+| `tests/config.nims`                    | Builds every test program with the library's test switches.                                                |
+| `scripts/`                             | The licence and public-hygiene checks.                                                                     |
+| `docs/users/`                          | Documentation for users of the library.                                                                    |
+| `docs/contributors/`                   | This guide, the core and its adapters, the test harness and the dependencies.                              |
+| `faststreams_pg.nimble`                | The Nimble package; its `version` is the package's one version number.                                     |
+| `repro.nim`                            | The package declaration for projects built with Reprobuild.                                                |
+| `flake.nix`, `flake.lock`              | The development environment and the source package.                                                        |

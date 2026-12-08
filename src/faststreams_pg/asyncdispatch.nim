@@ -21,16 +21,461 @@
 ## waitFor main()
 ## ```
 ##
-## It brings in:
-## - driver.nim: connections, batches, owned and borrowed results, LISTEN;
-## - pool.nim: pools and their capability profiles and self-tests;
-## - rotating_target.nim: credential re-resolution;
-## - verified_tls.nim: the verified-TLS policy.
+## It brings in the library's types and the procedures that need no event
+## loop (core/surface.nim), and adds the procedures that wait, each of which
+## returns a std/asyncdispatch future: opening a connection (`connectPg`),
+## batches and the one-statement procedures, LISTEN and notifications, a
+## rotating target's `connect`, and a pool's self-test, `start`, `acquire`,
+## `release` and refill.
+##
+## THE ADAPTER. The core never waits (core/connection.nim, NO WAITING);
+## this module waits for it, on the dispatcher of the calling thread:
+## * Sockets. A connection's socket is registered with the dispatcher, and
+##   registered again in place of the old one when libpq replaces it while
+##   the connection opens. A socket has at most one read callback and one
+##   write callback armed at a time, shared by consecutive waits: a wait
+##   that gave up early (a connect timeout, `pumpNotifications`) leaves its
+##   callback in place, and the next wait shares it rather than arming a
+##   second one.
+## * Time. A need with a deadline is waited for with `withTimeout`, for the
+##   milliseconds left until it; a pool's refill sleeps with `sleepAsync`,
+##   unless a test replaced it (`sleeper`); and the refill is scheduled with
+##   `callSoon`, so it never runs inside the call that closed a connection.
+## * Helper threads. An off-loop handshake hands its result back through an
+##   `AsyncEvent`, whose callback takes it and then joins the thread,
+##   polling rather than blocking the loop.
+## * Procedures (core/procedures.nim): `drive` performs each step a
+##   procedure yields, with `connectPg`, `runBatch` or the pool's sleeper.
 ##
 ## Every future it returns is a std/asyncdispatch future, and it registers
 ## its sockets with the dispatcher of the thread that opened them, so use a
 ## connection or a pool only on the thread that created it.
 
-import ./driver, ./pool, ./rotating_target, ./verified_tls
+import std/[asyncdispatch, options]
+import ./core/[types, connection, batch, procedures, rotating_target,
+               selftest, pool, surface]
 
-export driver, pool, rotating_target, verified_tls
+export surface
+
+type
+  Sleeper* = proc (ms: int): Future[void] {.closure, gcsafe.}
+    ## Replaces the clock a warm pool's refill waits on. Left nil outside
+    ## tests, which means std `sleepAsync`.
+
+  AsyncBinding = ref object of ConnBinding
+    ## A connection's socket, as registered with the dispatcher.
+    fd: AsyncFD
+    registered: bool
+    pendingRead: Future[void]
+    pendingWrite: Future[void]
+
+  AsyncPool = ref object of PoolBinding
+    ## What a pool keeps for this adapter.
+    sleeper: Sleeper
+
+  AsyncWaiter = ref object of PoolWaiter
+    ## A caller waiting in `acquire`.
+    fut: Future[PgConnection]
+
+method unbind(b: AsyncBinding) =
+  if b.registered:
+    unregister(b.fd)
+    b.registered = false
+
+method deliver(w: AsyncWaiter; c: PgConnection) =
+  w.fut.complete(c)
+
+proc asyncBinding(c: PgConnection): AsyncBinding = AsyncBinding(c.binding)
+
+proc asyncPool(p: PgPool): AsyncPool = AsyncPool(p.binding)
+
+# Waiting on the socket
+
+proc watch(b: AsyncBinding; fd: cint) =
+  ## Registers `fd` with the dispatcher, in place of the socket registered
+  ## before when libpq replaced it.
+  if b.registered and b.fd == AsyncFD(fd): return
+  if b.registered:
+    unregister(b.fd)
+    b.registered = false
+    b.pendingRead = nil
+    b.pendingWrite = nil
+  b.fd = AsyncFD(fd)
+  register(b.fd)
+  b.registered = true
+
+proc waitReadable(b: AsyncBinding): Future[void] =
+  ## A socket has at most one read callback registered at a time. A wait
+  ## that gave up early (`pumpNotifications`, a connect timeout) leaves its
+  ## callback in place, and the next wait shares it rather than registering
+  ## a second one.
+  if b.pendingRead != nil and not b.pendingRead.finished:
+    return b.pendingRead
+  let fut = newFuture[void]("pg.readable")
+  b.pendingRead = fut
+  addRead(b.fd, proc (fd: AsyncFD): bool =
+    if not fut.finished: fut.complete()
+    true)
+  fut
+
+proc waitWritable(b: AsyncBinding): Future[void] =
+  if b.pendingWrite != nil and not b.pendingWrite.finished:
+    return b.pendingWrite
+  let fut = newFuture[void]("pg.writable")
+  b.pendingWrite = fut
+  addWrite(b.fd, proc (fd: AsyncFD): bool =
+    if not fut.finished: fut.complete()
+    true)
+  fut
+
+proc finishedWithin(fut: FutureBase; ms: int): Future[bool] =
+  ## Completes with true when `fut` finishes and with false after `ms`
+  ## milliseconds. It adds a callback to `fut` rather than replacing the ones
+  ## it has, which std `withTimeout` would do.
+  var ret = newFuture[bool]("pg.finishedWithin")
+  if fut.finished:
+    ret.complete(true)
+    return ret
+  fut.addCallback(proc () {.gcsafe.} =
+    if not ret.finished: ret.complete(true))
+  sleepAsync(ms).addCallback(proc () {.gcsafe.} =
+    if not ret.finished: ret.complete(false))
+  ret
+
+# Opening a connection (core/connection.nim, OPENING A CONNECTION)
+
+proc openOnLoop(c: PgConnection; b: AsyncBinding; conninfo: string;
+                timeoutMs: int) {.async.} =
+  var (opening, need) = c.startOnLoop(conninfo, timeoutMs)
+  while need.wait != waitNone:
+    b.watch(need.fd)
+    let w = if need.wait == waitRead: b.waitReadable() else: b.waitWritable()
+    let remaining = millisUntil(need.deadline.get)
+    if remaining <= 0 or not await withTimeout(w, remaining):
+      # Closing the connection takes its socket off the dispatcher, which
+      # also removes the callback still waiting on it.
+      raise opening.timedOut()
+    need = opening.resume()
+  b.watch(need.fd)
+
+proc wakeLoop(ctx: pointer) {.nimcall, gcsafe.} =
+  ## Runs on the helper thread, once its result is in the channel: wakes the
+  ## loop through the handshake's event.
+  trigger(cast[AsyncEvent](ctx))
+
+proc joinWhenEnded(o: OffLoopOpen) {.gcsafe.} =
+  ## Joins the helper thread once it has finished, polling rather than
+  ## blocking the loop.
+  if o.threadRunning():
+    sleepAsync(1).addCallback(proc () {.gcsafe.} = joinWhenEnded(o))
+  else:
+    o.joinThread()
+
+proc openOffLoop(c: PgConnection; b: AsyncBinding; conninfo: string;
+                 timeoutMs: int) {.async.} =
+  let opening = c.prepareOffLoop(conninfo, timeoutMs)
+  var ev: AsyncEvent
+  try:
+    ev = newAsyncEvent()
+  except CatchableError as e:
+    opening.dispose()
+    raise c.openError("cannot start the handshake thread: " & e.msg)
+  # When the event fires on the loop: take the thread's result, release the
+  # event (triggering it is the last thing the thread does with it), and
+  # join the thread once it has finished. These callbacks keep `opening`
+  # alive until then, even when the caller is no longer waiting.
+  let arrived = newFuture[void]("pg.handshake")
+  addEvent(ev, proc (fd: AsyncFD): bool {.gcsafe.} =
+    if not opening.receive():
+      return false # woken without a result: keep listening
+    unregister(ev)
+    close(ev)
+    if opening.abandoned: opening.closeLate()
+    else: arrived.complete()
+    joinWhenEnded(opening)
+    true)
+  try:
+    opening.startThread(wakeLoop, cast[pointer](ev))
+  except CatchableError as e:
+    unregister(ev)
+    close(ev)
+    raise c.openError("cannot start the handshake thread: " & e.msg)
+  if not await finishedWithin(arrived, millisUntil(opening.deadline)):
+    raise opening.timedOut()
+  b.watch(opening.adopt())
+
+proc connectPg*(conninfo: string; profile: PoolProfile;
+                timeoutMs = 10_000; offLoop = false): Future[
+                    PgConnection] {.async.} =
+  ## Opens a connection without blocking the calling thread. Raises
+  ## `PgDriverError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
+  ## the server is unreachable or refuses the credentials, or the connection
+  ## is not ready within `timeoutMs`; the error names the target with every
+  ## secret masked. With `offLoop`, the handshake and its CPU work happen on
+  ## a helper thread instead of the loop (core/connection.nim, OPENING A
+  ## CONNECTION).
+  let b = AsyncBinding()
+  let c = newConnection(conninfo, profile, b)
+  if offLoop:
+    await c.openOffLoop(b, conninfo, timeoutMs)
+  else:
+    await c.openOnLoop(b, conninfo, timeoutMs)
+  return c
+
+# Batches (core/batch.nim)
+
+proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
+    Outcome]] {.async.} =
+  ## Writes the batch's statements and a single Sync at once, then reads
+  ## each statement's outcome in order. Statements after a failed one do not
+  ## run, and their outcomes say `aborted`. A failing statement is reported
+  ## in its outcome, with the server's error, also when what failed is the
+  ## Parse that prepared it; `PgDriverError` is raised only when the
+  ## connection itself fails. A named statement the connection has not
+  ## prepared yet is prepared once, before its first use, however often the
+  ## batch uses it (core/batch.nim, BATCHES).
+  let b = asyncBinding(c)
+  let run = c.beginBatch(items)
+  var readable = false
+  while true:
+    let need = run.step(readable)
+    case need.wait
+    of waitNone:
+      return run.outcomes()
+    of waitRead:
+      await b.waitReadable()
+      readable = true
+    of waitWrite:
+      await b.waitWritable()
+      readable = false
+    of waitReadWrite:
+      let w = b.waitWritable()
+      let rd = b.waitReadable()
+      await w or rd
+      readable = rd.finished
+
+proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam]): Future[
+    PgResult] {.async.} =
+  let outcomes = await c.runBatch(@[item(stmt, args)])
+  outcomes[0].raiseFor()
+  return outcomes[0].result
+
+proc query*(c: PgConnection; stmt: Statement; args: openArray[PgParam] = []): Future[PgResult] =
+  ## Runs a single statement and returns its rows as an owned result, safe
+  ## to keep across awaits.
+  c.queryImpl(stmt, @args)
+
+proc query*(c: PgConnection; sql: string; args: openArray[PgParam] = []): Future[PgResult] =
+  c.queryImpl(statement(sql), @args)
+
+proc forEachRowImpl(c: PgConnection; stmt: Statement; args: seq[PgParam];
+                    onRow: proc (row: PgRowBorrowed) {.closure.}): Future[
+                        int64] {.async.} =
+  let outcomes = await c.runBatch(@[item(stmt, args, onRow)])
+  outcomes[0].raiseFor()
+  return outcomes[0].result.rowsAffected
+
+proc forEachRow*(c: PgConnection; stmt: Statement; args: openArray[PgParam];
+                 onRow: proc (row: PgRowBorrowed) {.closure.}): Future[int64] =
+  ## Runs a single statement in single-row mode and calls `onRow` for each
+  ## row with a borrowed view, valid only during that call (core/types.nim,
+  ## READING ROWS). Returns the number of rows.
+  c.forEachRowImpl(stmt, @args, onRow)
+
+proc forEachRow*(c: PgConnection; sql: string; args: openArray[PgParam];
+                 onRow: proc (row: PgRowBorrowed) {.closure.}): Future[int64] =
+  c.forEachRowImpl(statement(sql), @args, onRow)
+
+proc execImpl(c: PgConnection; sql: string; args: seq[PgParam]): Future[
+    int64] {.async.} =
+  let outcomes = await c.runBatch(@[item(Statement(sql: sql), args)])
+  outcomes[0].raiseFor()
+  return outcomes[0].result.rowsAffected
+
+proc exec*(c: PgConnection; sql: string; args: openArray[PgParam] = []): Future[int64] =
+  ## Runs a statement whose rows are not wanted, always as the unnamed
+  ## statement whatever the profile: meant for transaction control and for
+  ## statements that run once.
+  c.execImpl(sql, @args)
+
+# LISTEN/NOTIFY (core/connection.nim)
+
+proc listen*(c: PgConnection; channel: string;
+    onNotify: NotifyHandler) {.async.} =
+  ## Adds `onNotify` to the handlers of `channel`, sending LISTEN only for
+  ## the channel's first handler.
+  let sql = c.subscribe(channel, onNotify)
+  if sql.len > 0:
+    discard await c.exec(sql)
+
+proc pumpNotifications*(c: PgConnection; timeoutMs: int): Future[
+    bool] {.async.} =
+  ## Waits at most `timeoutMs` for data from the server and hands any
+  ## notifications to their handlers. Returns true if the socket became
+  ## readable.
+  let need = c.beginNotificationWait(timeoutMs)
+  let r = asyncBinding(c).waitReadable()
+  if await withTimeout(r, millisUntil(need.deadline.get)):
+    c.consume()
+    return true
+  return false
+
+# Procedures (core/procedures.nim)
+
+proc drive(p: Procedure; ctx: StepContext; pool: PgPool = nil) {.async.} =
+  ## Runs a procedure to its end: performs each step it yields and records
+  ## the answer in `ctx` before resuming it. A step's error is the answer
+  ## too, which the procedure raises where it reads it; what the procedure
+  ## itself raises fails the returned future. `pool` is the pool whose
+  ## sleeper a sleep waits on.
+  while true:
+    let step = p()
+    if finished(p): break
+    case step.kind
+    of stepConnect:
+      try:
+        ctx.answer(await connectPg(step.conninfo, step.profile,
+                                   step.timeoutMs, step.offLoop))
+      except CatchableError as e:
+        ctx.answerFailure(e)
+    of stepBatch:
+      try:
+        ctx.answer(await step.conn.runBatch(step.items))
+      except CatchableError as e:
+        ctx.answerFailure(e)
+    of stepSleep:
+      let sleeper = if pool != nil: asyncPool(pool).sleeper else: nil
+      await (if sleeper != nil: sleeper(step.ms) else: sleepAsync(step.ms))
+      ctx.answerDone()
+
+proc connect*(rt: RotatingTarget; profile: PoolProfile;
+              timeoutMs = 10_000): Future[PgConnection] {.async.} =
+  ## A connection with the target; on a refused credential, one
+  ## re-resolution and at most one more attempt (core/rotating_target.nim).
+  ## A target that requires verified TLS and does not pass the policy is
+  ## refused before anything is sent (`VerifiedTlsError`).
+  let ctx = StepContext()
+  await drive(rt.connectProcedure(profile, timeoutMs, ctx), ctx)
+  return ctx.connected()
+
+proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
+               maxHolders = 4): Future[string] {.async.} =
+  ## Runs the profile's self-test (core/selftest.nim) and returns "" when it
+  ## passes, or the reason it failed. It opens its connections through `rt`
+  ## like the pool does, so a process that starts in the middle of a
+  ## credential rotation, while its configuration still names the old
+  ## password, already follows the new one here; and a connection string the
+  ## verified-TLS policy refuses fails it, with the policy's reason, rather
+  ## than escaping it as `VerifiedTlsError`.
+  let ctx = SelfTestContext()
+  await drive(selfTestProcedure(rt, profile, maxHolders, ctx), ctx)
+  return ctx.reason
+
+proc selfTest*(target: string; profile: PoolProfile;
+               maxHolders = 4): Future[string] =
+  ## The self-test for a target without credential re-resolution.
+  selfTest(newRotatingTarget(target), profile, maxHolders)
+
+# Pools (core/pool.nim)
+
+proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
+                acquireTimeoutMs = 5_000; reresolve: Reresolver = nil;
+                offLoopConnect = false; warm = false): PgPool =
+  ## `reresolve` lets the pool follow a rotated credential when the server
+  ## refuses a new connection's authentication (core/rotating_target.nim);
+  ## leave it nil when the credential never changes. With `offLoopConnect`,
+  ## every new connection's handshake runs on a helper thread instead of the
+  ## event loop (core/connection.nim, OPENING A CONNECTION). With `warm`, the
+  ## pool is kept at `maxSize` and `acquire` never opens a connection
+  ## (core/pool.nim, ON DEMAND OR WARM).
+  createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
+             offLoopConnect, warm, AsyncPool())
+
+proc `sleeper=`*(p: PgPool; sleeper: Sleeper) =
+  ## Replaces the clock the pool's refill waits on (tests).
+  asyncPool(p).sleeper = sleeper
+
+proc sleeper*(p: PgPool): Sleeper = asyncPool(p).sleeper
+  ## The clock the pool's refill waits on; nil means `sleepAsync`.
+
+proc handshake(p: PgPool): Future[PgConnection] {.async.} =
+  ## Opens one new connection for the pool, counted (core/pool.nim).
+  let ctx = StepContext()
+  await drive(p.handshakeProcedure(ctx), ctx, p)
+  return ctx.connected()
+
+proc refill*(p: PgPool) =
+  ## Schedules a warm pool's refill (core/pool.nim, ON DEMAND OR WARM) on the
+  ## dispatcher, unless one is running or scheduled already; does nothing
+  ## for an on-demand or closed pool. No handshake ever runs inside this
+  ## call.
+  if not p.requestRefill(): return
+  let pool = p
+  callSoon(proc () {.gcsafe.} =
+    if pool.refillDue():
+      # The refill deals with its own failures, so nothing reaches the
+      # dispatcher. The cast asserts what holds by construction: the pool
+      # belongs to this thread, whose loop runs the refill.
+      {.cast(gcsafe).}:
+        let ctx = StepContext()
+        asyncCheck drive(pool.refillProcedure(ctx), ctx, pool))
+
+proc start*(p: PgPool) {.async.} =
+  ## Runs the self-test. If it fails, for any reason the self-test reports,
+  ## the verified-TLS policy's refusal of a connection string included, the
+  ## pool refuses every `acquire` with the reason (`PoolRefused`), and
+  ## `start` raises `PoolSelfTestError` carrying it; a later `start` that
+  ## passes makes it serve again. A warm pool then fills up to its size in
+  ## the background (core/pool.nim). A withheld pool is left alone: no
+  ## self-test, no connection, and it keeps refusing.
+  if p.withheld: return
+  p.finishStart(await selfTest(p.rotation, p.profile))
+  p.refill()
+
+proc acquire*(p: PgPool): Future[PgConnection] {.async.} =
+  ## Returns an idle connection, or else the first one released (or, in a
+  ## warm pool, opened by the refill) within `acquireTimeoutMs`. An
+  ## on-demand pool that is not full opens a connection instead of waiting;
+  ## a warm pool never does.
+  let d = p.beginAcquire()
+  if d.refill: p.refill()
+  case d.kind
+  of acquireIdle:
+    return d.conn
+  of acquireOpen:
+    try:
+      return await p.handshake()
+    except CatchableError:
+      p.openFailed()
+      raise
+  of acquireWait:
+    let w = AsyncWaiter(fut: newFuture[PgConnection]("pool.acquire"))
+    p.wait(w)
+    if not await withTimeout(w.fut, millisUntil(d.deadline)):
+      # The waiter stays queued; handing out and releasing pass over it.
+      w.abandoned = true
+      w.fut.fail(newException(PoolTimeout, p.timeoutMessage))
+      raise newException(PoolTimeout, p.timeoutMessage)
+    return w.fut.read
+
+proc reopen(p: PgPool; w: AsyncWaiter) {.async.}
+
+proc release*(p: PgPool; c: PgConnection) =
+  ## Gives a connection back. A connection that failed, is retired or is
+  ## still inside a transaction is closed instead of reused; a warm pool then
+  ## refills in the background, and an on-demand pool opens a replacement for
+  ## the first caller waiting.
+  let d = p.beginRelease(c)
+  if d.refill: p.refill()
+  if d.reopenFor != nil: asyncCheck p.reopen(AsyncWaiter(d.reopenFor))
+
+proc reopen(p: PgPool; w: AsyncWaiter) {.async.} =
+  ## Opens a new connection for a caller waiting in `acquire`, in place of
+  ## one the pool closed on its release.
+  try:
+    let fresh = await p.handshake()
+    if not w.abandoned: w.fut.complete(fresh)
+    else: p.release(fresh)
+  except CatchableError as e:
+    p.openFailed()
+    if not w.abandoned: w.fut.fail(e)

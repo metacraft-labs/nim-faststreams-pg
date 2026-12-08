@@ -37,7 +37,7 @@
 ## test_batch_prepares_a_statement_once: a batch prepares a named statement
 ## that its connection has not prepared yet once, before the statement's
 ## first use, and the connection's record of what it has prepared stays
-## exact whatever fails in a batch (src/faststreams_pg/driver.nim, BATCHES).
+## exact whatever fails in a batch (src/faststreams_pg/core/batch.nim, BATCHES).
 ## On PostgreSQL 16 and 17, directly (`session`) and through PgBouncer with
 ## `max_prepared_statements = 256` (`txPrepared`), each case on connections
 ## of its own:

@@ -18,7 +18,7 @@
 ##   for the CPU work libpq does there (SCRAM, TLS) at a size no host's noise
 ##   can hide.
 ## - `FASTSTREAMS_PG_TEST_PREPARE` injects faults into how a batch prepares
-##   named statements (driver.nim): `per_use` prepares a statement again at
+##   named statements (core/batch.nim): `per_use` prepares a statement again at
 ##   each use in its batch; `evict_early` forgets a statement the session's
 ##   cache evicts as soon as its DEALLOCATE is queued, even when the server
 ##   then skips the DEALLOCATE; `drop_parse_error` drops the error of a
@@ -27,19 +27,20 @@
 ##   failed or skipped did to the connection's record of prepared statements
 ##   oldest first, instead of newest first.
 ## - `FASTSTREAMS_PG_TEST_BORROWED=copy` hands a row callback a copy of the
-##   row instead of a view into libpq's result (driver.nim).
+##   row instead of a view into libpq's result (core/batch.nim).
 ## - `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout` gives an off-loop
 ##   handshake the connection string without the appended `connect_timeout`
-##   (driver.nim).
+##   (core/connection.nim).
 ## - `FASTSTREAMS_PG_TEST_RERESOLVE` injects faults into credential
 ##   re-resolution: `no_retry`, `stale`, `unbounded`, `widen`, `no_sasl` and
-##   `echo_candidate` (rotating_target.nim) and `selftest_bypass` (pool.nim).
+##   `echo_candidate` (core/rotating_target.nim) and `selftest_bypass`
+##   (core/selftest.nim).
 ## - `FASTSTREAMS_PG_TEST_VERIFIED_TLS` injects faults into the verified-TLS
 ##   policy: `skip`, `ignore_env`, and `libpq_message`, which adds libpq's
 ##   own message (it can quote the password) to the refusal of a string
-##   libpq cannot parse (verified_tls.nim); and `selftest_uncaught`, which
+##   libpq cannot parse (core/verified_tls.nim); and `selftest_uncaught`, which
 ##   lets the policy's refusal escape a pool's self-test, so that `start`
-##   raises it and the pool records no refusal (pool.nim).
+##   raises it and the pool records no refusal (core/selftest.nim).
 ## - `FASTSTREAMS_PG_TEST_REDACT=password_token` masks a secret of a
 ##   connection string only in a whitespace-separated token that begins with
 ##   `password=`, and shows the rest of the string as written
