@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## The conformance suite's view of the std/asyncdispatch adapter
+## (src/faststreams_pg/asyncdispatch.nim): each operation of a
+## `ConformanceAdapter` (conformance_suite.nim) runs the adapter's own procedure and
+## waits for its future with `waitFor`, which runs the dispatcher until the
+## future completes, and returns its value or raises its error.
+##
+## Stand-ins: none. The operations are the adapter's own, on real servers.
+
+import std/asyncdispatch
+import faststreams_pg/asyncdispatch
+import ./conformance_suite
+
+proc connect(target: string; profile: PoolProfile): PgConnection =
+  waitFor connectPg(target, profile)
+
+proc batch(c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
+  waitFor c.runBatch(items)
+
+proc owned(c: PgConnection; stmt: Statement; params: seq[PgParam]): PgResult =
+  waitFor c.query(stmt, params)
+
+proc borrowed(c: PgConnection; stmt: Statement; params: seq[PgParam];
+              onRow: proc (row: PgRowBorrowed) {.closure.}): int64 =
+  waitFor c.forEachRow(stmt, params, onRow)
+
+proc execute(c: PgConnection; sql: string): int64 =
+  waitFor c.exec(sql)
+
+proc subscribe(c: PgConnection; channel: string; onNotify: NotifyHandler) =
+  waitFor c.listen(channel, onNotify)
+
+proc waitNotifications(c: PgConnection; timeoutMs: int): bool =
+  waitFor c.pumpNotifications(timeoutMs)
+
+proc profileSelfTest(target: string; profile: PoolProfile): string =
+  waitFor selfTest(target, profile)
+
+proc newPool(name, target: string; profile: PoolProfile;
+             maxSize: int): PgPool =
+  newPgPool(name, target, profile, maxSize = maxSize)
+
+proc startPool(p: PgPool) =
+  waitFor p.start()
+
+proc acquireFrom(p: PgPool): PgConnection =
+  waitFor p.acquire()
+
+proc releaseTo(p: PgPool; c: PgConnection) =
+  p.release(c)
+
+proc asyncdispatchAdapter*(): ConformanceAdapter =
+  ConformanceAdapter(name: "asyncdispatch", connect: connect, runBatch: batch,
+                     query: owned, forEachRow: borrowed, exec: execute,
+                     listen: subscribe, waitNotifications: waitNotifications,
+                     selfTest: profileSelfTest, newPool: newPool,
+                     start: startPool, acquire: acquireFrom,
+                     release: releaseTo)

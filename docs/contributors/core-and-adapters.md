@@ -150,3 +150,16 @@ target's `connect`, and a pool's `newPgPool`, `selfTest`, `start`,
 for a need, wait for it, call the core again. Its own state hangs on the
 core's objects through `ConnBinding` and `PoolBinding`, and its waiting
 callers are `PoolWaiter`s.
+
+## The conformance suite
+
+`tests/conformance/` holds one suite that every adapter must pass: batches,
+owned and borrowed results, the three profiles and the negative control,
+LISTEN, and errors, on PostgreSQL 16 and 17, directly and through PgBouncer.
+The suite is written against no event loop (`conformance_suite.nim`): it
+drives an adapter through a `ConformanceAdapter`, one procedure per
+operation, which runs the adapter's operation to its end. An adapter joins
+the suite with a module that builds one (like `adapter_asyncdispatch.nim`)
+and an entry in `adapters` (`t_conformance.nim`). The program prints how
+many cases each adapter ran, and fails when one ran fewer than the suite
+holds.
