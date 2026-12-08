@@ -19,9 +19,11 @@
 ##   can hide.
 ## - `FASTSTREAMS_PG_TEST_PREPARE` injects faults into how a batch prepares
 ##   named statements (driver.nim): `per_use` prepares a statement again at
-##   each use in its batch, and `evict_early` forgets a statement the
-##   session's cache evicts as soon as its DEALLOCATE is queued, even when
-##   the server then skips the DEALLOCATE.
+##   each use in its batch; `evict_early` forgets a statement the session's
+##   cache evicts as soon as its DEALLOCATE is queued, even when the server
+##   then skips the DEALLOCATE; and `drop_parse_error` drops the error of a
+##   Parse the server refused and reports the statement it prepares
+##   aborted.
 ## - `FASTSTREAMS_PG_TEST_BORROWED=copy` hands a row callback a copy of the
 ##   row instead of a view into libpq's result (driver.nim).
 ## - `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout` gives an off-loop

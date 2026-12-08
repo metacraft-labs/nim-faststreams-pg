@@ -60,7 +60,9 @@
 ## results come back in the same order, so a transaction's `BEGIN` together
 ## with its first statements costs a single round trip. Once a statement
 ## fails, the server ignores the rest of its batch, which libpq reports as
-## `PGRES_PIPELINE_ABORTED`, so nothing after a failed statement runs.
+## `PGRES_PIPELINE_ABORTED`, so nothing after a failed statement runs. The
+## statement that failed has the server's error as its outcome, and those
+## after it are aborted, with that error's SQLSTATE.
 ## A named statement (see PROFILES) that the connection has not prepared yet
 ## is prepared in the batch that first uses it, right before that use, and
 ## only once: a later use, in the same batch or another, only binds and
@@ -72,7 +74,10 @@
 ## once the server has run its Parse, and a Parse the server refused or
 ## skipped leaves nothing behind. Under `txPrepared` such a Parse also
 ## retires the connection (`retire`), since PgBouncer records the name all
-## the same.
+## the same. A named statement can fail in the Parse that prepares it (a
+## syntax error, a table that does not exist) as well as when it runs: a
+## Parse the server refused is the error of the statement it prepares, which
+## failed rather than being aborted.
 ##
 ## PROFILES. Each connection has one, fixed: the statement mode, chosen by
 ## whatever stands between the connection and PostgreSQL.
@@ -176,10 +181,18 @@ type
     stmt: Statement
     params: seq[PgParam]
     onRow: proc (row: PgRowBorrowed) {.closure.}
-    resultIndex: int ## the batch item this command answers; -1 for the library's own
+    resultIndex: int ## the batch item this command answers: for a Parse,
+                     ## the item whose statement it prepares, whose outcome
+                     ## a failed Parse is; -1 for a DEALLOCATE, the
+                     ## library's own
 
   Outcome* = object
-    ## The result of one statement in a batch.
+    ## The result of one statement in a batch. With `ok`, the statement ran,
+    ## and `result` holds its rows and row count. Otherwise `sqlState` and
+    ## `message` are the server's error for it, whether it failed when it ran
+    ## or in the Parse that prepared it in this batch; or, with `aborted`,
+    ## the server did not run it because a statement before it in the batch
+    ## failed, and `sqlState` is that statement's.
     ok*: bool
     aborted*: bool
     result*: PgResult
@@ -744,7 +757,7 @@ proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
           commands.add Command(kind: ckDeallocate, stmt: evicted,
               resultIndex: -1)
         c.prepared[stmt.name] = true
-        commands.add Command(kind: ckPrepare, stmt: stmt, resultIndex: -1)
+        commands.add Command(kind: ckPrepare, stmt: stmt, resultIndex: i)
         when defined(faststreamsPgTestSwitches):
           preparedHere.add stmt.name
     commands.add Command(kind: ckQuery, stmt: stmt, params: it.params,
@@ -756,6 +769,7 @@ proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
     raise c.lost("queueing the sync failed")
   await c.flushAll()
   var succeeded = newSeq[bool](commands.len) # the server ran the command, without an error
+  var parseFailed = newSeq[bool](items.len) # the item's own Parse failed: that error is its outcome
   var firstError = ""
   for ci, cmd in commands:
     # This command's results, until libpq returns NULL.
@@ -827,8 +841,27 @@ proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
         PQclear(res)
         raise c.lost("unexpected result status " & $st)
     succeeded[ci] = outcome.ok
-    if cmd.resultIndex >= 0:
-      result[cmd.resultIndex] = outcome
+    case cmd.kind
+    of ckPrepare:
+      if not outcome.ok and not outcome.aborted:
+        # The Parse itself failed (a syntax error, a table that does not
+        # exist): the server's error is the outcome of the statement it
+        # prepares, which therefore cannot run. That statement's Bind and
+        # Execute come back aborted, and so do the statements after it,
+        # with this error's SQLSTATE (`firstError`; module header, BATCHES).
+        var attribute = true
+        when defined(faststreamsPgTestSwitches):
+          # The fault `drop_parse_error`: the Parse's error is dropped, and
+          # its statement is reported aborted.
+          attribute = fault != "drop_parse_error"
+        if attribute:
+          parseFailed[cmd.resultIndex] = true
+          result[cmd.resultIndex] = outcome
+    of ckQuery:
+      if not parseFailed[cmd.resultIndex]:
+        result[cmd.resultIndex] = outcome
+    of ckDeallocate:
+      discard
   # The batch ends with the result of its Sync.
   while true:
     let res = await c.nextResult()
@@ -877,10 +910,11 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
   ## Writes the batch's statements and a single Sync at once, then reads
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
-  ## in its outcome; `PgDriverError` is raised only when the connection itself
-  ## fails. A named statement the connection has not prepared yet is
-  ## prepared once, before its first use, however often the batch uses it
-  ## (module header, BATCHES).
+  ## in its outcome, with the server's error, also when what failed is the
+  ## Parse that prepared it; `PgDriverError` is raised only when the
+  ## connection itself fails. A named statement the connection has not
+  ## prepared yet is prepared once, before its first use, however often the
+  ## batch uses it (module header, BATCHES).
   if c.conn.isNil or c.broken:
     raise driverError("the connection is closed", "08003")
   if c.busy:

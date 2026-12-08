@@ -59,17 +59,34 @@
 ##    statement after a failing one is skipped, and so is the DEALLOCATE that
 ##    made room for it, so the statement that DEALLOCATE named stays prepared
 ##    and the next batch only binds it; the skipped statement then takes its
-##    place.
+##    place;
+## 5. a new statement whose own Parse fails, with a syntax error (42601), has
+##    the server's error as its outcome, not "aborted": in a batch of its
+##    own, and through `query`, which raises it as the statement's error
+##    rather than `PgPipelineAborted`. The failed Parse leaves nothing in the
+##    connection's record, and through PgBouncer it retires the connection,
+##    since PgBouncer recorded the name;
+## 6. the same in the middle of a batch: the statement before it runs, and
+##    stays prepared; the statement with the syntax error has the server's
+##    error; the statement after it is aborted, with that error's SQLSTATE,
+##    and its skipped Parse leaves nothing behind either.
 ## Directly, after each batch the connection's record equals the server's
 ## own list of the session's prepared statements (`pg_prepared_statements`,
 ## read with an unnamed statement, which adds none), and case 4 checks that
-## the record never grows past 256.
+## the record never grows past 256. In cases 5 and 6, the server's error is
+## what the library reports for the same text sent as an unnamed statement
+## (whose Parse, Bind and Execute libpq reports as one command, so its error
+## has always been that statement's): the named statement's outcome must
+## carry the same SQLSTATE and the same message, the position of the error
+## included (libpq writes it as a `LINE 1:` line).
 ##
 ## Vacuity guards: each new statement is absent from the connection's record
 ## (and, directly, from the server's list) before its first batch; each
 ## failing statement fails with its own error (division by zero, 22012) and
 ## the statements after it are reported aborted; case 4 sees the cache full,
-## and the two least recently used statements gone from the server.
+## and the two least recently used statements gone from the server. The
+## control, a test of its own, shows the unnamed statement's error: SQLSTATE
+## 42601, the server's message about the syntax error, and its position.
 ##
 ## Falsifying mutations, each run in a child process
 ## (src/faststreams_pg/private/test_switches.nim,
@@ -78,7 +95,10 @@
 ## on every profile that names statements, while the self-tests, the catalog
 ## of `txUnnamed` and case 4 still pass; `evict_early` (a statement the cache
 ## evicts forgotten as soon as its DEALLOCATE is queued) fails case 4 while
-## case 1 still passes.
+## case 1 still passes; `drop_parse_error` (the error of a Parse the server
+## refused dropped, and the statement it prepares reported aborted) fails
+## cases 5 and 6 on both profiles, while the control and cases 1 to 3 still
+## pass.
 ##
 ## Stand-ins: none. Real PostgreSQL 16 and 17 servers and real PgBouncer
 ## instances, among them one in session pooling that this test asks the
@@ -129,6 +149,12 @@ let
   tripled = statement("SELECT $1::int4 * 3 AS tripled", [Int4Oid])
   failing = Statement(sql: "SELECT 1 / 0")
   sessionStatements = Statement(sql: "SELECT name FROM pg_prepared_statements")
+  # Cases 5 and 6: named statements whose Parse fails with a syntax error,
+  # each new to the connection a case opens.
+  typo = statement("SELEC 1 AS typo")
+  typoByQuery = statement("SELEC 2 AS typo")
+  typoInBatch = statement("SELEC 3 AS typo")
+  syntaxError = "syntax error at or near \"SELEC\""
 
 proc value(r: PgResult; row = 0; col = 0): string =
   if row < r.rows.len and col < r.rows[row].values.len:
@@ -254,6 +280,21 @@ proc agrees(c: PgConnection): bool =
       ", only in the record: ", mine.filterIt(it notin server)
   server == mine
 
+proc serverError(c: PgConnection; sql: string): Future[Outcome] {.async.} =
+  ## The outcome of `sql` sent alone as an unnamed statement: libpq reports
+  ## its Parse, Bind and Execute as one command, so a failed Parse is that
+  ## statement's error (cases 5 and 6, the control).
+  let outs = await c.runBatch(@[item(Statement(sql: sql))])
+  return outs[0]
+
+proc queryError(c: PgConnection; stmt: Statement): Future[
+    ref PgDriverError] {.async.} =
+  ## What `query` raises for `stmt`; nil when it returns.
+  try:
+    discard await c.query(stmt)
+  except PgDriverError as e:
+    return e
+
 proc cacheFiller(): seq[Statement] =
   ## `SessionStatementCache` distinct statements, enough to fill a session's
   ## cache.
@@ -274,6 +315,9 @@ const
   case2 = "2. a failure after a new statement's uses leaves it prepared, and the next batch only binds it"
   case3 = "3. a failure before a new statement's uses leaves it unprepared, and the next batch prepares it once"
   case4 = "4. the cache of 256 stays exact when the server skips an eviction"
+  parseControl = "the control: an unnamed statement with a syntax error has the server's error"
+  case5 = "5. a new statement whose own Parse fails has the server's error, not aborted"
+  case6 = "6. a failed Parse in the middle of a batch: its statement has the server's error, the later ones are aborted with its SQLSTATE"
 
 proc directLabel(major: int): string = "PostgreSQL " & $major & ", session directly"
 
@@ -538,6 +582,79 @@ try:
               check conn.agrees
             finally:
               conn.close()
+
+        test label & ": " & parseControl:
+          let conn = waitFor connectPg(target, profile)
+          try:
+            let control = waitFor conn.serverError(typo.sql)
+            checkpoint describe(@[control])
+            check not control.ok and not control.aborted
+            check control.sqlState == "42601"
+            check syntaxError in control.message
+            check ("LINE 1: " & typo.sql) in control.message # the position
+            check conn.preparedNames.len == 0 and not conn.retire
+          finally:
+            conn.close()
+
+        test label & ": " & case5:
+          let conn = waitFor connectPg(target, profile)
+          try:
+            let control = waitFor conn.serverError(typo.sql)
+            check typo.name notin conn.preparedNames # vacuity: new to the connection
+            let outs = waitFor conn.runBatch(@[item(typo)])
+            checkpoint describe(outs)
+            check outs.len == 1 and not outs[0].ok and not outs[0].aborted
+            check outs[0].sqlState == "42601"
+            check outs[0].sqlState == control.sqlState
+            check outs[0].message == control.message
+            # `query` raises the statement's error, not PgPipelineAborted.
+            let raised = waitFor conn.queryError(typoByQuery)
+            check raised != nil
+            if raised != nil:
+              checkpoint raised.msg
+              check not (raised of PgPipelineAborted)
+              check raised.sqlState == "42601"
+              check syntaxError in raised.msg
+            # Refused, so not prepared.
+            check typo.name notin conn.preparedNames
+            check typoByQuery.name notin conn.preparedNames
+            if direct:
+              check conn.agrees
+              check not conn.retire
+            else:
+              # PgBouncer recorded the names when it saw their Parse.
+              check conn.retire
+          finally:
+            conn.close()
+
+        test label & ": " & case6:
+          let conn = waitFor connectPg(target, profile)
+          try:
+            let control = waitFor conn.serverError(typoInBatch.sql)
+            check doubled.name notin conn.preparedNames # vacuity: new to the connection
+            check tripled.name notin conn.preparedNames
+            let outs = waitFor conn.runBatch(@[item(doubled, [param(5)]),
+                                               item(typoInBatch),
+                                               item(tripled, [param(5)])])
+            checkpoint describe(outs)
+            check outs.len == 3 and outs[0].ok and outs[0].result.value == "10"
+            check not outs[1].ok and not outs[1].aborted
+            check outs[1].sqlState == "42601"
+            check outs[1].sqlState == control.sqlState
+            check outs[1].message == control.message
+            check outs[2].aborted and outs[2].sqlState == "42601"
+            # Prepared before the failure, so prepared still; refused, or
+            # skipped, so not prepared.
+            check doubled.name in conn.preparedNames
+            check typoInBatch.name notin conn.preparedNames
+            check tripled.name notin conn.preparedNames
+            if direct:
+              check conn.agrees
+              check not conn.retire
+            else:
+              check conn.retire
+          finally:
+            conn.close()
 finally:
   h.stop(printLogs = getProgramResult() != 0)
 
@@ -572,7 +689,9 @@ if not isChild():
     Fault(name: "per_use", mustFail: forBoth([case1, case2, case3]) & named,
           mustPass: directOnly(case4) & directOnly(selfTestPasses) & unnamed),
     Fault(name: "evict_early", mustFail: directOnly(case4),
-          mustPass: forBoth([case1]))]
+          mustPass: forBoth([case1])),
+    Fault(name: "drop_parse_error", mustFail: forBoth([case5, case6]),
+          mustPass: forBoth([parseControl, case1, case2, case3]))]
 
   for fault in faultRuns:
     suite "test_batch_prepares_a_statement_once: falsifying mutation " & fault.name:
