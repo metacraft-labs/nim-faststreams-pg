@@ -21,9 +21,11 @@
 ##   named statements (driver.nim): `per_use` prepares a statement again at
 ##   each use in its batch; `evict_early` forgets a statement the session's
 ##   cache evicts as soon as its DEALLOCATE is queued, even when the server
-##   then skips the DEALLOCATE; and `drop_parse_error` drops the error of a
+##   then skips the DEALLOCATE; `drop_parse_error` drops the error of a
 ##   Parse the server refused and reports the statement it prepares
-##   aborted.
+##   aborted; and `undo_oldest_first` undoes what the commands the server
+##   failed or skipped did to the connection's record of prepared statements
+##   oldest first, instead of newest first.
 ## - `FASTSTREAMS_PG_TEST_BORROWED=copy` hands a row callback a copy of the
 ##   row instead of a view into libpq's result (driver.nim).
 ## - `FASTSTREAMS_PG_TEST_OFFLOOP=no_connect_timeout` gives an off-loop

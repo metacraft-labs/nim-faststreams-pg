@@ -878,8 +878,17 @@ proc runBatchBody(c: PgConnection; items: seq[BatchItem]): Future[seq[
   # exactly the statements the server has prepared. A statement prepared
   # before the failure stays: a prepared statement lasts as long as the
   # session (https://www.postgresql.org/docs/17/sql-prepare.html), and the
-  # rollback of the batch's transaction does not take it away.
-  for ci in countdown(commands.high, 0):
+  # rollback of the batch's transaction does not take it away. The order
+  # matters when two skipped commands name the same statement: one batch
+  # can evict a statement and prepare it again (its DEALLOCATE, then its
+  # Parse), or prepare a new statement and evict it again, and undoing the
+  # later command first and the earlier one last leaves the statement as it
+  # was before the batch.
+  for newestFirst in countdown(commands.high, 0):
+    var ci = newestFirst
+    when defined(faststreamsPgTestSwitches):
+      # The fault `undo_oldest_first`: oldest first instead.
+      if fault == "undo_oldest_first": ci = commands.high - newestFirst
     if succeeded[ci]: continue
     let cmd = commands[ci]
     case cmd.kind

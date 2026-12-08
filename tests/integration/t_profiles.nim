@@ -69,22 +69,40 @@
 ## 6. the same in the middle of a batch: the statement before it runs, and
 ##    stays prepared; the statement with the syntax error has the server's
 ##    error; the statement after it is aborted, with that error's SQLSTATE,
-##    and its skipped Parse leaves nothing behind either.
+##    and its skipped Parse leaves nothing behind either;
+## 7. `session` only, one batch that evicts a statement and prepares it
+##    again, on a full cache: a new statement evicts the least recently used
+##    one, and a use of that one later in the batch evicts the next and
+##    prepares it again. After a failing statement the server skips both
+##    DEALLOCATEs and both Parses: both evicted statements stay prepared, so
+##    the next batch only binds them, and the new one is not. Without the
+##    failure, the same shape leaves the new statement and the one prepared
+##    again prepared, and the next least recently used gone;
+## 8. `session` only, one batch of 258 new statements on a connection whose
+##    cache starts empty, so that its last two evict its first two: without
+##    a failure, the first two are gone and the rest prepared; with a failure
+##    after the 256th, both evictions and the last two Parses are skipped,
+##    and the first 256 stay prepared; with a failure before them all,
+##    nothing is prepared, although the batch both prepared and evicted its
+##    first two, and the next batch that uses those prepares them.
 ## Directly, after each batch the connection's record equals the server's
 ## own list of the session's prepared statements (`pg_prepared_statements`,
-## read with an unnamed statement, which adds none), and case 4 checks that
-## the record never grows past 256. In cases 5 and 6, the server's error is
-## what the library reports for the same text sent as an unnamed statement
-## (whose Parse, Bind and Execute libpq reports as one command, so its error
-## has always been that statement's): the named statement's outcome must
-## carry the same SQLSTATE and the same message, the position of the error
-## included (libpq writes it as a `LINE 1:` line).
+## read with an unnamed statement, which adds none), and cases 4, 7 and 8
+## check that the record never grows past 256. In cases 5 and 6, the
+## server's error is what the library reports for the same text sent as an
+## unnamed statement (whose Parse, Bind and Execute libpq reports as one
+## command, so its error has always been that statement's): the named
+## statement's outcome must carry the same SQLSTATE and the same message, the
+## position of the error included (libpq writes it as a `LINE 1:` line).
 ##
 ## Vacuity guards: each new statement is absent from the connection's record
 ## (and, directly, from the server's list) before its first batch; each
 ## failing statement fails with its own error (division by zero, 22012) and
-## the statements after it are reported aborted; case 4 sees the cache full,
-## and the two least recently used statements gone from the server. The
+## the statements after it are reported aborted; cases 4 and 7 see the cache
+## full, and the statements evicted from it gone from the server; case 8's
+## connections start with an empty cache, and its batch without a failure
+## leaves its own first two statements gone from the server, so the batches
+## do evict statements they prepared themselves. The
 ## control, a test of its own, shows the unnamed statement's error: SQLSTATE
 ## 42601, the server's message about the syntax error, and its position.
 ##
@@ -98,7 +116,11 @@
 ## case 1 still passes; `drop_parse_error` (the error of a Parse the server
 ## refused dropped, and the statement it prepares reported aborted) fails
 ## cases 5 and 6 on both profiles, while the control and cases 1 to 3 still
-## pass.
+## pass; `undo_oldest_first` (what the commands the server failed or skipped
+## did to the connection's record undone oldest first, instead of newest
+## first) fails cases 7 and 8, the only ones in which two skipped commands,
+## a Parse and a DEALLOCATE, name the same statement, while cases 1 to 4
+## still pass.
 ##
 ## Stand-ins: none. Real PostgreSQL 16 and 17 servers and real PgBouncer
 ## instances, among them one in session pooling that this test asks the
@@ -318,6 +340,8 @@ const
   parseControl = "the control: an unnamed statement with a syntax error has the server's error"
   case5 = "5. a new statement whose own Parse fails has the server's error, not aborted"
   case6 = "6. a failed Parse in the middle of a batch: its statement has the server's error, the later ones are aborted with its SQLSTATE"
+  case7 = "7. one batch that evicts a statement and prepares it again keeps the cache exact, also when the server skips both"
+  case8 = "8. one batch of more new statements than the cache holds keeps it exact, with a failure before them, after the 256th or none"
 
 proc directLabel(major: int): string = "PostgreSQL " & $major & ", session directly"
 
@@ -655,6 +679,120 @@ try:
               check conn.retire
           finally:
             conn.close()
+
+        if direct:
+          test label & ": " & case7:
+            let conn = waitFor connectPg(target, session)
+            try:
+              let filled = cacheFiller()
+              let fill = waitFor conn.runBatch(filled.mapIt(item(it)))
+              check fill.allIt(it.ok)
+              # Vacuity: the cache is full.
+              check conn.preparedNames.len == SessionStatementCache
+              check conn.agrees
+              # The new statement evicts filled[0], the least recently used,
+              # and the use of filled[0] after it evicts filled[1] and
+              # prepares filled[0] again. After the failing statement the
+              # server skips both DEALLOCATEs and both Parses.
+              let skipped = waitFor conn.runBatch(@[item(failing),
+                                                    item(newStatement(4)),
+                                                    item(filled[0])])
+              checkpoint describe(skipped)
+              check skipped.len == 3 and skipped[0].sqlState == "22012" and
+                skipped[1].aborted and skipped[2].aborted
+              check filled[0].name in conn.preparedNames
+              check filled[1].name in conn.preparedNames
+              check newStatement(4).name notin conn.preparedNames
+              check conn.preparedNames.len == SessionStatementCache
+              check conn.agrees
+              # Still prepared, so only bound: another Parse of either would
+              # fail with 42P05.
+              let kept = waitFor conn.runBatch(@[item(filled[0]),
+                                                 item(filled[1])])
+              checkpoint describe(kept)
+              check kept.allIt(it.ok)
+              check kept[0].result.value == "1" and kept[1].result.value == "2"
+              check conn.agrees
+              # The same shape without a failure, on filled[2], now the least
+              # recently used: the new statement and filled[2] end prepared,
+              # and filled[3], evicted to make room for filled[2], is gone.
+              let ran = waitFor conn.runBatch(@[item(newStatement(4)),
+                                                item(filled[2])])
+              checkpoint describe(ran)
+              check ran.allIt(it.ok)
+              check ran[0].result.value == "1004" and ran[1].result.value == "3"
+              check newStatement(4).name in conn.preparedNames
+              check filled[2].name in conn.preparedNames
+              check filled[3].name notin conn.preparedNames
+              check conn.preparedNames.len == SessionStatementCache
+              check conn.agrees
+            finally:
+              conn.close()
+
+          test label & ": " & case8:
+            # 258 new statements, so that the last two evict the first two;
+            # each batch runs on a connection of its own, whose cache starts
+            # empty.
+            let fresh = cacheFiller() & @[newStatement(5), newStatement(6)]
+            block: # without a failure
+              let conn = waitFor connectPg(target, session)
+              try:
+                check conn.preparedNames.len == 0 # vacuity: an empty cache
+                let outs = waitFor conn.runBatch(fresh.mapIt(item(it)))
+                check outs.len == fresh.len and outs.allIt(it.ok)
+                check outs[^1].result.value == "1006"
+                check fresh[0].name notin conn.preparedNames and
+                  fresh[1].name notin conn.preparedNames
+                check fresh[^1].name in conn.preparedNames
+                check conn.preparedNames.len == SessionStatementCache
+                check conn.agrees # so the first two are gone from the server
+              finally:
+                conn.close()
+            block: # with a failure after the 256th
+              let conn = waitFor connectPg(target, session)
+              try:
+                check conn.preparedNames.len == 0 # vacuity: an empty cache
+                let outs = waitFor conn.runBatch(
+                  fresh[0 ..< SessionStatementCache].mapIt(item(it)) &
+                  @[item(failing), item(fresh[^2]), item(fresh[^1])])
+                checkpoint describe(outs[SessionStatementCache .. ^1])
+                check outs[0 ..< SessionStatementCache].allIt(it.ok)
+                check outs[SessionStatementCache].sqlState == "22012"
+                check outs[^2].aborted and outs[^1].aborted
+                # Both evictions skipped, so the first two stay; the last two
+                # were never prepared.
+                check fresh[0].name in conn.preparedNames and
+                  fresh[1].name in conn.preparedNames
+                check fresh[^2].name notin conn.preparedNames and
+                  fresh[^1].name notin conn.preparedNames
+                check conn.preparedNames.len == SessionStatementCache
+                check conn.agrees
+              finally:
+                conn.close()
+            block: # with a failure before them all
+              let conn = waitFor connectPg(target, session)
+              try:
+                check conn.preparedNames.len == 0 # vacuity: an empty cache
+                let outs = waitFor conn.runBatch(@[item(failing)] &
+                                                 fresh.mapIt(item(it)))
+                checkpoint describe(outs[0 .. 2])
+                check outs.len == fresh.len + 1 and outs[0].sqlState == "22012"
+                check outs[1 .. ^1].allIt(it.aborted)
+                # The batch prepared its first two and evicted them again,
+                # all of it skipped: nothing is prepared.
+                check conn.preparedNames.len == 0
+                check conn.agrees
+                # So the next batch that uses the first two prepares them; had
+                # the record kept them, it would only bind them, and the
+                # server would not know them (26000).
+                let next = waitFor conn.runBatch(@[item(fresh[0]),
+                                                   item(fresh[1])])
+                checkpoint describe(next)
+                check next.allIt(it.ok)
+                check next[0].result.value == "1" and next[1].result.value == "2"
+                check conn.agrees
+              finally:
+                conn.close()
 finally:
   h.stop(printLogs = getProgramResult() != 0)
 
@@ -691,7 +829,10 @@ if not isChild():
     Fault(name: "evict_early", mustFail: directOnly(case4),
           mustPass: forBoth([case1])),
     Fault(name: "drop_parse_error", mustFail: forBoth([case5, case6]),
-          mustPass: forBoth([parseControl, case1, case2, case3]))]
+          mustPass: forBoth([parseControl, case1, case2, case3])),
+    Fault(name: "undo_oldest_first", mustFail: directOnly(case7) &
+          directOnly(case8), mustPass: forBoth([case1, case2, case3]) &
+          directOnly(case4))]
 
   for fault in faultRuns:
     suite "test_batch_prepares_a_statement_once: falsifying mutation " & fault.name:
