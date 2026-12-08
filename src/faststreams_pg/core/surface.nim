@@ -7,11 +7,13 @@
 ##
 ## The core's interface to adapters (the state machines, the procedures and
 ## their steps, the bindings) is not part of it: an application never calls
-## it.
+## it. Nor are the constructors of the library's errors: the errors are
+## public (core/types.nim, ERRORS), and only the library builds them.
 
 import ./[types, connection, rotating_target, pool, verified_tls]
 
-export types except borrowedRow, driverError, usageError
+export types except borrowedRow, connectionError, serverError,
+  pipelineAborted, poolRefused, deadlineExceeded, usageError
 export connection.PgConnection, connection.close, connection.isOpen,
   connection.backendPid, connection.transactionStatus,
   connection.preparedNames, connection.channels, connection.openedOffLoop,
@@ -21,4 +23,4 @@ export rotating_target.Reresolver, rotating_target.RotatingTarget,
 export pool.PgPool, pool.Jitter, pool.RefillFirstDelayMs,
   pool.RefillMaxDelayMs, pool.refillDelayMs, pool.jitteredMs,
   pool.refillWaitMs, pool.rotation, pool.idleCount, pool.withhold, pool.close
-export verified_tls
+export verified_tls except RefusedBeforeConnecting

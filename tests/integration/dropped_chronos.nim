@@ -25,7 +25,7 @@ proc droppedOnChronos*(target: string; observer: PgConnection): DropRun =
   try:
     discard waitFor a.query("SELECT 1")
     result.dropError = "none"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.dropError = e.sqlState
   except CatchableError as e:
     result.dropError = $e.name & ": " & e.msg.splitLines()[0]
@@ -45,7 +45,7 @@ proc droppedOnChronos*(target: string; observer: PgConnection): DropRun =
   try:
     discard waitFor a.pumpNotifications(50)
     result.oldRefused = "none"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.oldRefused = e.sqlState
   except CatchableError as e:
     result.oldRefused = $e.name & ": " & e.msg.splitLines()[0]

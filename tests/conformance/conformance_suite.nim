@@ -29,9 +29,10 @@
 ##   are overwritten when the callback returns.
 ## * ERRORS: a failing statement has the server's error as its outcome and
 ##   the later ones are aborted with its SQLSTATE, and `query` raises it as
-##   the statement's error; a Parse the server refuses is its statement's
-##   error; a closed connection refuses a batch (08003); a server that
-##   cannot be reached fails the connection (08001).
+##   the statement's error (`PgServerError`); a Parse the server refuses is
+##   its statement's error; a closed connection refuses a batch
+##   (`PgConnectionError`, 08003); a server that cannot be reached fails the
+##   connection (`PgConnectionError`, 08001).
 ## * PROFILES: the self-test passes on each profile's pooler, a pool of it
 ##   starts and serves, and a named statement runs in the profile's
 ##   statement mode; and the negative control, `txPrepared` against
@@ -39,7 +40,7 @@
 ##   its pool refuses to serve.
 ## * LISTEN: on a session, a notification reaches its handler during a wait
 ##   and during a batch; on a transaction profile, LISTEN is refused before
-##   anything is sent (0A000).
+##   anything is sent (`PgUsageError`, which carries no SQLSTATE).
 
 import std/[options, os, sequtils, strutils, tables, unittest]
 import faststreams_pg/core/surface
@@ -241,7 +242,7 @@ proc failedStatementCase(a: ConformanceAdapter; t: Target): Failures =
       result.add "query did not raise"
     except PgPipelineAborted as e:
       result.add "query raised the statement's error as aborted: " & e.msg
-    except PgDriverError as e:
+    except PgServerError as e:
       result.verify("query raises the statement's error", e.sqlState ==
                     "22012", e.sqlState)
     let after = a.query(c, statement("SELECT 'still serving'"), @[])
@@ -262,7 +263,7 @@ proc closedConnectionCase(a: ConformanceAdapter; t: Target): Failures =
   try:
     discard a.runBatch(c, @[item(statement("SELECT 1"))])
     result.add "a batch on a closed connection did not raise"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.verify("refused with 08003", e.sqlState == "08003", e.sqlState)
 
 proc unreachableCase(a: ConformanceAdapter; t: Target): Failures =
@@ -270,7 +271,7 @@ proc unreachableCase(a: ConformanceAdapter; t: Target): Failures =
     let c = a.connect(t.conninfo, t.profile)
     c.close()
     result.add "connected to a port nothing listens on"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.verify("08001", e.sqlState == "08001", e.sqlState)
     result.verify("the error names the target",
                   "cannot connect to PostgreSQL (" in e.msg, e.msg)
@@ -311,13 +312,13 @@ proc negativeControlCase(a: ConformanceAdapter; t: Target): Failures =
     try:
       a.start(p)
       result.add "start passed"
-    except PoolSelfTestError:
+    except PgPoolRefused:
       discard
     try:
       let c = a.acquire(p)
       a.release(p, c)
       result.add "acquire served a connection"
-    except PoolRefused as e:
+    except PgPoolRefused as e:
       result.verify("acquire is refused with the reason",
                     "max_prepared_statements" in e.msg, e.msg)
   finally:
@@ -360,8 +361,9 @@ proc listenRefusedCase(a: ConformanceAdapter; t: Target): Failures =
       a.listen(c, "conformance_refused", proc (ch, payload: string;
           pid: int) {.gcsafe.} = discard)
       result.add "LISTEN was not refused"
-    except PgDriverError as e:
-      result.verify("refused with 0A000", e.sqlState == "0A000", e.sqlState)
+    except PgUsageError as e:
+      result.verify("refused as a usage error, without a SQLSTATE",
+                    e.sqlState == "", e.sqlState)
     result.verify("no channel subscribed", c.channels.len == 0, $c.channels)
     let r = a.query(c, statement("SELECT 'nothing was sent'"), @[])
     result.verify("the connection serves the next batch",

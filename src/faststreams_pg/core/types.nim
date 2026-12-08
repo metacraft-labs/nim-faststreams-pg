@@ -19,6 +19,21 @@
 ## procedure. In a test build (`-d:pgPoisonBorrowed`) the library overwrites
 ## a row's bytes after its callback (core/batch.nim), so that a view kept too
 ## long reads garbage in the tests rather than passing by chance.
+##
+## ERRORS. Every error the library raises derives from `PgError`, a
+## `CatchableError` that carries a SQLSTATE
+## (https://www.postgresql.org/docs/17/errcodes-appendix.html), and is of
+## one of the kinds below, each derived from `PgError` directly. A caller
+## catches a kind to handle one condition, or `PgError` to handle them all.
+## Two kinds carry the server's SQLSTATE (`PgServerError`,
+## `PgPipelineAborted`), and `PgConnectionError` carries one of the SQL
+## standard's connection exceptions (class 08). The other kinds are
+## conditions of the client, which have no SQLSTATE of their own: their
+## `sqlState` is empty, and their type tells them apart. The library builds
+## its errors with the constructors under "Errors" below, so that each kind,
+## and the SQLSTATE it carries, is decided in one place. What the caller's own
+## code raises (a row callback, a notification handler, a re-resolver)
+## reaches the caller unchanged, and is the caller's.
 
 import std/[options, strutils]
 # faststreams is imported selectively, for its synchronous output stream
@@ -57,6 +72,7 @@ when defined(faststreamsPgTestSwitches):
         when `value` != "none":
           {.error: "faststreams_pg reads faststreams' build-wide define".})
     readLoopDefine("async" & "Backend")
+  import ../private/test_switches
 
 export options
 export libpq.Oid, libpq.PGTransactionStatusType
@@ -90,33 +106,69 @@ type
     row: cint
 
   PgError* = object of CatchableError
-    ## The base of the library's own errors. `sqlState` is the server's
-    ## SQLSTATE, one the library assigns, or empty.
+    ## The base of every error the library raises (module header, ERRORS).
+    ## `sqlState` is the server's SQLSTATE for `PgServerError` and
+    ## `PgPipelineAborted`, `08001`, `08006` or `08003` for
+    ## `PgConnectionError`, and empty for every other kind.
     sqlState*: string
 
-  PgDriverError* = object of PgError
-    ## Raised when a statement or the connection fails. `sqlState` holds the
-    ## server's SQLSTATE, or `08006` when the connection was lost and `08001`
-    ## when it could not be made.
+  PgServerError* = object of PgError
+    ## The server rejected a statement. The one-statement procedures
+    ## (`query`, `forEachRow`, `exec`) raise it, and `raiseFor` raises it for
+    ## a statement's outcome; in a batch, a statement the server rejects has
+    ## the error as its outcome instead, and the batch does not raise.
+    ## `sqlState` and the message are the server's.
+
+  PgPipelineAborted* = object of PgError
+    ## A statement the server did not run because one before it in the same
+    ## batch failed, which `raiseFor` raises for that statement's outcome.
+    ## `sqlState` is the earlier statement's.
+
+  PgConnectionError* = object of PgError
+    ## The connection could not be made, was lost, or is closed. `sqlState`
+    ## says which, as the SQL standard's connection exceptions do:
+    ## * `08001`: it could not be made. The server cannot be reached, refuses
+    ##   the connection or its credential, or does not answer within the
+    ##   connect timeout; or the connection string is refused before anything
+    ##   is sent, because libpq cannot parse it or because the verified-TLS
+    ##   policy refuses it (core/verified_tls.nim). The message names the
+    ##   target with every secret masked.
+    ## * `08006`: it failed while in use, and is broken: it is not used
+    ##   again.
+    ## * `08003`: an operation found it closed.
+
+  PgDeadlineExceeded* = object of PgError
+    ## A deadline passed while the caller waited: `acquire` found no
+    ## connection within the pool's acquire timeout. `sqlState` is empty.
+
+  PgCancelled* = object of PgError
+    ## The caller abandoned a batch. Nothing raises it yet: the library
+    ## cannot yet abandon a batch on the caller's word. A cancelled chronos
+    ## future ends as cancelled, with chronos's own `CancelledError`, which
+    ## is not a library error. `sqlState` is empty.
+
+  PgResultTooLarge* = object of PgError
+    ## An owned result grew past the pool's limit on its size. Nothing
+    ## raises it yet: pools set no such limit yet. `sqlState` is empty.
+
+  PgPoolRefused* = object of PgError
+    ## A pool refuses to serve: its self-test failed, it is withheld, or it
+    ## was not started (core/pool.nim). `start` raises it when the
+    ## self-test fails, and every `acquire` raises it, with the same reason,
+    ## until a later `start` passes. `sqlState` is empty.
 
   PgUsageError* = object of PgError
-    ## A programming error, raised before anything reaches libpq: a
-    ## connection or a pool used from a thread other than the one that
-    ## created it, or in a process forked from the one that created it
-    ## (core/ownership.nim), or a helper thread needed from a libpq that is
-    ## not thread-safe. `sqlState` is empty.
-
-  PgPipelineAborted* = object of PgDriverError
-    ## A statement the server did not run because one before it in the same
-    ## batch failed; `sqlState` is that earlier statement's.
-
-  PoolSelfTestError* = object of CatchableError
-    ## A pool's self-test failed (core/pool.nim).
-  PoolRefused* = object of CatchableError
-    ## A pool refuses to serve: its self-test failed, it is withheld, or it
-    ## was not started.
-  PoolTimeout* = object of CatchableError
-    ## No connection of the pool became free in time.
+    ## A programming error. These misuses are refused before anything
+    ## reaches the server: a connection or a pool used from a thread other
+    ## than the one that created it, in a process forked from the one that
+    ## created it, or through another adapter's module than the one that
+    ## created it (core/ownership.nim); a helper thread needed from a libpq
+    ## that is not thread-safe; `LISTEN` on a connection that is not a
+    ## session; a batch or a wait for notifications on a connection that
+    ## another operation is using. So is a borrowed row's value read as what
+    ## it does not hold: NULL as an integer or a boolean (`getInt64`,
+    ## `getBool`), or a value that is not an integer as one (`getInt64`).
+    ## `sqlState` is empty.
 
   NotifyHandler* = proc (channel, payload: string; backendPid: int) {.closure, gcsafe.}
 
@@ -199,25 +251,64 @@ proc item*(stmt: Statement; params: openArray[PgParam] = [];
 proc item*(sql: string; params: openArray[PgParam] = []): BatchItem =
   BatchItem(stmt: statement(sql), params: @params)
 
-# Errors
+# Errors (module header, ERRORS). The library's own constructors, which the
+# adapters' modules do not export.
 
-proc driverError*(msg, sqlState: string): ref PgDriverError =
-  result = newException(PgDriverError, msg)
+proc connectionError*(msg, sqlState: string): ref PgConnectionError =
+  ## A `PgConnectionError`: `sqlState` is `08001`, `08006` or `08003`, as
+  ## the type says.
+  result = newException(PgConnectionError, msg)
+  result.sqlState = sqlState
+  when defined(faststreamsPgTestSwitches):
+    # The fault `connection_without_sqlstate` (private/test_switches.nim): a
+    # connection error carries no SQLSTATE, as though it were one of the
+    # client's own conditions, which have none.
+    if switchValue(errorsSwitch) == "connection_without_sqlstate":
+      result.sqlState = ""
+
+proc serverError*(msg, sqlState: string): ref PgServerError =
+  ## A `PgServerError`, with the server's message and SQLSTATE.
+  result = newException(PgServerError, msg)
   result.sqlState = sqlState
 
+proc pipelineAborted*(msg, sqlState: string): ref PgPipelineAborted =
+  ## A `PgPipelineAborted`, with the SQLSTATE of the statement whose failure
+  ## made the server skip this one.
+  result = newException(PgPipelineAborted, msg)
+  result.sqlState = sqlState
+
+proc poolRefused*(msg: string): ref PgPoolRefused =
+  ## A `PgPoolRefused`, whose message says why the pool refuses to serve.
+  when defined(faststreamsPgTestSwitches):
+    # The fault `outside` (private/test_switches.nim) raises an error that
+    # does not derive from `PgError` instead.
+    raiseOutsideOnFault(msg)
+  newException(PgPoolRefused, msg)
+
+proc deadlineExceeded*(msg: string): ref PgDeadlineExceeded =
+  ## A `PgDeadlineExceeded`, whose message says what the caller waited for.
+  when defined(faststreamsPgTestSwitches):
+    # The fault `outside`, as in `poolRefused`.
+    raiseOutsideOnFault(msg)
+  newException(PgDeadlineExceeded, msg)
+
 proc usageError*(msg: string): ref PgUsageError =
+  ## A `PgUsageError`, whose message says what was misused.
   newException(PgUsageError, msg)
 
 proc raiseFor*(o: Outcome) =
   ## Raises the statement's error when its outcome is not `ok`:
-  ## `PgPipelineAborted` when the server did not run it, `PgDriverError`
-  ## otherwise.
+  ## `PgPipelineAborted` when the server did not run it, `PgServerError`
+  ## otherwise, each with the outcome's SQLSTATE and message.
   if o.ok: return
-  if o.aborted:
-    var e = newException(PgPipelineAborted, o.message)
-    e.sqlState = o.sqlState
-    raise e
-  raise driverError(o.message, o.sqlState)
+  if o.aborted: raise pipelineAborted(o.message, o.sqlState)
+  when defined(faststreamsPgTestSwitches):
+    # The fault `server_as_connection` (private/test_switches.nim): the
+    # server's rejection is raised as a connection error, with its
+    # SQLSTATE, as though one kind served for both.
+    if switchValue(errorsSwitch) == "server_as_connection":
+      raise connectionError(o.message, o.sqlState)
+  raise serverError(o.message, o.sqlState)
 
 # Rows read through a callback
 
@@ -258,11 +349,19 @@ proc getOptString*(r: PgRowBorrowed; col: int): Option[string] =
   if r.isNull(col): none(string) else: some(r.toString(col))
 
 proc getInt64*(r: PgRowBorrowed; col: int): int64 =
-  if r.isNull(col): raise driverError("column " & $col & " is NULL", "22004")
-  parseBiggestInt($PQgetvalue(r.res, r.row, cint(col)))
+  ## The value as a 64-bit integer. Raises `PgUsageError` for NULL (ask
+  ## `isNull` first, or read it with `getOptString`), and for a value that is
+  ## not a 64-bit integer, which the message does not quote.
+  if r.isNull(col): raise usageError("column " & $col & " is NULL")
+  try:
+    parseBiggestInt($PQgetvalue(r.res, r.row, cint(col)))
+  except ValueError:
+    raise usageError("column " & $col & " does not hold a 64-bit integer")
 
 proc getBool*(r: PgRowBorrowed; col: int): bool =
-  if r.isNull(col): raise driverError("column " & $col & " is NULL", "22004")
+  ## The value as a boolean: true for PostgreSQL's `t`. Raises
+  ## `PgUsageError` for NULL.
+  if r.isNull(col): raise usageError("column " & $col & " is NULL")
   PQgetvalue(r.res, r.row, cint(col))[0] == 't'
 
 proc streamColumnTo*(r: PgRowBorrowed; col: int; output: OutputStream) =

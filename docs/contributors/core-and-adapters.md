@@ -111,12 +111,12 @@ process. So wherever the core gives control back to the adapter or runs
 the caller's code, it checks that libpq still has the socket it last named
 to the adapter, and that the connection has not failed (`followSocket`);
 if not, it calls `unbind` there and then. From then on the connection
-names no socket: an operation that would wait on it raises `PgDriverError`
-(08006, `waitOn`) instead. An adapter keeps nothing armed on the socket
-while it calls the core, because an event loop can take a closed
-descriptor off its records only while nothing is armed on it: the chronos
-adapter removes what each wait armed when the wait ends, and the
-std/asyncdispatch adapter, which cannot remove a single callback,
+names no socket: an operation that would wait on it raises
+`PgConnectionError` (08006, `waitOn`) instead. An adapter keeps nothing
+armed on the socket while it calls the core, because an event loop can
+take a closed descriptor off its records only while nothing is armed on
+it: the chronos adapter removes what each wait armed when the wait ends,
+and the std/asyncdispatch adapter, which cannot remove a single callback,
 registers the socket again before such a call when a wait left one armed
 (`disarm`).
 
@@ -201,11 +201,19 @@ A pool's decisions are the core's; what waits is the adapter's:
 
 The core raises the library's errors, and what the caller's own code raises
 (row callbacks and notification handlers, which run inside `step`, and a
-re-resolver, which runs inside a procedure). The methods an adapter
-overrides (`unbind`, `deliver`) raise nothing, so that the core's
+re-resolver, which runs inside a procedure). Every error of the library
+derives from `PgError` and is of one of its kinds (`core/types.nim`,
+ERRORS; the user guide's [Errors](../users/README.md#errors) says when each
+is raised). The core and the adapters build them only with the
+constructors there (`connectionError`, `serverError`, `pipelineAborted`,
+`poolRefused`, `deadlineExceeded`, `usageError`), so that each kind, and
+the SQLSTATE it carries, is decided in one place;
+`tests/conformance/t_error_kinds.nim` checks the kind and the SQLSTATE of
+each on every adapter. The methods an
+adapter overrides (`unbind`, `deliver`) raise nothing, so that the core's
 bookkeeping around them always completes. chronos checks what an async
-procedure raises: the chronos adapter declares the library's errors, and
-`CatchableError` where the caller's code runs.
+procedure raises: the chronos adapter declares `PgError` and
+`CancelledError`, and `CatchableError` where the caller's code runs.
 
 When a caller stops waiting (a cancelled chronos future), the adapter tells
 the core: it calls `abandon` on a handshake on the loop or on a batch, sets
@@ -238,7 +246,9 @@ many cases each adapter ran, and fails unless each ran, case by case, the
 counts pinned for the matrix (`pinnedRuns`): written down rather than
 computed from the cases' own filters, so that a filter narrowed by mistake
 fails the check instead of shrinking what it expects. Beside it, `t_adapter_isolation.nim` shows that a connection or a
-pool reached through another adapter's module is refused.
+pool reached through another adapter's module is refused, and
+`t_error_kinds.nim` that each error, on every adapter, is of its kind and
+carries its SQLSTATE.
 
 ## Choosing an adapter
 

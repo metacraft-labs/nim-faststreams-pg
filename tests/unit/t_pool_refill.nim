@@ -10,10 +10,10 @@
 ##    `jitteredMs` turns a fraction of it into a wait in [0, step], also for a
 ##    fraction outside [0, 1] or NaN.
 ## 2. `acquire` ON A WARM POOL NEVER OPENS A CONNECTION: when no connection
-##    is idle it waits until it times out (`PoolTimeout`), and the server
-##    sees no attempt to connect. NEGATIVE CONTROL: an on-demand pool in the
-##    same state does try, and the server sees it, so the server's count is
-##    what distinguishes the two.
+##    is idle it waits until it times out (`PgDeadlineExceeded`), and the
+##    server sees no attempt to connect. NEGATIVE CONTROL: an on-demand pool
+##    in the same state does try, and the server sees it, so the server's
+##    count is what distinguishes the two.
 ## 3. THE REFILL'S WAITS, ON THE POOL'S CLOCK AND RANDOM SOURCE: against a
 ##    target that refuses every connection, with the pool's `jitter`
 ##    injected, each wait is the drawn fraction of the step, the steps being
@@ -147,13 +147,13 @@ suite "test_warm_pool_refill_schedule":
     try:
       discard waitFor warm.acquire()
       outcome = "a connection"
-    except PoolTimeout:
-      outcome = "PoolTimeout"
+    except PgDeadlineExceeded:
+      outcome = "PgDeadlineExceeded"
     except CatchableError as e:
       outcome = $e.name & ": " & e.msg
     pump(proc (): bool = false, 0.2)
     echo "    warm: ", outcome, "; attempts the server saw: ", accepts.len
-    check outcome == "PoolTimeout"
+    check outcome == "PgDeadlineExceeded"
     check accepts.len == 0
     check warm.handshaking == 0 and warm.maxHandshaking == 0
 

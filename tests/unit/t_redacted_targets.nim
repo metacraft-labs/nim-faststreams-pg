@@ -171,7 +171,7 @@ proc leakScenario(forms: seq[Form]) =
                                   offLoop = offLoop)
         c.close()
         echo "form ", i, " ", mode, ": connected"
-      except PgDriverError as e:
+      except PgConnectionError as e:
         echo "form ", i, " ", mode, ": ", e.msg
     # One failed replacement: the pool's sleeper never completes, so the
     # refill makes a single attempt and writes a single line.

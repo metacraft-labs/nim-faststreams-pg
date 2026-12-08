@@ -47,6 +47,11 @@
 ##   and which a string for libpq 16 cannot pin (it has no such keyword), is
 ##   refused unless it is `postgres`, libpq's default.
 ##
+## A REFUSAL is a connection that could not be made: a `PgConnectionError`
+## with SQLSTATE 08001 (core/types.nim), whose message begins "refused before
+## connecting: " (`RefusedBeforeConnecting`) and goes on to say what is
+## wrong. Nothing was sent.
+##
 ## WHAT A REFUSAL QUOTES. A refusal says what is wrong without quoting the
 ## string's secrets: besides the names of keywords and environment
 ## variables, it quotes only the value of `sslmode` and that of
@@ -68,19 +73,21 @@
 ## parse, which tests/integration/t_credential_reresolution.nim must catch
 ## too. core/selftest.nim reads `selftest_uncaught` (the refusal escapes a pool's
 ## self-test), which tests/integration/t_credential_reresolution.nim must
-## catch.
+## catch. And `FASTSTREAMS_PG_TEST_ERRORS=outside` raises the refusal as an
+## error that does not derive from `PgError`, which
+## tests/conformance/t_error_kinds.nim must catch.
 
 import std/[os, strutils]
 import ../private/libpq
+import ./types
 when defined(faststreamsPgTestSwitches):
   import ../private/test_switches
-
-type
-  VerifiedTlsError* = object of CatchableError
 
 const
   VerifiedSslMode* = "verify-full"
     ## The only `sslmode` a connection under the policy may carry.
+  RefusedBeforeConnecting* = "refused before connecting: "
+    ## How the message of every refusal of `requireVerifiedTls` begins.
 
 proc quoteConnValue*(v: string): string =
   ## A libpq connection-string value, quoted
@@ -90,8 +97,8 @@ proc quoteConnValue*(v: string): string =
 proc parseConnInfo*(conninfo: string): seq[(string, string)] =
   ## The keyword/value pairs a connection string sets, as libpq's own parser
   ## reads them, in either the keyword/value or the URI form; nothing is
-  ## connected. Raises VerifiedTlsError when libpq cannot parse the string,
-  ## with a message that holds no part of it (module header).
+  ## connected. Raises `PgConnectionError` (08001) when libpq cannot parse
+  ## the string, with a message that holds no part of it (module header).
   var err: cstring = nil
   let opts = PQconninfoParse(conninfo.cstring, addr err)
   if opts == nil:
@@ -111,7 +118,7 @@ proc parseConnInfo*(conninfo: string): seq[(string, string)] =
           detail = ": " & ($err).strip
       reason.add detail
       PQfreemem(err)
-    raise newException(VerifiedTlsError, reason)
+    raise connectionError(reason, "08001")
   defer: PQconninfoFree(opts)
   var i = 0
   while opts[i].keyword != nil:
@@ -147,7 +154,7 @@ proc verifiedTlsProblem*(conninfo: string): string =
   ## checks the server's certificate and name against a CA named in the
   ## string (module header); otherwise the reason it is refused.
   let opts = try: parseConnInfo(conninfo)
-             except VerifiedTlsError as e: return e.msg
+             except PgConnectionError as e: return e.msg
   # A service: libpq reads its file only when it connects, out of sight here.
   for k in ["service", "servicefile"]:
     if opts.valueOf(k).len > 0:
@@ -181,10 +188,15 @@ proc verifiedTlsProblem*(conninfo: string): string =
   ""
 
 proc requireVerifiedTls*(conninfo: string) =
-  ## Raises VerifiedTlsError naming why when `verifiedTlsProblem` refuses
-  ## the connection string.
+  ## Raises `PgConnectionError` (08001), naming why, when
+  ## `verifiedTlsProblem` refuses the connection string (module header, A
+  ## REFUSAL).
   when defined(faststreamsPgTestSwitches):
     if switchValue(verifiedTlsSwitch) == "skip": return # the guard skipped
   let p = verifiedTlsProblem(conninfo)
   if p.len > 0:
-    raise newException(VerifiedTlsError, "refused before connecting: " & p)
+    when defined(faststreamsPgTestSwitches):
+      # The fault `outside` (private/test_switches.nim) raises an error that
+      # does not derive from `PgError` instead.
+      raiseOutsideOnFault(RefusedBeforeConnecting & p)
+    raise connectionError(RefusedBeforeConnecting & p, "08001")

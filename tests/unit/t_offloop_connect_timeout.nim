@@ -115,7 +115,7 @@ proc timedOut(server: AsyncSocket; port: int; offLoop: bool): Future[
                             " dbname=app user=app sslmode=disable",
                             txUnnamed, TimeoutMs, offLoop)
     c.close()
-  except PgDriverError as e:
+  except PgConnectionError as e:
     a.message = e.msg.splitLines()[0] # debug builds add the async traceback after it
   a.gaveUp = epochTime()
   if await withTimeout(accepting, 2000):
@@ -217,7 +217,7 @@ proc attempt(holdMs: int; delayMs: int): tuple[message: string;
     let c = waitFor opening
     result.message = "connected"
     c.close()
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.message = e.msg.splitLines()[0]
   result.closed = standin.closedWithin(3.0)
   standin.stop()

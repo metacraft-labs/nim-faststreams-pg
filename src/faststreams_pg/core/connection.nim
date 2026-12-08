@@ -37,7 +37,7 @@
 ## libpq's and the connection has not failed (`followSocket`); if not, it
 ## calls `unbind` there and then, before any other socket can be
 ## registered. Once the socket is gone, the connection names no socket
-## again: an operation that would wait on it fails with `PgDriverError`
+## again: an operation that would wait on it fails with `PgConnectionError`
 ## (08006, `waitOn`), and the adapter never touches the old number.
 ##
 ## OPENING A CONNECTION. Even without any waiting, a handshake costs CPU
@@ -200,47 +200,47 @@ proc named(c: PgConnection; need: Need): Need =
 
 # Errors
 
-proc lost*(c: PgConnection; what: string): ref PgDriverError =
-  ## The error of a connection that failed while in use: it is marked broken
-  ## and is not used again. If libpq closed its socket, the adapter's hold
-  ## on it is removed first (`followSocket`).
+proc lost*(c: PgConnection; what: string): ref PgConnectionError =
+  ## The error of a connection that failed while in use (08006): it is
+  ## marked broken and is not used again. If libpq closed its socket, the
+  ## adapter's hold on it is removed first (`followSocket`).
   c.broken = true
   c.followSocket()
-  driverError(what & ": " & ($PQerrorMessage(c.conn)).strip, "08006")
+  connectionError(what & ": " & ($PQerrorMessage(c.conn)).strip, "08006")
 
 proc waitOn*(c: PgConnection; wait: Wait;
              deadline = none(MonoTime)): Need =
   ## The need to wait for `wait` on the connection's socket, the one the
-  ## adapter holds. Raises `PgDriverError` (08006; the connection is then
-  ## broken) when libpq no longer has that socket, so that the adapter never
-  ## waits on a descriptor whose number may already be another socket's
-  ## (module header, THE ADAPTER'S HOLD ON THE SOCKET).
+  ## adapter holds. Raises `PgConnectionError` (08006; the connection is
+  ## then broken) when libpq no longer has that socket, so that the adapter
+  ## never waits on a descriptor whose number may already be another
+  ## socket's (module header, THE ADAPTER'S HOLD ON THE SOCKET).
   c.followSocket()
   if c.socket < 0:
     raise c.lost("the connection to the server is lost")
   Need(wait: wait, fd: c.socket, deadline: deadline)
 
-proc openError*(c: PgConnection; msg: string): ref PgDriverError =
-  ## The error of a connection that could not be opened, naming its target
-  ## with every secret masked (module header).
-  driverError("cannot connect to PostgreSQL (" & c.target & "): " & msg,
-              "08001")
+proc openError*(c: PgConnection; msg: string): ref PgConnectionError =
+  ## The error of a connection that could not be opened (08001), naming its
+  ## target with every secret masked (module header).
+  connectionError("cannot connect to PostgreSQL (" & c.target & "): " & msg,
+                  "08001")
 
 # The connection as the core and its adapter see it
 
 proc newConnection*(conninfo: string; profile: PoolProfile;
                     binding: ConnBinding): PgConnection =
   ## A connection to `conninfo`, not yet opened, whose socket the adapter
-  ## holds through `binding`. Raises `PgDriverError` with SQLSTATE 08001 if
-  ## libpq cannot parse `conninfo` (module header).
+  ## holds through `binding`. Raises `PgConnectionError` with SQLSTATE 08001
+  ## if libpq cannot parse `conninfo` (module header).
   let shown = redactedConnInfo(conninfo)
   if shown.isNone:
     # libpq would refuse it too, with a message that can quote the string,
     # the password included (private/conninfo.nim).
-    raise driverError("cannot connect to PostgreSQL: libpq cannot parse the " &
-                      "connection string (its message is not shown, since " &
-                      "it can quote the string, the password included)",
-                      "08001")
+    raise connectionError("cannot connect to PostgreSQL: libpq cannot parse " &
+                          "the connection string (its message is not " &
+                          "shown, since it can quote the string, the " &
+                          "password included)", "08001")
   PgConnection(profile: profile, target: shown.get, binding: binding,
                socket: -1,
                preparedLimit: (if profile ==
@@ -443,7 +443,7 @@ type
     deadline: MonoTime
     status: PostgresPollingStatusType
 
-proc fail(o: OnLoopOpen; msg: string): ref PgDriverError =
+proc fail(o: OnLoopOpen; msg: string): ref PgConnectionError =
   ## Closes the half-open connection and returns its error.
   result = o.c.openError(msg)
   o.c.closeConnection()
@@ -475,11 +475,11 @@ proc startOnLoop*(c: PgConnection; conninfo: string;
                   timeoutMs: int): (OnLoopOpen, Need) =
   ## Starts `c`'s handshake on the calling thread and returns it with what
   ## it needs first: the socket writable (libpq's first polling status), or,
-  ## once `timeoutMs` has passed, `timedOut`. Raises `PgDriverError` (08001)
-  ## when libpq refuses at once.
+  ## once `timeoutMs` has passed, `timedOut`. Raises `PgConnectionError`
+  ## (08001) when libpq refuses at once.
   c.conn = PQconnectStart(conninfo.cstring)
   if c.conn.isNil:
-    raise driverError("libpq could not allocate a connection", "08001")
+    raise connectionError("libpq could not allocate a connection", "08001")
   when defined(faststreamsPgTestSwitches):
     let delay = testHandshakeDelayMs()
     if delay > 0: sleep(delay) # on the loop, where this mode does the handshake's work
@@ -493,12 +493,13 @@ proc startOnLoop*(c: PgConnection; conninfo: string;
 proc resume*(o: OnLoopOpen): Need =
   ## Goes on with the handshake once the socket is ready, and returns what
   ## it needs next; `waitNone` once the connection is open, in non-blocking
-  ## pipeline mode, on the socket the need names. Raises `PgDriverError`
-  ## (08001), having closed the connection, when the handshake fails.
+  ## pipeline mode, on the socket the need names. Raises
+  ## `PgConnectionError` (08001), having closed the connection, when the
+  ## handshake fails.
   o.status = PQconnectPoll(o.c.conn)
   o.advance()
 
-proc timedOut*(o: OnLoopOpen): ref PgDriverError =
+proc timedOut*(o: OnLoopOpen): ref PgConnectionError =
   ## The deadline passed before the handshake finished: closes the
   ## connection, which also takes its socket off the adapter's loop, and
   ## returns the error to raise.
@@ -644,7 +645,7 @@ proc closeLate*(o: OffLoopOpen) =
     PQfinish(PGconn(o.outcome.conn))
     o.outcome.conn = nil
 
-proc timedOut*(o: OffLoopOpen): ref PgDriverError =
+proc timedOut*(o: OffLoopOpen): ref PgConnectionError =
   ## The loop gives up waiting for the handshake, and gets the error to
   ## raise. A connection that has arrived already is closed now: the loop
   ## can take the thread's result in the same turn as the deadline, which
@@ -667,7 +668,7 @@ proc joinThread*(o: OffLoopOpen) =
 
 proc adopt*(o: OffLoopOpen): cint =
   ## Makes the thread's connection `c`'s, in non-blocking pipeline mode, and
-  ## returns its socket for the adapter's loop. Raises `PgDriverError`
+  ## returns its socket for the adapter's loop. Raises `PgConnectionError`
   ## (08001) when the handshake failed, or when the connection cannot be
   ## switched, having closed it.
   if o.outcome.error.len > 0:
@@ -717,11 +718,11 @@ proc subscribe*(c: PgConnection; channel: string;
                 onNotify: NotifyHandler): string =
   ## Adds `onNotify` to the handlers of `channel` and returns the `LISTEN`
   ## the adapter sends for it: only for the channel's first handler, "" for
-  ## the others. Raises `PgDriverError` (0A000) for a connection that is not
-  ## a session.
+  ## the others. Raises `PgUsageError`, before anything is sent, for a
+  ## connection that is not a session.
   if c.profile != session:
-    raise driverError("LISTEN needs a session connection, not a " &
-                      $c.profile & " pool", "0A000")
+    raise usageError("LISTEN needs a session connection, not a " &
+                     $c.profile & " pool")
   let first = not c.subscribers.hasKey(channel)
   c.subscribers.mgetOrPut(channel, @[]).add onNotify
   if first: "LISTEN " & quoteChannel(channel) else: ""
@@ -734,13 +735,13 @@ proc beginNotificationWait*(c: PgConnection; timeoutMs: int): Need =
   ## notifications collected so far to their handlers, and returns the wait
   ## for the socket to become readable. Once it does, `consume` reads what
   ## arrived; when the deadline passes first, there is nothing to do.
-  ## Raises `PgDriverError`: 08003 when the connection is closed or broken,
-  ## 55000 when another operation is using it, 08006 when libpq has closed
-  ## its socket (`waitOn`).
+  ## Raises `PgConnectionError`, 08003 when the connection is closed or
+  ## broken and 08006 when libpq has closed its socket (`waitOn`); and
+  ## `PgUsageError` when another operation is using it.
   if c.conn.isNil or c.broken:
-    raise driverError("the connection is closed", "08003")
+    raise connectionError("the connection is closed", "08003")
   if c.busy:
-    raise driverError("the connection is in use by another operation", "55000")
+    raise usageError("the connection is in use by another operation")
   c.dispatchNotifications()
   c.waitOn(waitRead, some(getMonoTime() + initDuration(
       milliseconds = timeoutMs)))

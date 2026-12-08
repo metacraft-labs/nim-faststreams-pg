@@ -63,16 +63,20 @@
 ## ERRORS. Each procedure that returns a future declares what it raises in
 ## chronos's `raises` list
 ## (https://github.com/status-im/nim-chronos/blob/master/docs/src/error_handling.md):
-## the library's errors and `CancelledError`. Where the caller's own code
-## runs inside a procedure (a row callback or a notification handler, which
-## any batch and any wait for notifications can run, and a re-resolver,
-## which a rotating target's `connect` runs, and with it a self-test, `start`
-## and a pool's handshake), what that code raises reaches the caller
-## unchanged, as on every adapter, and its type is the caller's: those
-## procedures declare `CatchableError`. A callback that raises an exception
-## that is neither a `CatchableError` nor a `Defect` reaches the caller as
-## chronos's `AsyncExceptionError`, whose `parent` it is. `connectPg` runs no
-## code of the caller's, and declares the library's errors only.
+## the library's errors, every one of which derives from `PgError`
+## (core/types.nim, ERRORS), and `CancelledError`. Where the caller's own
+## code runs inside a procedure (a row callback or a notification handler,
+## which any batch and any wait for notifications can run, and a
+## re-resolver, which a rotating target's `connect` runs, and with it a
+## self-test, `start`, `acquire` and a pool's handshake), what that code
+## raises reaches the caller unchanged, as on every adapter, and its type is
+## the caller's: those procedures declare `CatchableError`. A callback that
+## raises an exception that is neither a `CatchableError` nor a `Defect`
+## reaches the caller as chronos's `AsyncExceptionError`, whose `parent` it
+## is. `connectPg` runs no code of the caller's, and declares
+## `[PgError, CancelledError]`. A future its caller cancels ends as
+## cancelled, with chronos's `CancelledError`, never with an error of the
+## library.
 ##
 ## CANCELLATION. Cancelling a future of this module (`cancelSoon`,
 ## `cancelAndWait`) ends it as cancelled at once, in the turn of the loop in
@@ -349,7 +353,7 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
                     PgConnection] {.async: (raises: [PgError,
                         CancelledError]).} =
   ## Opens a connection without blocking the calling thread. Raises
-  ## `PgDriverError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
+  ## `PgConnectionError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
   ## the server is unreachable or refuses the credentials, or the connection
   ## is not ready within `timeoutMs`; the error names the target with every
   ## secret masked. With `offLoop`, the handshake and its CPU work happen on
@@ -373,11 +377,12 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
   ## in its outcome, with the server's error, also when what failed is the
-  ## Parse that prepared it; `PgDriverError` is raised only when the
-  ## connection itself fails. A named statement the connection has not
-  ## prepared yet is prepared once, before its first use, however often the
-  ## batch uses it (core/batch.nim, BATCHES). Cancelling the future abandons
-  ## the batch (module header, CANCELLATION).
+  ## Parse that prepared it: the batch raises only when the connection
+  ## fails (`PgConnectionError`) or is misused (`PgUsageError`), besides what
+  ## a row callback or a notification handler raises. A named statement the
+  ## connection has not prepared yet is prepared once, before its first use,
+  ## however often the batch uses it (core/batch.nim, BATCHES). Cancelling
+  ## the future abandons the batch (module header, CANCELLATION).
   c.checkUse(adapterName)
   let b = chronosBinding(c)
   let run = c.beginBatch(items)
@@ -408,7 +413,9 @@ proc query*(c: PgConnection; stmt: Statement;
             args: openArray[PgParam] = []): Future[PgResult].Raising(
                 [CatchableError]) =
   ## Runs a single statement and returns its rows as an owned result, safe
-  ## to keep across awaits.
+  ## to keep across awaits. A statement the server rejects raises
+  ## `PgServerError`, with the server's SQLSTATE and message; otherwise it
+  ## raises as `runBatch` does.
   c.queryImpl(stmt, @args)
 
 proc query*(c: PgConnection; sql: string;
@@ -428,7 +435,7 @@ proc forEachRow*(c: PgConnection; stmt: Statement; args: openArray[PgParam];
                      int64].Raising([CatchableError]) =
   ## Runs a single statement in single-row mode and calls `onRow` for each
   ## row with a borrowed view, valid only during that call (core/types.nim,
-  ## READING ROWS). Returns the number of rows.
+  ## READING ROWS). Returns the number of rows. Raises as `query` does.
   c.forEachRowImpl(stmt, @args, onRow)
 
 proc forEachRow*(c: PgConnection; sql: string; args: openArray[PgParam];
@@ -447,7 +454,7 @@ proc exec*(c: PgConnection; sql: string;
                [CatchableError]) =
   ## Runs a statement whose rows are not wanted, always as the unnamed
   ## statement whatever the profile: meant for transaction control and for
-  ## statements that run once.
+  ## statements that run once. Raises as `query` does.
   c.execImpl(sql, @args)
 
 # LISTEN/NOTIFY (core/connection.nim)
@@ -532,7 +539,7 @@ proc connect*(rt: RotatingTarget; profile: PoolProfile;
   ## A connection with the target; on a refused credential, one
   ## re-resolution and at most one more attempt (core/rotating_target.nim).
   ## A target that requires verified TLS and does not pass the policy is
-  ## refused before anything is sent (`VerifiedTlsError`).
+  ## refused before anything is sent (`PgConnectionError`, 08001).
   let ctx = StepContext()
   await drive(rt.connectProcedure(profile, timeoutMs, ctx), ctx)
   ctx.connected()
@@ -545,7 +552,7 @@ proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
   ## like the pool does, so a process that starts in the middle of a
   ## credential rotation already follows the new credential here; and a
   ## connection string the verified-TLS policy refuses fails it, with the
-  ## policy's reason, rather than escaping it as `VerifiedTlsError`.
+  ## policy's reason, rather than escaping it.
   let ctx = SelfTestContext()
   await drive(selfTestProcedure(rt, profile, maxHolders, ctx), ctx)
   ctx.reason
@@ -619,9 +626,9 @@ when defined(faststreamsPgTestSwitches):
 proc start*(p: PgPool) {.async: (raises: [CatchableError]).} =
   ## Runs the self-test. If it fails, for any reason the self-test reports,
   ## the verified-TLS policy's refusal of a connection string included, the
-  ## pool refuses every `acquire` with the reason (`PoolRefused`), and
-  ## `start` raises `PoolSelfTestError` carrying it; a later `start` that
-  ## passes makes it serve again. A warm pool then fills up to its size in
+  ## pool refuses every `acquire` with the reason (`PgPoolRefused`), and
+  ## `start` raises `PgPoolRefused` carrying it; a later `start` that passes
+  ## makes it serve again. A warm pool then fills up to its size in
   ## the background (core/pool.nim). A withheld pool is left alone: no
   ## self-test, no connection, and it keeps refusing.
   p.checkUse(adapterName)
@@ -648,9 +655,11 @@ method deliver(w: ChronosWaiter; c: PgConnection) =
 proc acquire*(p: PgPool): Future[PgConnection] {.async: (
     raises: [CatchableError]).} =
   ## Returns an idle connection, or else the first one released (or, in a
-  ## warm pool, opened by the refill) within `acquireTimeoutMs`. An
-  ## on-demand pool that is not full opens a connection instead of waiting;
-  ## a warm pool never does. Cancelled while it waits, it leaves the pool's
+  ## warm pool, opened by the refill) within `acquireTimeoutMs`, and raises
+  ## `PgDeadlineExceeded` when none comes in that time. An on-demand pool
+  ## that is not full opens a connection instead of waiting, and raises what
+  ## opening it raised; a warm pool never does. A pool that refuses to serve
+  ## raises `PgPoolRefused`. Cancelled while it waits, it leaves the pool's
   ## queue, and a connection a release handed it in the same turn of the
   ## loop goes back to the pool (module header, CANCELLATION).
   p.checkUse(adapterName)
@@ -691,7 +700,7 @@ proc acquire*(p: PgPool): Future[PgConnection] {.async: (
     let handed = p.endWait(w)
     if handed != nil: return handed
     if w.fut.failed: return await w.fut # the replacement opened for it failed
-    raise newException(PoolTimeout, p.timeoutMessage)
+    raise p.acquireTimedOut()
 
 proc reopen(p: PgPool; w: ChronosWaiter) {.async: (raises: []).} =
   ## Opens a new connection for a caller waiting in `acquire`, in place of

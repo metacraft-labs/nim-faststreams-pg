@@ -53,7 +53,7 @@ proc droppedOnBlocking*(target: string; observer: PgConnection): DropRun =
   try:
     discard a.query("SELECT 1")
     result.dropError = "none"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.dropError = e.sqlState
   result.socketGone = socketOf(a) < 0 and not isOpen(n)
   let placeholders = occupyBelow(n)
@@ -69,7 +69,7 @@ proc droppedOnBlocking*(target: string; observer: PgConnection): DropRun =
   try:
     discard a.pumpNotifications(50)
     result.oldRefused = "none"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.oldRefused = e.sqlState
   result.servedAfter = b != nil and b.serves
   if b != nil: b.close()

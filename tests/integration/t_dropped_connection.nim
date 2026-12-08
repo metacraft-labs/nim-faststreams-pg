@@ -100,7 +100,7 @@ proc refuseAndServe(a, b: PgConnection; run: var DropRun) =
   try:
     discard waitFor a.pumpNotifications(50)
     run.oldRefused = "none"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     run.oldRefused = e.sqlState
   except CatchableError as e:
     run.oldRefused = $e.name & ": " & e.msg.splitLines()[0]
@@ -116,7 +116,7 @@ proc droppedOnAsyncdispatch(target: string; observer: PgConnection): DropRun =
   try:
     discard waitFor a.query("SELECT 1")
     result.dropError = "none"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.dropError = e.sqlState
   result.socketGone = socketOf(a) < 0 and not isOpen(n)
   let b = reuseNumber(n, target, result)
@@ -136,7 +136,7 @@ proc stalledOnAsyncdispatch(target: string; standin: StandInServer): StallRun =
   try:
     discard waitFor running
     result.drop.dropError = "none"
-  except PgDriverError as e:
+  except PgConnectionError as e:
     result.drop.dropError = e.sqlState
   result.drop.socketGone = socketOf(a) < 0 and not isOpen(n)
   let b = reuseNumber(n, target, result.drop)

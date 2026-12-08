@@ -26,8 +26,11 @@
 ## A target may also require verified TLS (`requireVerifiedTls`,
 ## core/verified_tls.nim): then every connection string it connects with,
 ## the re-resolved one included, is judged before anything is sent, and a
-## refusal quotes none of the string's secrets, not even of a string libpq
-## cannot parse.
+## refusal, a connection that could not be made (`PgConnectionError`,
+## 08001), quotes none of the string's secrets, not even of a string libpq
+## cannot parse. The policy refuses a string before any connection is
+## tried, so its refusal is never taken for a refused credential: nothing
+## is re-resolved after it.
 ##
 ## TEST BUILDS (private/test_switches.nim) read `FASTSTREAMS_PG_TEST_RERESOLVE`,
 ## the faults tests/integration/t_credential_reresolution.nim must catch:
@@ -67,7 +70,7 @@ proc newRotatingTarget*(target: string; reresolve: Reresolver = nil;
                         offLoop = false): RotatingTarget =
   RotatingTarget(target: target, reresolve: reresolve, offLoop: offLoop)
 
-proc isAuthFailure*(e: ref PgDriverError): bool =
+proc isAuthFailure*(e: ref PgConnectionError): bool =
   ## True when a connection failed because PostgreSQL or PgBouncer refused
   ## its credential: SQLSTATE 28P01 or 28000, which libpq
   ## reports only in the message of a failed connection
@@ -90,19 +93,19 @@ when defined(faststreamsPgTestSwitches):
                        ctx: StepContext): Procedure =
     ## TEST BUILDS: the faults (module header), after a refusal.
     result = iterator (): Step {.closure.} =
-      if m == "no_retry": raise newException(PgDriverError,
-          "refused (fault no_retry)")
+      if m == "no_retry": raise connectionError(
+          "refused (fault no_retry)", "08001")
       var candidate = if m == "stale": rt.target else: rt.reresolve(rt.target)
-      if candidate.len == 0: raise newException(PgDriverError,
-          "refused (fault: no other credential)")
+      if candidate.len == 0: raise connectionError(
+          "refused (fault: no other credential)", "08001")
       inc rt.retries
       var attempts = 1
       while true:
         yield connectStep(candidate, profile, timeoutMs, rt.offLoop)
-        var again: ref PgDriverError = nil
+        var again: ref PgConnectionError = nil
         try:
           discard ctx.connected()
-        except PgDriverError as e:
+        except PgConnectionError as e:
           again = e
         if again == nil:
           rt.target = candidate
@@ -121,14 +124,14 @@ proc connectProcedure*(rt: RotatingTarget; profile: PoolProfile;
   ## re-resolution and at most one more attempt (module header). The
   ## connection is left in `ctx` (`connected`). A target that requires
   ## verified TLS and does not pass the policy is refused before anything
-  ## is sent (`VerifiedTlsError`).
+  ## is sent (`PgConnectionError`, 08001).
   result = iterator (): Step {.closure.} =
     if rt.requireVerifiedTls: requireVerifiedTls(rt.target)
     yield connectStep(rt.target, profile, timeoutMs, rt.offLoop)
-    var refused: ref PgDriverError = nil
+    var refused: ref PgConnectionError = nil
     try:
       discard ctx.connected()
-    except PgDriverError as e:
+    except PgConnectionError as e:
       refused = e
     if refused == nil: return
     var authRefused = isAuthFailure(refused)

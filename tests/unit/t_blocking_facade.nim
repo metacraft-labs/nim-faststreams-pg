@@ -29,12 +29,12 @@
 ##    `application_name`; and the facade's next connections close it, which
 ##    the observer sees.
 ## 3. A WARM POOL of two connections on PostgreSQL 17: `start` opens both;
-##    with both lent, `acquire` (300 ms) fails with `PoolTimeout`, no sooner,
-##    and opens nothing; a lent connection that its holder closed and then
-##    released is closed by the pool and not replaced; while the pool is one
-##    short and nothing is idle, `acquire` still waits and fails without a
-##    handshake; `refill` opens the replacement, which the next `acquire`
-##    gets.
+##    with both lent, `acquire` (300 ms) fails with `PgDeadlineExceeded`,
+##    no sooner, and opens nothing; a lent connection that its holder closed
+##    and then released is closed by the pool and not replaced; while the
+##    pool is one short and nothing is idle, `acquire` still waits and fails
+##    without a handshake; `refill` opens the replacement, which the next
+##    `acquire` gets.
 ## 4. THE REFILL'S WAIT DOES NOT BLOCK. Against a stand-in that refuses every
 ##    connection but its third, with the pool's `jitter` fixed at 0.5 (the
 ##    refill waits 500 ms after its first failure and 1 s after its second):
@@ -241,7 +241,7 @@ try:
     try:
       let c = p.acquire()
       p.release(c)
-    except PoolTimeout as e:
+    except PgDeadlineExceeded as e:
       fullWait.message = e.msg
     fullWait.ms = msSince(t)
   let openedAfterFullWait = p.opened
@@ -254,7 +254,7 @@ try:
     try:
       let c = p.acquire()
       p.release(c)
-    except PoolTimeout as e:
+    except PgDeadlineExceeded as e:
       shortWait.message = e.msg
     shortWait.ms = msSince(t)
   let openedAfterShortWait = p.opened

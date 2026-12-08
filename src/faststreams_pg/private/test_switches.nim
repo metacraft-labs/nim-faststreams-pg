@@ -45,6 +45,14 @@
 ##   libpq cannot parse (core/verified_tls.nim); and `selftest_uncaught`, which
 ##   lets the policy's refusal escape a pool's self-test, so that `start`
 ##   raises it and the pool records no refusal (core/selftest.nim).
+## - `FASTSTREAMS_PG_TEST_ERRORS` injects faults into which kind of error the
+##   library raises, and with which SQLSTATE (core/types.nim, ERRORS):
+##   `outside` raises a pool's refusal, an `acquire`'s deadline and the
+##   verified-TLS policy's refusal as errors that do not derive from
+##   `PgError` (`OutsideError`); `server_as_connection` raises a statement
+##   the server rejected as a `PgConnectionError`, with the server's
+##   SQLSTATE (`raiseFor`); and `connection_without_sqlstate` leaves every
+##   `PgConnectionError` without its SQLSTATE.
 ## - `FASTSTREAMS_PG_TEST_REDACT=password_token` masks a secret of a
 ##   connection string only in a whitespace-separated token that begins with
 ##   `password=`, and shows the rest of the string as written
@@ -113,10 +121,23 @@ const
   selectionSwitch* = "FASTSTREAMS_PG_TEST_SELECTION"
   poolSwitch* = "FASTSTREAMS_PG_TEST_POOL"
   socketSwitch* = "FASTSTREAMS_PG_TEST_SOCKET"
+  errorsSwitch* = "FASTSTREAMS_PG_TEST_ERRORS"
 
 when defined(faststreamsPgTestSwitches):
   import std/os
 
+  type OutsideError* = object of CatchableError
+    ## What the fault `outside` of `FASTSTREAMS_PG_TEST_ERRORS` raises in
+    ## place of an error of the library: an error that does not derive from
+    ## `PgError`.
+
   proc switchValue*(name: string): string =
     ## The switch's value; "" when it is not set.
     getEnv(name)
+
+  proc raiseOutsideOnFault*(msg: string) =
+    ## Under the fault `outside` of `FASTSTREAMS_PG_TEST_ERRORS`, raises an
+    ## `OutsideError` with `msg`, where the caller would raise its own error
+    ## with it; otherwise does nothing.
+    if switchValue(errorsSwitch) == "outside":
+      raise newException(OutsideError, msg)

@@ -17,8 +17,8 @@ proc raceOnChronos*(target: string;
   ## that deadline; and the loop held up past both, so that both come due
   ## before it runs again (t_acquire_handover.nim). `outcome` says how the
   ## second acquire ended: "the same connection", "another connection",
-  ## "PoolTimeout" or another error. `inTheRace` says the release ran after
-  ## the deadline and before the acquire resumed.
+  ## "PgDeadlineExceeded" or another error. `inTheRace` says the release ran
+  ## after the deadline and before the acquire resumed.
   let p = newPgPool("handover-chronos", target, session, maxSize = 1,
                     acquireTimeoutMs = 200)
   waitFor p.start()
@@ -44,8 +44,8 @@ proc raceOnChronos*(target: string;
                      else: "another connection"
     (result.open, result.idle) = (p.open, p.idleCount)
     p.release(got)
-  except PoolTimeout:
-    result.outcome = "PoolTimeout"
+  except PgDeadlineExceeded:
+    result.outcome = "PgDeadlineExceeded"
     if not release: p.release(held) # released only now, after the timeout
     (result.open, result.idle) = (p.open, p.idleCount)
   except CatchableError as e:

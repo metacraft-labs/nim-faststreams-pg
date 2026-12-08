@@ -12,8 +12,8 @@
 ## `requireVerifiedTls`, which is how a pool applies the policy. The cases
 ## that involve a server run against PostgreSQL 16 and 17.
 ##
-## Refusals, each "refused before connecting" (`VerifiedTlsError`), with a
-## reason that names what is wrong:
+## Refusals, each "refused before connecting" (a `PgConnectionError`), with
+## a reason that names what is wrong:
 ## - over TCP: `sslmode=disable`, `sslmode=require` (encrypted, not
 ##   verified), `verify-full` without `sslrootcert`, `verify-ca` (the name is
 ##   not checked), `sslrootcert=system`, and `sslmode` and `sslrootcert`
@@ -253,7 +253,7 @@ proc attempt(conninfo: string; env: openArray[(string, string)] = [];
         result.ssl = if r.rows.len > 0: r.rows[0].values[0].get("") else: ""
       finally:
         c.close()
-    except VerifiedTlsError as e:
+    except PgConnectionError as e:
       result.refusedBefore = "refused before connecting" in e.msg
       result.message = e.msg
     except CatchableError as e:

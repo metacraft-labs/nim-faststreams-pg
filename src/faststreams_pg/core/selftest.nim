@@ -31,9 +31,19 @@
 ## one a credential re-resolution answered. The pool then refuses every
 ## `acquire` with the policy's reason, which quotes none of the string's
 ## secrets.
+##
+## Its verdict is a reason, not an error: what fails the self-test (a
+## connection it cannot make or loses, a `PgConnectionError`; a statement the
+## server rejects, a `PgServerError`) becomes the reason, which `start` then
+## raises as `PgPoolRefused` (core/pool.nim, `finishStart`). A programming
+## error (`PgUsageError`), and what the caller's own code raises, say
+## nothing about the profile: they leave the self-test as they are, and
+## reach the caller of `start`.
 
-import ./[types, connection, procedures, rotating_target, verified_tls]
+import ./[types, connection, procedures, rotating_target]
 when defined(faststreamsPgTestSwitches):
+  import std/strutils
+  import ./verified_tls
   import ../private/test_switches
 
 type
@@ -44,30 +54,31 @@ type
 const SelfTestConnectTimeoutMs = 10_000
   ## How long each of the self-test's connections may take to open.
 
-proc refusedByPolicy(e: ref VerifiedTlsError): string =
-  ## The self-test's reason when the verified-TLS policy refused one of its
-  ## connection strings before anything was sent: the target, or the one a
-  ## credential re-resolution answered (core/rotating_target.nim). The
-  ## policy's message quotes none of the string's secrets
-  ## (core/verified_tls.nim), which matters here because a pool repeats the
-  ## reason in every refusal of `acquire`.
+proc letPolicyRefusalEscape(e: ref PgConnectionError) =
+  ## Test builds only: the fault `selftest_uncaught`
+  ## (private/test_switches.nim) lets the verified-TLS policy's refusal of
+  ## one of the self-test's connection strings escape the self-test, and
+  ## `start` with it, so that the pool records no refusal. The refusal is a
+  ## connection that could not be made, like the others the self-test
+  ## cannot make, and is told apart by how its message begins
+  ## (core/verified_tls.nim, A REFUSAL). Does nothing in other builds.
   when defined(faststreamsPgTestSwitches):
-    # The fault `selftest_uncaught`: the refusal escapes the self-test, and
-    # `start` with it, so the pool records no refusal.
-    if switchValue(verifiedTlsSwitch) == "selftest_uncaught": raise e
-  "cannot connect: " & e.msg
+    if switchValue(verifiedTlsSwitch) == "selftest_uncaught" and
+        e.msg.startsWith(RefusedBeforeConnecting):
+      raise e
 
 template serverPid(ctx: StepContext; conn: PgConnection; stmt: Statement;
                    pid: untyped) =
   ## Runs `stmt`, which must return `pg_backend_pid()`, in a transaction of
   ## its own on `conn`, and declares `pid`, the pid it returned. Raises
-  ## `PoolSelfTestError` when a statement fails.
+  ## `PgServerError` when the server rejects a statement, with a message
+  ## that begins with the SQLSTATE.
   yield batchStep(conn, @[item(Statement(sql: "BEGIN")), item(stmt),
                           item(Statement(sql: "COMMIT"))])
   let outs = ctx.ran()
   for o in outs:
     if not o.ok:
-      raise newException(PoolSelfTestError, o.sqlState & " " & o.message)
+      raise serverError(o.sqlState & " " & o.message, o.sqlState)
   let pid = outs[1].result.rows[0].values[0].get
 
 template holdServer(ctx: StepContext; rt: RotatingTarget; profile: PoolProfile;
@@ -84,8 +95,8 @@ template holdServer(ctx: StepContext; rt: RotatingTarget; profile: PoolProfile;
   for o in outs:
     if not o.ok:
       holder.closeConnection()
-      raise newException(PoolSelfTestError,
-          "holding a server connection failed: " & o.message)
+      raise serverError("holding a server connection failed: " & o.message,
+                        o.sqlState)
 
 proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
                         maxHolders: int; ctx: SelfTestContext): Procedure =
@@ -96,7 +107,7 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
   ## names the old password, already follows the new one here
   ## (core/rotating_target.nim); and a connection string the verified-TLS
   ## policy refuses fails it, with the policy's reason, rather than escaping
-  ## it as `VerifiedTlsError`.
+  ## it.
   result = iterator (): Step {.closure.} =
     let probe = statement("SELECT pg_backend_pid()::text AS pool_self_test")
     var a: PgConnection
@@ -115,11 +126,15 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
                                              SelfTestConnectTimeoutMs, ctx)
         for s in connecting(): yield s
       a = ctx.connected()
-    except PgDriverError as e:
+    except PgConnectionError as e:
+      # A server that cannot be reached or refuses the credential, and a
+      # connection string the verified-TLS policy refuses before anything is
+      # sent: the target, or the one a re-resolution answered. None of their
+      # messages quotes a secret (core/connection.nim, core/verified_tls.nim),
+      # which matters here because a pool repeats the reason in every
+      # refusal of `acquire`.
+      letPolicyRefusalEscape(e)
       ctx.reason = "cannot connect: " & e.msg
-      return
-    except VerifiedTlsError as e:
-      ctx.reason = refusedByPolicy(e)
       return
     var holders: seq[PgConnection] = @[]
     var reason = ""
@@ -137,11 +152,11 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
           holdServer(ctx, rt, profile, h)
           holders.add h
           var second = ""
-          var notMoved: ref PoolSelfTestError = nil
+          var notMoved: ref PgServerError = nil
           try:
             serverPid(ctx, a, probe, moved)
             second = moved
-          except PoolSelfTestError as e:
+          except PgServerError as e:
             notMoved = e
           if notMoved != nil:
             reason = "a named statement does not survive a move to another server connection " &
@@ -159,14 +174,15 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
         if second != first:
           reason = "transactions of one client ran on different server connections (" &
                    first & ", " & second & "): this is a transaction pool, not a session"
-    except PoolSelfTestError as e:
+    except PgServerError as e:
+      # A statement of the self-test failed (`serverPid`, `holdServer`).
       reason = e.msg
-    except PgDriverError as e:
+    except PgConnectionError as e:
+      # A holder that cannot connect, which a re-resolution in the middle of
+      # the self-test can point at a string the verified-TLS policy refuses,
+      # or a connection lost meanwhile.
+      letPolicyRefusalEscape(e)
       reason = e.sqlState & " " & e.msg
-    except VerifiedTlsError as e:
-      # A holder's connection, which a re-resolution in the middle of the
-      # self-test can point at a string the policy refuses.
-      reason = refusedByPolicy(e)
     finally:
       a.closeConnection()
       for h in holders: h.closeConnection()

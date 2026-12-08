@@ -61,8 +61,8 @@
 ##   pool's request path still never runs a handshake. And while a caller
 ##   waits in `acquire`, no other code of its thread can release a
 ##   connection to it, so a wait ends at the pool's acquire timeout with
-##   `PoolTimeout`: a program that holds every connection of a pool releases
-##   one before it acquires another.
+##   `PgDeadlineExceeded`: a program that holds every connection of a pool
+##   releases one before it acquires another.
 ##
 ## A connection or a pool is used only on the thread that created it, never
 ## in a process forked from its own, and only through this module, not an
@@ -243,7 +243,7 @@ proc openOffLoop(c: PgConnection; conninfo: string; timeoutMs: int) =
 proc connectPg*(conninfo: string; profile: PoolProfile;
                 timeoutMs = 10_000; offLoop = false): PgConnection =
   ## Opens a connection, waiting at most `timeoutMs` for it. Raises
-  ## `PgDriverError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
+  ## `PgConnectionError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
   ## the server is unreachable or refuses the credentials, or the connection
   ## is not ready in time; the error names the target with every secret
   ## masked. With `offLoop`, the handshake runs on a helper thread, as it
@@ -266,10 +266,11 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
   ## in its outcome, with the server's error, also when what failed is the
-  ## Parse that prepared it; `PgDriverError` is raised only when the
-  ## connection itself fails. A named statement the connection has not
-  ## prepared yet is prepared once, before its first use, however often the
-  ## batch uses it (core/batch.nim, BATCHES).
+  ## Parse that prepared it: the batch raises only when the connection
+  ## fails (`PgConnectionError`) or is misused (`PgUsageError`), besides what
+  ## a row callback or a notification handler raises. A named statement the
+  ## connection has not prepared yet is prepared once, before its first use,
+  ## however often the batch uses it (core/batch.nim, BATCHES).
   c.checkUse(adapterName)
   let run = c.beginBatch(items)
   var readable = false
@@ -284,11 +285,13 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
     of wokeFailed:
       let msg = pollFailure()
       run.abandon()
-      raise driverError(msg, "08006")
+      raise connectionError(msg, "08006")
 
 proc query*(c: PgConnection; stmt: Statement;
             args: openArray[PgParam] = []): PgResult =
-  ## Runs a single statement and returns its rows as an owned result.
+  ## Runs a single statement and returns its rows as an owned result. A
+  ## statement the server rejects raises `PgServerError`, with the server's
+  ## SQLSTATE and message; otherwise it raises as `runBatch` does.
   let outcomes = c.runBatch(@[item(stmt, args)])
   outcomes[0].raiseFor()
   outcomes[0].result
@@ -301,7 +304,7 @@ proc forEachRow*(c: PgConnection; stmt: Statement; args: openArray[PgParam];
                  onRow: proc (row: PgRowBorrowed) {.closure.}): int64 =
   ## Runs a single statement in single-row mode and calls `onRow` for each
   ## row with a borrowed view, valid only during that call (core/types.nim,
-  ## READING ROWS). Returns the number of rows.
+  ## READING ROWS). Returns the number of rows. Raises as `query` does.
   let outcomes = c.runBatch(@[item(stmt, args, onRow)])
   outcomes[0].raiseFor()
   outcomes[0].result.rowsAffected
@@ -314,7 +317,7 @@ proc exec*(c: PgConnection; sql: string;
            args: openArray[PgParam] = []): int64 =
   ## Runs a statement whose rows are not wanted, always as the unnamed
   ## statement whatever the profile: meant for transaction control and for
-  ## statements that run once.
+  ## statements that run once. Raises as `query` does.
   let outcomes = c.runBatch(@[item(Statement(sql: sql), args)])
   outcomes[0].raiseFor()
   outcomes[0].result.rowsAffected
@@ -344,7 +347,7 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): bool =
   of wokeFailed:
     let msg = pollFailure()
     c.broken = true
-    raise driverError(msg, "08006")
+    raise connectionError(msg, "08006")
 
 # Procedures (core/procedures.nim)
 
@@ -382,7 +385,7 @@ proc connect*(rt: RotatingTarget; profile: PoolProfile;
   ## A connection with the target; on a refused credential, one
   ## re-resolution and at most one more attempt (core/rotating_target.nim).
   ## A target that requires verified TLS and does not pass the policy is
-  ## refused before anything is sent (`VerifiedTlsError`).
+  ## refused before anything is sent (`PgConnectionError`, 08001).
   let ctx = StepContext()
   drive(rt.connectProcedure(profile, timeoutMs, ctx), ctx)
   ctx.connected()
@@ -394,7 +397,7 @@ proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
   ## like the pool does, so a process that starts in the middle of a
   ## credential rotation already follows the new credential here; and a
   ## connection string the verified-TLS policy refuses fails it, with the
-  ## policy's reason, rather than escaping it as `VerifiedTlsError`.
+  ## policy's reason, rather than escaping it.
   let ctx = SelfTestContext()
   drive(selfTestProcedure(rt, profile, maxHolders, ctx), ctx)
   ctx.reason
@@ -466,9 +469,9 @@ proc refill*(p: PgPool) =
 proc start*(p: PgPool) =
   ## Runs the self-test. If it fails, for any reason the self-test reports,
   ## the verified-TLS policy's refusal of a connection string included, the
-  ## pool refuses every `acquire` with the reason (`PoolRefused`), and
-  ## `start` raises `PoolSelfTestError` carrying it; a later `start` that
-  ## passes makes it serve again. A warm pool is then filled to its size
+  ## pool refuses every `acquire` with the reason (`PgPoolRefused`), and
+  ## `start` raises `PgPoolRefused` carrying it; a later `start` that passes
+  ## makes it serve again. A warm pool is then filled to its size
   ## (`refill`). A withheld pool is left alone: no self-test, no connection,
   ## and it keeps refusing.
   p.checkUse(adapterName)
@@ -478,10 +481,12 @@ proc start*(p: PgPool) =
 
 proc acquire*(p: PgPool): PgConnection =
   ## Returns an idle connection; an on-demand pool that is not full opens a
-  ## connection instead, and a warm pool never does. When neither applies,
-  ## the call waits until the pool's `acquireTimeoutMs` has passed and
-  ## raises `PoolTimeout`, since nothing on the calling thread can release a
-  ## connection meanwhile (module header, Pools).
+  ## connection instead, and raises what opening it raised, and a warm pool
+  ## never does. When neither applies, the call waits until the pool's
+  ## `acquireTimeoutMs` has passed and raises `PgDeadlineExceeded`, since
+  ## nothing on the calling thread can release a connection meanwhile
+  ## (module header, Pools). A pool that refuses to serve raises
+  ## `PgPoolRefused`.
   p.checkUse(adapterName)
   let d = p.beginAcquire()
   if d.refill:
@@ -505,7 +510,7 @@ proc acquire*(p: PgPool): PgConnection =
         let again = p.beginAcquire()
         if again.kind == acquireIdle: return again.conn
     sleepUntil(d.deadline)
-    raise newException(PoolTimeout, p.timeoutMessage)
+    raise p.acquireTimedOut()
 
 proc release*(p: PgPool; c: PgConnection) =
   ## Gives a connection back. A connection that failed, is retired or is

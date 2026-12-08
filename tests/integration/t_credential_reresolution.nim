@@ -48,9 +48,9 @@
 ## 8. pools that require verified TLS and whose configured string the policy
 ##    refuses: one over TCP without TLS, holding the role's password, and one
 ##    libpq cannot parse (a password with an unquoted space in it). Each
-##    fails its self-test when it starts: `start` raises `PoolSelfTestError`
+##    fails its self-test when it starts: `start` raises `PgPoolRefused`
 ##    with the policy's reason, the pool records that reason, and every
-##    `acquire` after it is refused (`PoolRefused`) with it, before anything
+##    `acquire` after it is refused (`PgPoolRefused`) with it, before anything
 ##    is sent: the pool opens no connection;
 ## 9. the same for a pool that requires verified TLS, whose configured string
 ##    the policy accepts but whose credential the server refuses, and whose
@@ -104,9 +104,9 @@
 ## check, and case 8, whose string libpq cannot parse then has a word of its
 ## password in the pool's reason, while case 7 and case 9 still pass: the
 ## strings are still refused. `selftest_uncaught` (the policy's refusal
-## escapes the self-test: `start` raises `VerifiedTlsError`, the pool
-## records no refusal, and `acquire` says only that the pool was not
-## started) fails cases 8 and 9, while their vacuity guards and case 7's
+## escapes the self-test: `start` raises the refusal, a `PgConnectionError`,
+## the pool records no refusal, and `acquire` says only that the pool was
+## not started) fails cases 8 and 9, while their vacuity guards and case 7's
 ## `start`, which checks only the refusal's message, still pass.
 ##
 ## Stand-ins: none. The servers are a real PostgreSQL and a real PgBouncer;
@@ -200,7 +200,7 @@ proc refused(target: string): Future[bool] {.async.} =
     let c = await connectPg(target, session)
     c.close()
     return false
-  except PgDriverError as e:
+  except PgConnectionError as e:
     return isAuthFailure(e)
 
 proc waitRefused(target: string): Future[bool] {.async.} =
@@ -218,7 +218,7 @@ proc refusal(target: string): Future[string] {.async.} =
     let c = await connectPg(target, txPrepared)
     c.close()
     return ""
-  except PgDriverError as e:
+  except PgConnectionError as e:
     return e.msg
 
 proc waitRefusal(target, needle: string): Future[string] {.async.} =
@@ -407,7 +407,7 @@ proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
       try:
         let conn = waitFor rt.connect(session)
         conn.close()
-      except VerifiedTlsError as e:
+      except PgConnectionError as e:
         message = e.msg
       except CatchableError as e:
         echo "not refused by the policy: ", e.msg
@@ -480,7 +480,7 @@ proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
       for i, p in refusedTargets:
         let reason = policyReason(p.rotation.target)
         let e = targetsAtStart[i]
-        check e != nil and e of PoolSelfTestError
+        check e != nil and e of PgPoolRefused
         check e != nil and reason in e.msg
         check e != nil and secretsIn(e.msg, pw) == 0
         check reason in p.refused
@@ -490,7 +490,7 @@ proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
         let reason = policyReason(p.rotation.target)
         for attempt in 1 .. 3:
           let e = waitFor p.raisedByAcquire(pm & "case 8: ")
-          check e != nil and e of PoolRefused
+          check e != nil and e of PgPoolRefused
           check e != nil and reason in e.msg
           check e != nil and secretsIn(e.msg, pw) == 0
         check p.opened == 0 and p.open == 0 and p.maxHandshaking == 0
@@ -518,7 +518,7 @@ proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
     test pm & refusedCandidateAtStart:
       let reason = policyReason(plainText)
       let e = candidateAtStart
-      check e != nil and e of PoolSelfTestError
+      check e != nil and e of PgPoolRefused
       check e != nil and reason in e.msg
       check e != nil and secretsIn(e.msg, pw) == 0
       check reason in afterReresolution.refused
@@ -528,7 +528,7 @@ proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
       let reason = policyReason(plainText)
       for attempt in 1 .. 3:
         let e = waitFor afterReresolution.raisedByAcquire(pm & "case 9: ")
-        check e != nil and e of PoolRefused
+        check e != nil and e of PgPoolRefused
         check e != nil and reason in e.msg
         check e != nil and secretsIn(e.msg, pw) == 0
       check afterReresolution.opened == 0 and afterReresolution.open == 0 and
@@ -684,9 +684,9 @@ else:
           var startLines, acquireLines = 0
           for line in run.output.splitLines:
             if "refused before connecting: " notin line: continue
-            if line.startsWith(label & "start failed (PoolSelfTestError): "):
+            if line.startsWith(label & "start failed (PgPoolRefused): "):
               inc startLines
-            if line.startsWith(label & "acquire refused (PoolRefused): "):
+            if line.startsWith(label & "acquire refused (PgPoolRefused): "):
               inc acquireLines
           checkpoint label
           check startLines == starts
@@ -759,7 +759,7 @@ else:
     for major in majors:
       let pm = "PostgreSQL " & $major & ": "
       # Case 7's start checks only the refusal's message, which the escaped
-      # `VerifiedTlsError` carries too.
+      # refusal carries too.
       for name in [policyRefusesTargets, policyRefusesCandidate,
                    unparsableAtStart]:
         test "still passes under selftest_uncaught: " & pm & name:

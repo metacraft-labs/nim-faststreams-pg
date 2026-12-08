@@ -205,13 +205,14 @@ proc queueCommands(r: BatchRun; items: seq[BatchItem]) =
 proc beginBatch*(c: PgConnection; items: seq[BatchItem]): BatchRun =
   ## Queues the batch's statements and a single Sync on `c`, which it marks
   ## busy until the batch ends. Nothing is sent yet: the first `step`
-  ## flushes. Raises `PgDriverError`: 08003 when the connection is closed,
-  ## 55000 when another operation is using it, 08006 when libpq cannot queue
-  ## a command (the connection is then broken).
+  ## flushes. Raises `PgConnectionError`, 08003 when the connection is
+  ## closed and 08006 when libpq cannot queue a command (the connection is
+  ## then broken); and `PgUsageError`, before anything is queued, when
+  ## another operation is using the connection.
   if c.libpqConn.isNil or c.broken:
-    raise driverError("the connection is closed", "08003")
+    raise connectionError("the connection is closed", "08003")
   if c.busy:
-    raise driverError("the connection is in use by another operation", "55000")
+    raise usageError("the connection is in use by another operation")
   c.busy = true
   var queued = false
   try:
@@ -425,7 +426,7 @@ proc step*(r: BatchRun; readable: bool): Need =
   ## Goes on with the batch as far as it can without waiting, and returns
   ## what it needs next; `waitNone` once every outcome is in (`outcomes`).
   ## `readable` says that the socket became readable since the last step:
-  ## what arrived is read first. Raises `PgDriverError` (08006, the
+  ## what arrived is read first. Raises `PgConnectionError` (08006, the
   ## connection is then broken) when the connection fails, and whatever a
   ## row callback or a notification handler raises; the connection is no
   ## longer busy once the batch has ended or raised. A step that finds that

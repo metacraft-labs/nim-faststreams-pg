@@ -9,7 +9,7 @@
 ##
 ## A pool proves its capability profile when it starts (the self-test,
 ## core/selftest.nim): a pool whose self-test failed refuses every `acquire`
-## with the reason.
+## with the reason (`PgPoolRefused`).
 ##
 ## A pool belongs to the thread and the process that created it, as its
 ## connections do (core/ownership.nim): its operations raise `PgUsageError`
@@ -58,8 +58,8 @@
 ## A WITHHELD POOL (`withhold`) is one its owner must not open, for example
 ## because its credential has no share of the server's connection budget.
 ## `start` does nothing for it (no self-test, no connection), and every
-## `acquire` is refused with the reason given (`PoolRefused`), just as for a
-## pool whose self-test failed.
+## `acquire` is refused with the reason given (`PgPoolRefused`), just as for
+## a pool whose self-test failed.
 ##
 ## COUNTERS, for tests and status reports: `opened` (connections the pool
 ## has opened in all, not counting the self-test's), `handshaking`
@@ -129,7 +129,7 @@ type
     kind*: AcquireKind
     conn*: PgConnection ## for `acquireIdle`
     refill*: bool       ## the pool closed a connection: schedule the refill
-    deadline*: MonoTime ## for `acquireWait`: when the caller stops waiting (`PoolTimeout`)
+    deadline*: MonoTime ## for `acquireWait`: when the caller stops waiting (`acquireTimedOut`)
 
   ReleaseDecision* = object
     refill*: bool ## schedule the refill
@@ -278,15 +278,15 @@ proc handOut(p: PgPool; c: PgConnection): bool =
 proc finishStart*(p: PgPool; reason: string) =
   ## Records the self-test's verdict. If it failed, for any reason the
   ## self-test reports, the verified-TLS policy's refusal of a connection
-  ## string included, the pool refuses every `acquire` with the reason
-  ## (`PoolRefused`), and this raises `PoolSelfTestError` carrying it; a
-  ## later `start` that passes makes it serve again. The adapter then starts
-  ## a warm pool's refill.
+  ## string included, the pool refuses every `acquire` with the reason, and
+  ## this raises `PgPoolRefused` carrying it, as each refusal of `acquire`
+  ## does; a later `start` that passes makes it serve again. The adapter
+  ## then starts a warm pool's refill.
   p.started = true
   p.refused = reason
   if reason.len > 0:
-    raise newException(PoolSelfTestError, "pool " & p.name & " (" &
-                       $p.profile & ") failed its self-test: " & reason)
+    raise poolRefused("pool " & p.name & " (" & $p.profile &
+                      ") failed its self-test: " & reason)
   p.closed = false
 
 # Acquiring and releasing
@@ -295,15 +295,13 @@ proc beginAcquire*(p: PgPool): AcquireDecision =
   ## How `acquire` serves its caller: an idle connection, or else, for an
   ## on-demand pool that is not full, a new one, or else the first one
   ## released (or, in a warm pool, opened by the refill). A warm pool never
-  ## opens one here. Raises `PoolRefused` when the pool refuses to serve.
+  ## opens one here. Raises `PgPoolRefused` when the pool refuses to serve.
   # Check the refusal first, so that a withheld pool, which is never
   # started, reports its reason.
   if p.refused.len > 0:
-    raise newException(PoolRefused, "pool " & p.name &
-                       " refuses to serve: " & p.refused)
+    raise poolRefused("pool " & p.name & " refuses to serve: " & p.refused)
   if not p.started:
-    raise newException(PoolRefused, "pool " & p.name &
-                       " was not started (no self-test)")
+    raise poolRefused("pool " & p.name & " was not started (no self-test)")
   while p.idle.len > 0:
     let c = p.idle.pop()
     if c.isOpen: return AcquireDecision(kind: acquireIdle, conn: c,
@@ -326,9 +324,11 @@ proc openFailed*(p: PgPool) =
   ## A connection the pool counted open could not be opened.
   dec p.open
 
-proc timeoutMessage*(p: PgPool): string =
-  ## What `PoolTimeout` says when `acquire` waited in vain.
-  "no connection of pool " & p.name & " within " & $p.acquireTimeoutMs & " ms"
+proc acquireTimedOut*(p: PgPool): ref PgDeadlineExceeded =
+  ## The error of an `acquire` that waited in vain, until the deadline of its
+  ## decision (`AcquireDecision`), which the adapter raises.
+  deadlineExceeded("no connection of pool " & p.name & " within " &
+                   $p.acquireTimeoutMs & " ms")
 
 proc beginRelease*(p: PgPool; c: PgConnection): ReleaseDecision =
   ## Takes a connection back. A connection that failed, is retired or is

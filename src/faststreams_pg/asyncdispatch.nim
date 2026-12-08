@@ -270,7 +270,7 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
                 timeoutMs = 10_000; offLoop = false): Future[
                     PgConnection] {.async.} =
   ## Opens a connection without blocking the calling thread. Raises
-  ## `PgDriverError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
+  ## `PgConnectionError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
   ## the server is unreachable or refuses the credentials, or the connection
   ## is not ready within `timeoutMs`; the error names the target with every
   ## secret masked. With `offLoop`, the handshake and its CPU work happen on
@@ -294,10 +294,11 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
   ## in its outcome, with the server's error, also when what failed is the
-  ## Parse that prepared it; `PgDriverError` is raised only when the
-  ## connection itself fails. A named statement the connection has not
-  ## prepared yet is prepared once, before its first use, however often the
-  ## batch uses it (core/batch.nim, BATCHES).
+  ## Parse that prepared it: the batch raises only when the connection
+  ## fails (`PgConnectionError`) or is misused (`PgUsageError`), besides what
+  ## a row callback or a notification handler raises. A named statement the
+  ## connection has not prepared yet is prepared once, before its first use,
+  ## however often the batch uses it (core/batch.nim, BATCHES).
   c.checkUse(adapterName)
   let b = asyncBinding(c)
   # Nothing may be armed on the socket while libpq writes the batch, or
@@ -332,7 +333,9 @@ proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam]): Future[
 
 proc query*(c: PgConnection; stmt: Statement; args: openArray[PgParam] = []): Future[PgResult] =
   ## Runs a single statement and returns its rows as an owned result, safe
-  ## to keep across awaits.
+  ## to keep across awaits. A statement the server rejects raises
+  ## `PgServerError`, with the server's SQLSTATE and message; otherwise it
+  ## raises as `runBatch` does.
   c.queryImpl(stmt, @args)
 
 proc query*(c: PgConnection; sql: string; args: openArray[PgParam] = []): Future[PgResult] =
@@ -349,7 +352,7 @@ proc forEachRow*(c: PgConnection; stmt: Statement; args: openArray[PgParam];
                  onRow: proc (row: PgRowBorrowed) {.closure.}): Future[int64] =
   ## Runs a single statement in single-row mode and calls `onRow` for each
   ## row with a borrowed view, valid only during that call (core/types.nim,
-  ## READING ROWS). Returns the number of rows.
+  ## READING ROWS). Returns the number of rows. Raises as `query` does.
   c.forEachRowImpl(stmt, @args, onRow)
 
 proc forEachRow*(c: PgConnection; sql: string; args: openArray[PgParam];
@@ -365,7 +368,7 @@ proc execImpl(c: PgConnection; sql: string; args: seq[PgParam]): Future[
 proc exec*(c: PgConnection; sql: string; args: openArray[PgParam] = []): Future[int64] =
   ## Runs a statement whose rows are not wanted, always as the unnamed
   ## statement whatever the profile: meant for transaction control and for
-  ## statements that run once.
+  ## statements that run once. Raises as `query` does.
   c.execImpl(sql, @args)
 
 # LISTEN/NOTIFY (core/connection.nim)
@@ -427,7 +430,7 @@ proc connect*(rt: RotatingTarget; profile: PoolProfile;
   ## A connection with the target; on a refused credential, one
   ## re-resolution and at most one more attempt (core/rotating_target.nim).
   ## A target that requires verified TLS and does not pass the policy is
-  ## refused before anything is sent (`VerifiedTlsError`).
+  ## refused before anything is sent (`PgConnectionError`, 08001).
   let ctx = StepContext()
   await drive(rt.connectProcedure(profile, timeoutMs, ctx), ctx)
   return ctx.connected()
@@ -440,7 +443,7 @@ proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
   ## credential rotation, while its configuration still names the old
   ## password, already follows the new one here; and a connection string the
   ## verified-TLS policy refuses fails it, with the policy's reason, rather
-  ## than escaping it as `VerifiedTlsError`.
+  ## than escaping it.
   let ctx = SelfTestContext()
   await drive(selfTestProcedure(rt, profile, maxHolders, ctx), ctx)
   return ctx.reason
@@ -499,9 +502,9 @@ proc refill*(p: PgPool) =
 proc start*(p: PgPool) {.async.} =
   ## Runs the self-test. If it fails, for any reason the self-test reports,
   ## the verified-TLS policy's refusal of a connection string included, the
-  ## pool refuses every `acquire` with the reason (`PoolRefused`), and
-  ## `start` raises `PoolSelfTestError` carrying it; a later `start` that
-  ## passes makes it serve again. A warm pool then fills up to its size in
+  ## pool refuses every `acquire` with the reason (`PgPoolRefused`), and
+  ## `start` raises `PgPoolRefused` carrying it; a later `start` that passes
+  ## makes it serve again. A warm pool then fills up to its size in
   ## the background (core/pool.nim). A withheld pool is left alone: no
   ## self-test, no connection, and it keeps refusing.
   p.checkUse(adapterName)
@@ -511,9 +514,11 @@ proc start*(p: PgPool) {.async.} =
 
 proc acquire*(p: PgPool): Future[PgConnection] {.async.} =
   ## Returns an idle connection, or else the first one released (or, in a
-  ## warm pool, opened by the refill) within `acquireTimeoutMs`. An
-  ## on-demand pool that is not full opens a connection instead of waiting;
-  ## a warm pool never does.
+  ## warm pool, opened by the refill) within `acquireTimeoutMs`, and raises
+  ## `PgDeadlineExceeded` when none comes in that time. An on-demand pool
+  ## that is not full opens a connection instead of waiting, and raises what
+  ## opening it raised; a warm pool never does. A pool that refuses to serve
+  ## raises `PgPoolRefused`.
   p.checkUse(adapterName)
   let d = p.beginAcquire()
   if d.refill: p.refill()
@@ -537,7 +542,7 @@ proc acquire*(p: PgPool): Future[PgConnection] {.async.} =
     let handed = p.endWait(w)
     if handed != nil: return handed
     if w.fut.failed: raise w.fut.error # the replacement opened for it failed
-    raise newException(PoolTimeout, p.timeoutMessage)
+    raise p.acquireTimedOut()
 
 proc reopen(p: PgPool; w: AsyncWaiter) {.async.}
 

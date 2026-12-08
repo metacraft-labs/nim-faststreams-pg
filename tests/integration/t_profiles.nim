@@ -277,7 +277,7 @@ proc refusedAcquire(p: PgPool): Future[string] {.async.} =
     let c = await p.acquire()
     p.release(c)
     return ""
-  except PoolRefused as e:
+  except PgPoolRefused as e:
     return e.msg
 
 proc describe(outs: seq[Outcome]): string =
@@ -310,11 +310,11 @@ proc serverError(c: PgConnection; sql: string): Future[Outcome] {.async.} =
   return outs[0]
 
 proc queryError(c: PgConnection; stmt: Statement): Future[
-    ref PgDriverError] {.async.} =
+    ref PgError] {.async.} =
   ## What `query` raises for `stmt`; nil when it returns.
   try:
     discard await c.query(stmt)
-  except PgDriverError as e:
+  except PgError as e:
     return e
 
 proc cacheFiller(): seq[Statement] =
@@ -442,7 +442,7 @@ try:
         checkpoint reason
         check "max_prepared_statements" in reason
         let pool = newPgPool("txPrepared-on-tx0", target, txPrepared)
-        expect PoolSelfTestError:
+        expect PgPoolRefused:
           waitFor pool.start()
         let refusal = waitFor pool.refusedAcquire()
         checkpoint refusal
@@ -453,7 +453,7 @@ try:
         checkpoint reason
         check "transaction pool, not a session" in reason
         let pool = newPgPool("session-on-tx256", target, session)
-        expect PoolSelfTestError:
+        expect PgPoolRefused:
           waitFor pool.start()
         let refusal = waitFor pool.refusedAcquire()
         checkpoint refusal
@@ -464,7 +464,7 @@ try:
         checkpoint reason
         check "could not be moved to another server connection" in reason
         let pool = newPgPool("txPrepared-on-session", target, txPrepared)
-        expect PoolSelfTestError:
+        expect PgPoolRefused:
           waitFor pool.start()
         let refusal = waitFor pool.refusedAcquire()
         checkpoint refusal
@@ -636,6 +636,7 @@ try:
             check raised != nil
             if raised != nil:
               checkpoint raised.msg
+              check raised of PgServerError
               check not (raised of PgPipelineAborted)
               check raised.sqlState == "42601"
               check syntaxError in raised.msg

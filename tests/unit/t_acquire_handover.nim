@@ -18,8 +18,8 @@
 ##    then the acquire resumes: it returns the same connection, and the
 ##    pool counts it lent (one open, none idle).
 ## 2. CONTROL: the same without the release. The acquire fails with
-##    `PoolTimeout`, and the connection, released afterwards, goes back to
-##    the pool (one open, one idle), not to the caller that left.
+##    `PgDeadlineExceeded`, and the connection, released afterwards, goes
+##    back to the pool (one open, one idle), not to the caller that left.
 ##
 ## Vacuity guards: in 1 the release ran after the acquire's deadline had
 ## passed and before the acquire resumed (its future still pending), so the
@@ -29,8 +29,8 @@
 ## Falsifying mutation: `FASTSTREAMS_PG_TEST_POOL=lose_handover`
 ## (private/test_switches.nim) lets the timeout win and drops what was
 ## handed over, as the adapters' acquire did before the core decided it:
-## case 1 fails on both loops (`PoolTimeout`, and the connection held by
-## nobody: one open, none idle) while case 2 passes. This program runs
+## case 1 fails on both loops (`PgDeadlineExceeded`, and the connection held
+## by nobody: one open, none idle) while case 2 passes. This program runs
 ## itself again with it, in a child process.
 ##
 ## Stand-ins: none. A real pool on a real server; the loop is held up by a
@@ -67,8 +67,8 @@ proc raceOnAsyncdispatch(target: string;
                      else: "another connection"
     (result.open, result.idle) = (p.open, p.idleCount)
     p.release(got)
-  except PoolTimeout:
-    result.outcome = "PoolTimeout"
+  except PgDeadlineExceeded:
+    result.outcome = "PgDeadlineExceeded"
     if not release: p.release(held) # released only now, after the timeout
     (result.open, result.idle) = (p.open, p.idleCount)
   except Exception as e:
@@ -111,10 +111,10 @@ try:
       check onChronos.outcome == "the same connection"
       check (onChronos.open, onChronos.idle) == (1, 0)
     test controlAsyncdispatch:
-      check timedOutAsyncdispatch.outcome == "PoolTimeout"
+      check timedOutAsyncdispatch.outcome == "PgDeadlineExceeded"
       check (timedOutAsyncdispatch.open, timedOutAsyncdispatch.idle) == (1, 1)
     test controlChronos:
-      check timedOutChronos.outcome == "PoolTimeout"
+      check timedOutChronos.outcome == "PgDeadlineExceeded"
       check (timedOutChronos.open, timedOutChronos.idle) == (1, 1)
 finally:
   h.stop(printLogs = getProgramResult() != 0)
