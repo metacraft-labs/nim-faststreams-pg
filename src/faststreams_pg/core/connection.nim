@@ -111,6 +111,8 @@ type
     ## An adapter's hold on a connection's socket: its registration with the
     ## adapter's event loop. The core calls `unbind` before libpq closes the
     ## socket.
+    adapter*: string ## the adapter module that opened the connection, through
+                       ## which alone it is used (core/ownership.nim)
 
   PgConnection* = ref object
     conn: PGconn
@@ -179,6 +181,14 @@ proc checkOwner*(c: PgConnection) =
   ## that opened `c` (core/ownership.nim). Every operation that reaches
   ## libpq or the adapter's loop checks it first.
   checkOwner(c.owner, "the connection to " & c.target)
+
+proc checkUse*(c: PgConnection; adapter: string) =
+  ## Raises `PgUsageError` unless the caller is the thread, in the process,
+  ## that opened `c` (`checkOwner`), and calls through `adapter`, the
+  ## adapter module that opened it (core/ownership.nim). Each operation of
+  ## an adapter checks it first.
+  c.checkOwner()
+  checkAdapter(c.binding.adapter, adapter, "the connection to " & c.target)
 
 proc binding*(c: PgConnection): ConnBinding = c.binding
   ## The adapter's hold on the connection's socket.

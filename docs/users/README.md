@@ -41,7 +41,16 @@ once it is done:
   created them: used from another thread, or in a process forked from
   theirs, each of their operations raises `PgUsageError` before it reaches
   libpq. A program that forks creates its pools after the fork, in each
-  process that uses them.
+  process that uses them;
+- an event loop chosen by the module you import, and by nothing else: the
+  library reads no build-wide define, and sets none. One program can use
+  several adapters, each from modules of its own; a connection or a pool
+  belongs to the adapter whose module created it, and reached through
+  another adapter's module, each of its operations raises `PgUsageError`
+  before anything is sent. faststreams' own `asyncBackend` define, which
+  selects faststreams' async layer, can be set as the rest of the program
+  needs: the library imports faststreams selectively, so faststreams'
+  async names never reach your modules through it.
 
 On chronos, each procedure declares what it raises in chronos's `raises`
 list, and a future can be cancelled: it then ends at once, and leaves

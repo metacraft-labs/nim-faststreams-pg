@@ -34,14 +34,14 @@ Work inside the dev shell: `nix develop`, or direnv (`.envrc` is
 PgBouncer 1.25, nginx, OpenSSL and every linter. The first `nix develop` on a
 machine builds the Nim compiler, which takes about five minutes.
 
-| Command               | What it does                                                                                                                           |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `just build`          | Compiles every test program (`t_*.nim` in `tests/`, `tests/unit/`, `tests/integration/` and `tests/conformance/`) into `build/tests/`. |
-| `just test`           | Builds, then runs every test program; each starts its own servers.                                                                     |
-| `just test-one NAME`  | Builds and runs one test program: `just test-one t_profiles`.                                                                          |
-| `just lint`           | Runs every check CI runs, and changes nothing.                                                                                         |
-| `just fmt`            | Formats the Nim, Nix, Markdown, YAML and JSON files.                                                                                   |
-| `nix build .#default` | Builds the source package consumers use.                                                                                               |
+| Command               | What it does                                                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `just build`          | Compiles every test program (`t_*.nim` in `tests/`, `tests/unit/`, `tests/integration/`, `tests/conformance/` and `tests/matrix/`) into `build/tests/`. |
+| `just test`           | Builds, then runs every test program; each starts its own servers.                                                                                      |
+| `just test-one NAME`  | Builds and runs one test program: `just test-one t_profiles`.                                                                                           |
+| `just lint`           | Runs every check CI runs, and changes nothing.                                                                                                          |
+| `just fmt`            | Formats the Nim, Nix, Markdown, YAML and JSON files.                                                                                                    |
+| `nix build .#default` | Builds the source package consumers use.                                                                                                                |
 
 `just lint` covers Nim (`nim check` and nimpretty), the licence statements,
 public-tree hygiene, Nix, shell scripts, workflows, Markdown/YAML/JSON and
@@ -91,8 +91,9 @@ They run `just lint` and check commit messages for private references.
 `src/faststreams_pg/` holds the library: its core and an adapter module per
 event loop (`docs/contributors/core-and-adapters.md`); `tests/` the harness
 and its own test programs, `tests/unit/` and `tests/integration/` the
-library's, `tests/conformance/` the suite every adapter must pass, and
-`tests/helpers/` what they share; `scripts/` the licence and public-hygiene
+library's, `tests/conformance/` the suite every adapter must pass,
+`tests/matrix/` the build matrix of the rules by which a program chooses
+its adapter, and `tests/helpers/` what they share; `scripts/` the licence and public-hygiene
 checks; `docs/users/` and `docs/contributors/` the documentation, the latter
 with a full map of the repository.
 

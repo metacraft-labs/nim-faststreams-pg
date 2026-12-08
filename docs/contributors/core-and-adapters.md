@@ -105,11 +105,17 @@ the socket off its loop before libpq closes it.
 A connection and a pool belong to the thread and the process that created
 them (`core/ownership.nim`): the socket is registered with that thread's
 loop, libpq's state is used without locks, and a process forked from it
-shares its sockets. Each records its owner when it is created. An adapter
-calls `checkOwner` first in each of its operations, before it reaches libpq
-or its loop, and the core's own operations that touch libpq (`close`,
-`transactionStatus`, `backendPid`, a pool's `close` and `withhold`) check it
-too. Anywhere else they raise `PgUsageError`.
+shares its sockets. They also belong to the adapter whose module created
+them: their socket, their timers and their waiting callers are that
+adapter's. Each records its owner when it is created, and its binding
+(`ConnBinding`, `PoolBinding`) records its adapter's name (`adapter`). An
+adapter calls `checkUse` with its own name first in each of its operations,
+before it reaches libpq or its loop: it checks the owner (`checkOwner`) and
+the adapter (`checkAdapter`). The core's own operations that touch libpq
+(`close`, `transactionStatus`, `backendPid`, a pool's `close` and
+`withhold`) check the owner too; being the same procedures through every
+adapter's module, they serve any adapter's connections and pools. Anywhere
+else they raise `PgUsageError`.
 
 ## The contract: procedures
 
@@ -197,4 +203,19 @@ operation, which runs the adapter's operation to its end. An adapter joins
 the suite with a module that builds one (like `adapter_asyncdispatch.nim`)
 and an entry in `adapters` (`t_conformance.nim`). The program prints how
 many cases each adapter ran, and fails when one ran fewer than the suite
-holds.
+holds. Beside it, `t_adapter_isolation.nim` shows that a connection or a
+pool reached through another adapter's module is refused.
+
+## Choosing an adapter
+
+A program chooses the library's event loop by the adapter module it
+imports, and by nothing else: the library reads no build-wide define and
+sets none. faststreams chooses its own async layer by a build-wide define,
+which an application, or a host that embeds one, may set for faststreams'
+sake; the library imports faststreams selectively, so that faststreams'
+async names never reach a module that imports the library. Each adapter
+works alone, and one program may use several, each in modules of its own.
+`tests/matrix/t_adapter_matrix.nim` builds and runs programs that use each
+adapter alone and all together under each value of faststreams' define,
+and checks that no source of the library and no build configuration names
+that define.

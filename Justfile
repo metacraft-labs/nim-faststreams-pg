@@ -88,12 +88,12 @@ test-one name:
     "build/tests/{{ name }}" 2>&1 | tee "test-logs/{{ name }}.log"
 
 # The test programs: the harness's own (tests/t_*.nim), the unit tests, the
-# integration tests and the conformance suite. Their names are unique, since
-# each one builds to build/tests/<name>.
+# integration tests, the conformance suite and the build matrix. Their names
+# are unique, since each one builds to build/tests/<name>.
 [private]
 test-files:
     @ls tests/t_*.nim tests/unit/t_*.nim tests/integration/t_*.nim \
-      tests/conformance/t_*.nim
+      tests/conformance/t_*.nim tests/matrix/t_*.nim
 
 # Every check: Nim (compile and format), licence, public-tree hygiene,
 # Nix, shell scripts, workflows, Markdown/YAML/JSON and .editorconfig.
@@ -101,8 +101,9 @@ lint: lint-nim lint-nim-format lint-license lint-public-tree lint-nix lint-shell
 
 # `nim check` every Nim module: the library (as a program that is not a
 # test builds it, without the test switches), the test programs (with them),
-# the harness, the test helpers and the conformance suite's modules. (The nimble file is NimScript for Nimble
-# and repro.nim needs Reprobuild's DSL; their own tools read them.)
+# the harness, the test helpers, the conformance suite's modules and the
+# build matrix's programs. (The nimble file is NimScript for Nimble and
+# repro.nim needs Reprobuild's DSL; their own tools read them.)
 lint-nim:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -111,7 +112,8 @@ lint-nim:
     for source in src/faststreams_pg/*.nim src/faststreams_pg/core/*.nim \
         src/faststreams_pg/private/*.nim \
         $(just test-files) tests/harness.nim tests/harness/*.nim tests/helpers/*.nim \
-        tests/conformance/conformance_suite.nim tests/conformance/adapter_*.nim; do
+        tests/conformance/conformance_suite.nim tests/conformance/adapter_*.nim \
+        tests/matrix/programs/*.nim; do
       name="$(basename "$source" .nim)"
       nim check {{ nim-flags }} --nimcache:"build/nimcache/check-$name" "$source" \
         2>&1 | tee -a test-logs/lint-nim.log

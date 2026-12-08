@@ -49,16 +49,21 @@
 ##
 ## Every future it returns is a std/asyncdispatch future, and it registers
 ## its sockets with the dispatcher of the thread that opened them. A
-## connection or a pool is used only on the thread that created it, and
-## never in a process forked from its own: anywhere else, each of its
-## operations raises `PgUsageError` before it reaches libpq or the
-## dispatcher (core/ownership.nim).
+## connection or a pool is used only on the thread that created it, never
+## in a process forked from its own, and only through this module, not
+## another adapter's: anywhere else, each of its operations raises
+## `PgUsageError` before it reaches libpq or the dispatcher
+## (core/ownership.nim).
 
 import std/[asyncdispatch, options]
 import ./core/[types, connection, batch, procedures, rotating_target,
                selftest, pool, surface]
 
 export surface
+
+const adapterName = "faststreams_pg/asyncdispatch"
+  ## The name its connections and pools record, which each of its
+  ## operations checks (core/ownership.nim).
 
 type
   Sleeper* = proc (ms: int): Future[void] {.closure, gcsafe.}
@@ -229,7 +234,7 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
   ## target that names a host without `hostaddr`, whose name libpq would
   ## otherwise look up on the loop (core/connection.nim, OPENING A
   ## CONNECTION).
-  let b = AsyncBinding()
+  let b = AsyncBinding(adapter: adapterName)
   let c = newConnection(conninfo, profile, b)
   if opensOffLoop(conninfo, offLoop):
     await c.openOffLoop(b, conninfo, timeoutMs)
@@ -249,7 +254,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
   ## connection itself fails. A named statement the connection has not
   ## prepared yet is prepared once, before its first use, however often the
   ## batch uses it (core/batch.nim, BATCHES).
-  c.checkOwner()
+  c.checkUse(adapterName)
   let b = asyncBinding(c)
   let run = c.beginBatch(items)
   var readable = false
@@ -320,7 +325,7 @@ proc listen*(c: PgConnection; channel: string;
     onNotify: NotifyHandler) {.async.} =
   ## Adds `onNotify` to the handlers of `channel`, sending LISTEN only for
   ## the channel's first handler.
-  c.checkOwner()
+  c.checkUse(adapterName)
   let sql = c.subscribe(channel, onNotify)
   if sql.len > 0:
     discard await c.exec(sql)
@@ -330,7 +335,7 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): Future[
   ## Waits at most `timeoutMs` for data from the server and hands any
   ## notifications to their handlers. Returns true if the socket became
   ## readable.
-  c.checkOwner()
+  c.checkUse(adapterName)
   let need = c.beginNotificationWait(timeoutMs)
   let r = asyncBinding(c).waitReadable()
   if await withTimeout(r, millisUntil(need.deadline.get)):
@@ -408,7 +413,7 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## pool is kept at `maxSize` and `acquire` never opens a connection
   ## (core/pool.nim, ON DEMAND OR WARM).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
-             offLoopConnect, warm, AsyncPool())
+             offLoopConnect, warm, AsyncPool(adapter: adapterName))
 
 proc `sleeper=`*(p: PgPool; sleeper: Sleeper) =
   ## Replaces the clock the pool's refill waits on (tests).
@@ -428,7 +433,7 @@ proc refill*(p: PgPool) =
   ## dispatcher, unless one is running or scheduled already; does nothing
   ## for an on-demand or closed pool. No handshake ever runs inside this
   ## call.
-  p.checkOwner()
+  p.checkUse(adapterName)
   if not p.requestRefill(): return
   let pool = p
   callSoon(proc () {.gcsafe.} =
@@ -448,7 +453,7 @@ proc start*(p: PgPool) {.async.} =
   ## passes makes it serve again. A warm pool then fills up to its size in
   ## the background (core/pool.nim). A withheld pool is left alone: no
   ## self-test, no connection, and it keeps refusing.
-  p.checkOwner()
+  p.checkUse(adapterName)
   if p.withheld: return
   p.finishStart(await selfTest(p.rotation, p.profile))
   p.refill()
@@ -458,7 +463,7 @@ proc acquire*(p: PgPool): Future[PgConnection] {.async.} =
   ## warm pool, opened by the refill) within `acquireTimeoutMs`. An
   ## on-demand pool that is not full opens a connection instead of waiting;
   ## a warm pool never does.
-  p.checkOwner()
+  p.checkUse(adapterName)
   let d = p.beginAcquire()
   if d.refill: p.refill()
   case d.kind
@@ -487,7 +492,8 @@ proc release*(p: PgPool; c: PgConnection) =
   ## still inside a transaction is closed instead of reused; a warm pool then
   ## refills in the background, and an on-demand pool opens a replacement for
   ## the first caller waiting.
-  p.checkOwner()
+  p.checkUse(adapterName)
+  c.checkUse(adapterName)
   let d = p.beginRelease(c)
   if d.refill: p.refill()
   if d.reopenFor != nil: asyncCheck p.reopen(AsyncWaiter(d.reopenFor))

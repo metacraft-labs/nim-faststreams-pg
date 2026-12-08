@@ -21,8 +21,42 @@
 ## long reads garbage in the tests rather than passing by chance.
 
 import std/[options, strutils]
+# faststreams is imported selectively, for its synchronous output stream
+# only: faststreams exports the async layer that its own build-wide define
+# selects (std/asyncdispatch, chronos, or one an embedding host supplies),
+# and those names must never reach a module that imports the library, which
+# chooses its event loop by the adapter module it imports
+# (docs/contributors/core-and-adapters.md).
 from faststreams/outputs import OutputStream, write
 import ../private/[libpq, sha256]
+
+when defined(faststreamsPgTestSwitches):
+  const faststreamsPgTestSelection {.strdefine.} = ""
+    ## A compile-time test switch (private/test_switches.nim): the faults of
+    ## tests/matrix/t_adapter_matrix.nim, which break rules decided when a
+    ## program is built.
+  when faststreamsPgTestSelection == "export_faststreams":
+    # The fault `export_faststreams`: faststreams imported whole, and
+    # exported, so its async names reach every module that imports the
+    # library.
+    import faststreams
+    export faststreams
+  elif faststreamsPgTestSelection == "read_loop_define":
+    # The fault `read_loop_define`: the library reads faststreams' build-wide
+    # define, under a name built here, which no scan of the source text can
+    # see, and refuses to build unless it is unset.
+    import std/macros
+    macro readLoopDefine(name: static string): untyped =
+      let value = ident("faststreamsPgLoopDefine")
+      result = newStmtList(
+        nnkConstSection.newTree(nnkConstDef.newTree(
+          nnkPragmaExpr.newTree(value, nnkPragma.newTree(
+            nnkExprColonExpr.newTree(ident"strdefine", newLit(name)))),
+          newEmptyNode(), newLit("none"))),
+        quote do:
+        when `value` != "none":
+          {.error: "faststreams_pg reads faststreams' build-wide define".})
+    readLoopDefine("async" & "Backend")
 
 export options
 export libpq.Oid, libpq.PGTransactionStatusType

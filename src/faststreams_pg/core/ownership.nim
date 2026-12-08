@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-## Which thread and which process a connection or a pool belongs to, and
-## the check that refuses its use anywhere else.
+## Which thread and which process a connection or a pool belongs to, which
+## adapter, and the checks that refuse its use anywhere else.
 ##
 ## A connection, and a pool with its connections, belongs to the thread
 ## that created it and to the process that created it:
@@ -27,9 +27,22 @@
 ## per thread, so that a forked child inherits its value from the thread
 ## that forked: the process is therefore checked first.
 ##
+## A connection and a pool also belong to the adapter whose module created
+## them (`checkAdapter`): their socket is watched, their timers run and
+## their waiting callers are completed on that adapter's loop, with its
+## futures, and nowhere else. An application chooses an adapter by the
+## module it imports, and one program may use two, in different modules,
+## each with pools of its own; a pool or a connection reached through
+## another adapter's module raises `PgUsageError` before anything is sent.
+## The procedures every adapter shares, which need no loop
+## (core/surface.nim: `close`, `transactionStatus`, a pool's `withhold` and
+## `close`, ...), are the same procedures whichever module reached them,
+## and serve any connection or pool.
+##
 ## TEST BUILDS (private/test_switches.nim) read `FASTSTREAMS_PG_TEST_GUARD`:
-## `no_thread_check` and `no_process_check` skip either check, the faults
-## tests/unit/t_ownership_guard.nim must catch.
+## `no_thread_check`, `no_process_check` and `no_adapter_check` skip each
+## check, the faults tests/unit/t_ownership_guard.nim and
+## tests/conformance/t_adapter_isolation.nim must catch.
 
 import std/posix
 import ./types
@@ -68,3 +81,16 @@ proc checkOwner*(o: Owner; what: string) =
       raise usageError(what & " belongs to thread " & $o.thread &
                        ", which created it, and cannot be used on thread " &
                        $thread)
+
+proc checkAdapter*(belongsTo, reachedThrough, what: string) =
+  ## Raises `PgUsageError` unless `reachedThrough`, the adapter module whose
+  ## procedure was called, is `belongsTo`, the one whose module created the
+  ## object (module header); `what` names the object in the message.
+  var check = true
+  when defined(faststreamsPgTestSwitches):
+    check = switchValue(guardSwitch) != "no_adapter_check"
+  if check and belongsTo != reachedThrough:
+    raise usageError(what & " belongs to " & belongsTo & ", whose module " &
+                     "created it, and cannot be used through " &
+                     reachedThrough & ": its socket and its waiting " &
+                     "callers belong to the adapter that created it")

@@ -62,10 +62,10 @@
 ##   `PoolTimeout`: a program that holds every connection of a pool releases
 ##   one before it acquires another.
 ##
-## A connection or a pool is used only on the thread that created it, and
-## never in a process forked from its own: anywhere else, each of its
-## operations raises `PgUsageError` before it reaches libpq
-## (core/ownership.nim).
+## A connection or a pool is used only on the thread that created it, never
+## in a process forked from its own, and only through this module, not an
+## event-loop adapter's: anywhere else, each of its operations raises
+## `PgUsageError` before it reaches libpq (core/ownership.nim).
 
 import std/[monotimes, options, os, posix, times]
 import ./core/[types, connection, batch, procedures, rotating_target,
@@ -74,6 +74,10 @@ when defined(faststreamsPgTestSwitches):
   import ./private/test_switches
 
 export surface
+
+const adapterName = "faststreams_pg/blocking"
+  ## The name its connections and pools record, which each of its
+  ## operations checks (core/ownership.nim).
 
 type
   BlockingBinding = ref object of ConnBinding
@@ -245,7 +249,8 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
   ## name libpq would look up for as long as the lookup takes, past the
   ## timeout (core/connection.nim, OPENING A CONNECTION).
   reapLateHandshakes()
-  let c = newConnection(conninfo, profile, BlockingBinding())
+  let c = newConnection(conninfo, profile,
+                        BlockingBinding(adapter: adapterName))
   if opensOffLoop(conninfo, offLoop):
     c.openOffLoop(conninfo, timeoutMs)
   else:
@@ -263,7 +268,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
   ## connection itself fails. A named statement the connection has not
   ## prepared yet is prepared once, before its first use, however often the
   ## batch uses it (core/batch.nim, BATCHES).
-  c.checkOwner()
+  c.checkUse(adapterName)
   let run = c.beginBatch(items)
   var readable = false
   while true:
@@ -317,7 +322,7 @@ proc exec*(c: PgConnection; sql: string;
 proc listen*(c: PgConnection; channel: string; onNotify: NotifyHandler) =
   ## Adds `onNotify` to the handlers of `channel`, sending LISTEN only for
   ## the channel's first handler.
-  c.checkOwner()
+  c.checkUse(adapterName)
   let sql = c.subscribe(channel, onNotify)
   if sql.len > 0:
     discard c.exec(sql)
@@ -326,7 +331,7 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): bool =
   ## Waits at most `timeoutMs` for data from the server and hands any
   ## notifications to their handlers. Returns true if the socket became
   ## readable.
-  c.checkOwner()
+  c.checkUse(adapterName)
   let need = c.beginNotificationWait(timeoutMs)
   case waitReady(need.fd, waitRead, need.deadline)
   of wokeReadable, wokeWritable:
@@ -410,7 +415,7 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## the pool to `maxSize`, `refill` replaces what it closed, and `acquire`
   ## never opens a connection (module header, Pools).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
-             offLoopConnect, warm, BlockingPool())
+             offLoopConnect, warm, BlockingPool(adapter: adapterName))
 
 proc handshake(p: PgPool): PgConnection =
   ## Opens one new connection for the pool, counted (core/pool.nim).
@@ -426,7 +431,7 @@ proc refill*(p: PgPool) =
   ## call returns, and a later `refill` goes on once that wait is over.
   ## Does nothing for an on-demand or closed pool, for a full one, and while
   ## the refill waits.
-  p.checkOwner()
+  p.checkUse(adapterName)
   let bp = blockingPool(p)
   if bp.refilling == nil:
     # Count it scheduled where that is warranted (a warm, open pool that is
@@ -464,7 +469,7 @@ proc start*(p: PgPool) =
   ## passes makes it serve again. A warm pool is then filled to its size
   ## (`refill`). A withheld pool is left alone: no self-test, no connection,
   ## and it keeps refusing.
-  p.checkOwner()
+  p.checkUse(adapterName)
   if p.withheld: return
   p.finishStart(selfTest(p.rotation, p.profile))
   p.refill()
@@ -475,7 +480,7 @@ proc acquire*(p: PgPool): PgConnection =
   ## the call waits until the pool's `acquireTimeoutMs` has passed and
   ## raises `PoolTimeout`, since nothing on the calling thread can release a
   ## connection meanwhile (module header, Pools).
-  p.checkOwner()
+  p.checkUse(adapterName)
   let d = p.beginAcquire()
   if d.refill:
     # A warm pool dropped an idle connection that had failed: the refill
@@ -504,7 +509,8 @@ proc release*(p: PgPool; c: PgConnection) =
   ## Gives a connection back. A connection that failed, is retired or is
   ## still inside a transaction is closed instead of reused; a warm pool
   ## replaces it at the program's next `refill`.
-  p.checkOwner()
+  p.checkUse(adapterName)
+  c.checkUse(adapterName)
   let d = p.beginRelease(c)
   if d.refill: discard p.requestRefill()
   if d.reopenFor != nil:

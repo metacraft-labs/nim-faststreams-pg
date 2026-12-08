@@ -70,6 +70,8 @@ import ./[types, connection, ownership, procedures, rotating_target]
 type
   PoolBinding* = ref object of RootObj
     ## An adapter's own state for a pool.
+    adapter*: string ## the adapter module that created the pool, through which
+                     ## alone it is used (core/ownership.nim)
 
   PoolWaiter* = ref object of RootObj
     ## A caller waiting in `acquire`, as the adapter represents it.
@@ -185,6 +187,14 @@ proc checkOwner*(p: PgPool) =
   ## that created `p` (module header). Every operation of the pool checks
   ## it first.
   checkOwner(p.owner, "pool " & p.name)
+
+proc checkUse*(p: PgPool; adapter: string) =
+  ## Raises `PgUsageError` unless the caller is the thread, in the process,
+  ## that created `p` (`checkOwner`), and calls through `adapter`, the
+  ## adapter module that created it (core/ownership.nim). Each operation of
+  ## an adapter checks it first.
+  p.checkOwner()
+  checkAdapter(p.binding.adapter, adapter, "pool " & p.name)
 
 proc refillWaitMs*(p: PgPool; failures: int): int =
   ## How long the refill waits after `failures` failed replacements in a

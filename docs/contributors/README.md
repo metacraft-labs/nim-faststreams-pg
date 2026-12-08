@@ -21,14 +21,14 @@ how to move its pin.
 
 ## Building and testing
 
-| Command               | What it does                                                                                                                           |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `just build`          | Compiles every test program (`t_*.nim` in `tests/`, `tests/unit/`, `tests/integration/` and `tests/conformance/`) into `build/tests/`. |
-| `just test`           | Builds, then runs every test program, each with real servers of its own, and names every failed program and skipped test.              |
-| `just test-one NAME`  | Builds and runs one test program, for example `just test-one t_profiles`.                                                              |
-| `just lint`           | Runs every check CI runs (see below). Changes nothing.                                                                                 |
-| `just fmt`            | Formats the Nim files (nimpretty), `flake.nix` (nixfmt) and Markdown, YAML and JSON (prettier).                                        |
-| `nix build .#default` | Builds the source package consumers use.                                                                                               |
+| Command               | What it does                                                                                                                                            |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `just build`          | Compiles every test program (`t_*.nim` in `tests/`, `tests/unit/`, `tests/integration/`, `tests/conformance/` and `tests/matrix/`) into `build/tests/`. |
+| `just test`           | Builds, then runs every test program, each with real servers of its own, and names every failed program and skipped test.                               |
+| `just test-one NAME`  | Builds and runs one test program, for example `just test-one t_profiles`.                                                                               |
+| `just lint`           | Runs every check CI runs (see below). Changes nothing.                                                                                                  |
+| `just fmt`            | Formats the Nim files (nimpretty), `flake.nix` (nixfmt) and Markdown, YAML and JSON (prettier).                                                         |
+| `nix build .#default` | Builds the source package consumers use.                                                                                                                |
 
 Output also goes to `test-logs/`, one file per test program and all of it
 in `test.log`. `just test` ends with a summary: the programs that failed, and
@@ -117,6 +117,7 @@ before pushing there.
 | `tests/t_*.nim`                        | The harness's own test programs.                                                                                                                                            |
 | `tests/unit/`, `tests/integration/`    | The library's test programs. `just test` runs every `t_*.nim` of these directories and the two below.                                                                       |
 | `tests/conformance/`                   | The conformance suite, which every adapter must pass, and each adapter's view of it.                                                                                        |
+| `tests/matrix/`                        | The build matrix: programs that use each adapter alone and all together, built under each value of faststreams' own define.                                                 |
 | `tests/helpers/`                       | Fault runs in child processes (`faults.nim`), the quiet-window measure for timing bounds (`quiet.nim`) and a stand-in server on a thread of its own (`standin_server.nim`). |
 | `tests/config.nims`                    | Builds every test program with the library's test switches.                                                                                                                 |
 | `scripts/`                             | The licence and public-hygiene checks.                                                                                                                                      |

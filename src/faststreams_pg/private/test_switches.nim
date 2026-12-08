@@ -48,9 +48,10 @@
 ##   `password=`, and shows the rest of the string as written
 ##   (private/conninfo.nim).
 ## - `FASTSTREAMS_PG_TEST_GUARD` injects faults into the checks that keep a
-##   connection or a pool on its own thread and process
+##   connection or a pool on its own thread, process and adapter
 ##   (core/ownership.nim): `no_thread_check` lets another thread use it,
-##   `no_process_check` lets a child forked from its process use it; and
+##   `no_process_check` lets a child forked from its process use it,
+##   `no_adapter_check` lets another adapter's module use it; and
 ##   `no_threadsafe_check` starts an off-loop handshake's helper thread
 ##   without asking libpq whether it is thread-safe (core/connection.nim).
 ## - `FASTSTREAMS_PG_TEST_BLOCKING` injects faults into the blocking facade
@@ -68,6 +69,15 @@
 ##   its caller stopped waiting; `no_unwind` drops a procedure where it
 ##   waits instead of unwinding it; and `lose_delivered` drops a connection
 ##   a release handed to an `acquire` in the turn it was cancelled.
+## - `-d:faststreamsPgTestSelection=<fault>` is a compile-time switch, read
+##   when the library is built (core/types.nim), since the rules its faults
+##   break are decided then; tests/matrix/t_adapter_matrix.nim builds the
+##   programs of its matrix with it, when `FASTSTREAMS_PG_TEST_SELECTION`
+##   names a fault. `export_faststreams` imports faststreams whole and
+##   exports it, so that the async names faststreams chooses by its
+##   build-wide define reach every module that imports the library; and
+##   `read_loop_define` reads that define and refuses to build unless it is
+##   unset.
 ## - `FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE=0` stands in for a libpq built
 ##   without thread safety: the library reads `PQisthreadsafe()` as 0
 ##   (core/connection.nim). Every libpq the library supports is
@@ -86,6 +96,7 @@ const
   libpqThreadsafeSwitch* = "FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE"
   blockingSwitch* = "FASTSTREAMS_PG_TEST_BLOCKING"
   chronosSwitch* = "FASTSTREAMS_PG_TEST_CHRONOS"
+  selectionSwitch* = "FASTSTREAMS_PG_TEST_SELECTION"
 
 when defined(faststreamsPgTestSwitches):
   import std/os
