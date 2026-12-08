@@ -32,6 +32,19 @@
       url = "github:status-im/nim-stew/v0.6.5";
       flake = false;
     };
+
+    # chronos 4, for the chronos adapter (src/faststreams_pg/chronos.nim),
+    # the only module that imports it, and results, which chronos imports
+    # beside stew. The same kind of input as the two above, at upstream
+    # release tags.
+    nim-chronos = {
+      url = "github:status-im/nim-chronos/v4.4.1";
+      flake = false;
+    };
+    nim-results = {
+      url = "github:arnetheduck/nim-results/v0.5.1";
+      flake = false;
+    };
   };
 
   outputs =
@@ -107,6 +120,8 @@
             FASTSTREAMS_PG_NIM_PATHS = lib.concatStringsSep ":" [
               "${inputs.nim-faststreams}"
               "${inputs.nim-stew}"
+              "${inputs.nim-chronos}"
+              "${inputs.nim-results}"
             ];
 
             FASTSTREAMS_PG_TEST_PG16_BINDIR = "${postgresql16}/bin";

@@ -21,7 +21,8 @@
 ## Clients must connect without TLS and GSS encryption (`sslmode=disable
 ## gssencmode=disable`), so that each attempt is one TCP connection that
 ## begins with a startup message. `accepts` counts the connections
-## accepted.
+## accepted, and `peerClosed` those of them the client closed while the
+## server still held them open.
 ##
 ## Stand-ins: this module is one; each test that uses it says why in its
 ## header comment.
@@ -35,6 +36,7 @@ type
 
   Shared = object
     accepts: Atomic[int]
+    peerClosed: Atomic[int]
     stop: Atomic[bool]
 
   ServeArgs = object
@@ -86,19 +88,32 @@ proc trustHandshake(fd: SocketHandle) =
 
 proc serve(a: ServeArgs) {.thread.} =
   var held: seq[(SocketHandle, MonoTime)] # open connections, and when to close each
-  var pfd = TPollfd(fd: cint(a.listener), events: POLLIN)
+  var pfds: seq[TPollfd]
+  var buffer: array[512, char]
   while not a.shared.stop.load:
-    pfd.revents = 0
-    let n = posix.poll(addr pfd, Tnfds(1), cint(20))
+    # The listener first, then each connection held open, whose client may
+    # close it or send more (a startup message, which is read and ignored).
+    pfds.setLen(0)
+    pfds.add TPollfd(fd: cint(a.listener), events: POLLIN)
+    for (c, _) in held: pfds.add TPollfd(fd: cint(c), events: POLLIN)
+    let n = posix.poll(addr pfds[0], Tnfds(pfds.len), cint(20))
     let now = getMonoTime()
+    var closing: seq[SocketHandle]
+    if n > 0:
+      for k in 1 ..< pfds.len:
+        if pfds[k].revents == 0: continue
+        let c = SocketHandle(pfds[k].fd)
+        if posix.recv(c, addr buffer[0], buffer.len, 0) <= 0:
+          discard a.shared.peerClosed.fetchAdd(1)
+          closing.add c
     var i = 0
     while i < held.len:
-      if held[i][1] <= now:
+      if held[i][0] in closing or held[i][1] <= now:
         discard posix.close(cint(held[i][0]))
         held.del(i)
       else:
         inc i
-    if n <= 0 or (pfd.revents and POLLIN) == 0: continue
+    if n <= 0 or (pfds[0].revents and POLLIN) == 0: continue
     let c = posix.accept(a.listener, nil, nil)
     if c == osInvalidSocket: continue
     let k = a.shared.accepts.fetchAdd(1) + 1
@@ -129,6 +144,10 @@ proc startStandIn*(mode: StandInMode; holdMs = 3000;
 proc accepts*(s: StandInServer): int =
   ## The connections it has accepted so far.
   s.shared.accepts.load
+
+proc peerClosed*(s: StandInServer): int =
+  ## The connections it held open that their client closed.
+  s.shared.peerClosed.load
 
 proc target*(s: StandInServer): string =
   ## A connection string for it: an address, so a client opens on its loop

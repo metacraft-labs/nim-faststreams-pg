@@ -14,7 +14,8 @@ skipDirs = @["tests"]
 # The library also links libpq 17 or later, which is a system library rather
 # than a Nimble package (see docs/users/README.md).
 requires "nim >= 2.2.0",
-         "faststreams >= 0.6.0"
+         "faststreams >= 0.6.0",
+         "chronos >= 4.4.1"
 
 task test, "Run the test suite (starts PostgreSQL and PgBouncer servers)":
   exec "just test"

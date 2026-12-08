@@ -11,7 +11,8 @@ it.
 
 Everything comes from the repository's Nix flake: Nim 2.2.4, libpq 17
 (headers and library), the source trees of the Nim libraries the library
-builds on (faststreams and stew), PostgreSQL 16 and 17 servers, PgBouncer
+builds on (faststreams and stew, and chronos and results for its chronos
+adapter), PostgreSQL 16 and 17 servers, PgBouncer
 1.25, nginx, OpenSSL, `just`, and the linters and formatters. Enter it with
 `nix develop`, or let [direnv](https://direnv.net/) do it (`.envrc` is
 `use flake`; run `direnv allow` once). Every command below runs inside it.
@@ -108,6 +109,7 @@ before pushing there.
 | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/faststreams_pg/asyncdispatch.nim` | The std/asyncdispatch adapter: the module a program imports to use the library on std/asyncdispatch.                                                                        |
 | `src/faststreams_pg/blocking.nim`      | The blocking facade: the same procedures for code without an event loop, waiting in poll(2).                                                                                |
+| `src/faststreams_pg/chronos.nim`       | The chronos adapter: the same procedures for a program on chronos 4, with chronos futures.                                                                                  |
 | `src/faststreams_pg/core/`             | The core, which every adapter drives: connections, batches, pools, profiles, credential re-resolution.                                                                      |
 | `src/faststreams_pg/private/`          | libpq bindings, SHA-256 (statement names), secret masking in connection strings and the test switches.                                                                      |
 | `tests/harness.nim`                    | The test harness that tests import.                                                                                                                                         |

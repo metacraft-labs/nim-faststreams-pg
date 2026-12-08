@@ -126,9 +126,10 @@ type
     owner: Owner    ## the thread and process that opened it (core/ownership.nim)
     offLoop: bool   ## its handshake ran on a helper thread
 
-method unbind*(b: ConnBinding) {.base, gcsafe.} =
+method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
-  ## libpq closes it right after.
+  ## libpq closes it right after. It raises nothing, so that closing a
+  ## connection always goes on to close it.
   discard
 
 proc millisUntil*(deadline: MonoTime): int =
@@ -530,16 +531,22 @@ proc startThread*(o: OffLoopOpen; wake: WakeProc; wakeCtx: pointer) =
     createThread(o.thread, handshakeThread, HandshakeArgs(
         conninfo: o.conninfo, ch: o.ch, wake: wake, wakeCtx: wakeCtx,
         testDelayMs: testHandshakeDelayMs()))
-  except CatchableError:
+  except CatchableError as e:
     o.freeChannel()
-    raise
+    raise e
 
 proc receive*(o: OffLoopOpen): bool =
   ## Takes the thread's result from the channel, once the loop was woken,
   ## and frees the channel (sending it was the last thing the thread did
   ## with it); false when there is no result yet.
   if o.ch == nil: return false
-  let (ok, outcome) = o.ch[].tryRecv()
+  let (ok, outcome) =
+    try:
+      o.ch[].tryRecv()
+    except ValueError as e:
+      # Raised only for a message of another type than the channel's; this
+      # channel carries a single type.
+      raiseAssert e.msg
   if not ok: return false
   o.outcome = outcome
   o.freeChannel()

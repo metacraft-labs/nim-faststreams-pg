@@ -3,8 +3,8 @@
 A non-blocking PostgreSQL client library for [Nim](https://nim-lang.org/).
 
 > **Status:** early development. There is no release yet: the first part of
-> the library, on `std/asyncdispatch` and for blocking code, is in place, and
-> its interface will change before the first release.
+> the library, on `std/asyncdispatch` and chronos and for blocking code, is in
+> place, and its interface will change before the first release.
 
 nim-faststreams-pg is designed for Nim programs that query PostgreSQL without
 blocking the event loop they run on, and for the command-line tools beside

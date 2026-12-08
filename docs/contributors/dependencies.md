@@ -1,11 +1,12 @@
 # Dependencies
 
-The library depends on two things outside the Nim standard library:
+The library depends on three things outside the Nim standard library:
 
-| Dependency                                                                                                                            | What for                                                                                                                               | Licence                  |
-| ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
-| [libpq](https://www.postgresql.org/docs/current/libpq.html) 17 or later                                                               | The PostgreSQL client library: connections, pipeline mode, results. Linked as a system library (`-lpq`).                               | PostgreSQL Licence       |
-| [nim-faststreams](https://github.com/status-im/nim-faststreams), and its dependency [nim-stew](https://github.com/status-im/nim-stew) | Output streams: `streamColumnTo` writes a value into a faststreams `OutputStream`. The library uses only faststreams' synchronous API. | Apache-2.0 or MIT (each) |
+| Dependency                                                                                                                                             | What for                                                                                                                               | Licence                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------ |
+| [libpq](https://www.postgresql.org/docs/current/libpq.html) 17 or later                                                                                | The PostgreSQL client library: connections, pipeline mode, results. Linked as a system library (`-lpq`).                               | PostgreSQL Licence       |
+| [nim-faststreams](https://github.com/status-im/nim-faststreams), and its dependency [nim-stew](https://github.com/status-im/nim-stew)                  | Output streams: `streamColumnTo` writes a value into a faststreams `OutputStream`. The library uses only faststreams' synchronous API. | Apache-2.0 or MIT (each) |
+| [nim-chronos](https://github.com/status-im/nim-chronos) 4, and its dependencies [nim-results](https://github.com/arnetheduck/nim-results) and nim-stew | The chronos adapter (`src/faststreams_pg/chronos.nim`), the only module that imports chronos.                                          | Apache-2.0 or MIT (each) |
 
 Every licence here is compatible with the library's Apache-2.0. Check the
 licence of a new dependency before adding it.
@@ -27,20 +28,31 @@ cryptographic library at run time.
   store paths in `FASTSTREAMS_PG_NIM_PATHS`, separated by `:`, and
   `config.nims` puts each one on Nim's search path for every module compiled
   under the checkout, the tests included.
+- chronos and results are flake inputs of the same kind: `nim-chronos` at
+  `v4.4.1` and `nim-results` at `v0.5.1`, the newest releases when they were
+  added (chronos 4.4.1 needs results 0.5.0 or later and stew 0.5.0 or
+  later). Only these are pinned of chronos's own requirements: chronos also
+  requires bearssl, httputils and unittest2, which only modules of chronos
+  that the library does not import use (its TLS streams, its HTTP client
+  and server, and its test helpers).
 
 **For a Nimble user**, `faststreams_pg.nimble` declares
-`requires "faststreams >= 0.6.0"`, and Nimble resolves stew through
-faststreams' own requirement. libpq has to come from the system (see the
+`requires "faststreams >= 0.6.0"` and `requires "chronos >= 4.4.1"`, and
+Nimble resolves stew and results through their own requirements. Nimble has
+no optional requirements, so it installs chronos for every user of the
+package, although only a program that imports `faststreams_pg/chronos`
+compiles any of it. libpq has to come from the system (see the
 [user guide](../users/README.md#requirements)).
 
 **Outside the dev shell**, `FASTSTREAMS_PG_NIM_PATHS` is unset, and Nim finds
-faststreams and stew where Nimble installed them
+faststreams, stew, chronos and results where Nimble installed them
 (`nimble install --depsOnly`), as for any Nimble package.
 
 ## Keeping the pins in step
 
 The nimble file's floor and the flake's pin say the same thing: the version
-the tests run against. To move to a newer release of faststreams:
+the tests run against. To move to a newer release of faststreams (chronos
+moves the same way, with results beside it):
 
 1. change the tag in `flake.nix` (`github:status-im/nim-faststreams/<tag>`),
    and stew's if the new faststreams needs a newer one;
@@ -58,7 +70,8 @@ the input for one command, for example
 ## Why not a `uses:` entry in `repro.nim`
 
 A `uses:` entry pins a source checkout of the dependency in Reprobuild's
-`repro.lock`. faststreams and stew are already pinned by `flake.lock`, and
+`repro.lock`. faststreams, stew, chronos and results are already pinned by
+`flake.lock`, and
 they reach every build through the dev shell, which `repro.nim` uses as its
 development environment (`useFlakeDevShell()`); a `uses:` entry would add a
 second pin of each library, which could point at a different revision. So

@@ -15,8 +15,9 @@
 ## - `devEnv:` is this repository's flake dev shell, which also provides the
 ##   PostgreSQL and PgBouncer servers the tests start.
 ##
-## The Nim libraries the library builds on, faststreams and stew, are pinned
-## by flake.lock and reach every build through that dev shell
+## The Nim libraries the library builds on, faststreams and stew, and chronos
+## and results for its chronos adapter, are pinned by flake.lock and reach
+## every build through that dev shell
 ## (`FASTSTREAMS_PG_NIM_PATHS`, which config.nims reads); the nimble file
 ## declares the same dependency for Nimble users. They are not `uses:`
 ## entries, which would pin each one a second time, in `repro.lock`

@@ -60,6 +60,14 @@
 ##   `refill_sleeps` sleeps through the refill's wait after a failed
 ##   replacement inside the call; and `refill_in_acquire` runs a warm pool's
 ##   refill when `acquire` would wait.
+## - `FASTSTREAMS_PG_TEST_CHRONOS` injects faults into what the chronos
+##   adapter does when a future of its is cancelled (chronos.nim):
+##   `keep_batch` leaves a cancelled batch in flight on its connection;
+##   `keep_handshake` leaves a connection being opened on the loop open;
+##   `keep_late` leaves open a connection a helper thread delivers after
+##   its caller stopped waiting; `no_unwind` drops a procedure where it
+##   waits instead of unwinding it; and `lose_delivered` drops a connection
+##   a release handed to an `acquire` in the turn it was cancelled.
 ## - `FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE=0` stands in for a libpq built
 ##   without thread safety: the library reads `PQisthreadsafe()` as 0
 ##   (core/connection.nim). Every libpq the library supports is
@@ -77,6 +85,7 @@ const
   guardSwitch* = "FASTSTREAMS_PG_TEST_GUARD"
   libpqThreadsafeSwitch* = "FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE"
   blockingSwitch* = "FASTSTREAMS_PG_TEST_BLOCKING"
+  chronosSwitch* = "FASTSTREAMS_PG_TEST_CHRONOS"
 
 when defined(faststreamsPgTestSwitches):
   import std/os

@@ -82,11 +82,21 @@ type
 
 method unbind(b: AsyncBinding) =
   if b.registered:
-    unregister(b.fd)
     b.registered = false
+    try:
+      unregister(b.fd)
+    except CatchableError:
+      # The dispatcher holds this socket (`registered`), so taking it off
+      # does not fail; were it to, closing the connection must still go on
+      # (core/connection.nim, `unbind`).
+      discard
 
 method deliver(w: AsyncWaiter; c: PgConnection) =
-  w.fut.complete(c)
+  # `complete` queues the future's callbacks through the dispatcher's
+  # callSoon hook, a procedure variable, which Nim assumes can raise
+  # anything; the dispatcher's own hook only appends to its queue.
+  {.cast(raises: []).}:
+    w.fut.complete(c)
 
 proc asyncBinding(c: PgConnection): AsyncBinding = AsyncBinding(c.binding)
 

@@ -3,7 +3,8 @@
 ## test_conformance_suite_on_every_adapter: the conformance suite
 ## (conformance_suite.nim: batches, both kinds of results, the three profiles, LISTEN
 ## and errors) on every adapter of the library: std/asyncdispatch
-## (adapter_asyncdispatch.nim) and the blocking facade (adapter_blocking.nim).
+## (adapter_asyncdispatch.nim), chronos (adapter_chronos.nim) and the
+## blocking facade (adapter_blocking.nim).
 ## Each later adapter adds a module like them and an entry in `adapters`
 ## below, and the suite runs on it unchanged.
 ##
@@ -49,7 +50,8 @@ import std/[exitprocs, os, sequtils, strutils, tables, unittest]
 import faststreams_pg/core/surface
 import faststreams_pg/private/test_switches
 import ../harness, ../harness/ports, ../helpers/faults
-import ./conformance_suite, ./adapter_asyncdispatch, ./adapter_blocking
+import ./conformance_suite, ./adapter_asyncdispatch, ./adapter_chronos,
+  ./adapter_blocking
 
 const
   skipVar = "FASTSTREAMS_PG_TEST_CONFORMANCE_SKIP"
@@ -61,7 +63,7 @@ const
 
 proc adapters(): seq[ConformanceAdapter] =
   ## Every adapter of the library, as the suite drives it.
-  @[asyncdispatchAdapter(), blockingAdapter()]
+  @[asyncdispatchAdapter(), chronosAdapter(), blockingAdapter()]
 
 type Planned = object
   ## A target of the matrix before the harness gives it an address.

@@ -123,8 +123,10 @@ type
     refill*: bool ## schedule the refill
     reopenFor*: PoolWaiter ## open a connection for this caller (already counted open)
 
-method deliver*(w: PoolWaiter; c: PgConnection) {.base, gcsafe.} =
-  ## Hands `c` to the waiting caller.
+method deliver*(w: PoolWaiter; c: PgConnection) {.base, gcsafe,
+    raises: [].} =
+  ## Hands `c` to the waiting caller. It raises nothing, so that a release
+  ## that hands a connection over always completes.
   discard
 
 const

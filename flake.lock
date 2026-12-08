@@ -1188,6 +1188,23 @@
         "type": "github"
       }
     },
+    "nim-chronos": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1788184900,
+        "narHash": "sha256-N+5LFmxaOctBPNwy+JIuJy217hntJxbHouY6oyCgNm8=",
+        "owner": "status-im",
+        "repo": "nim-chronos",
+        "rev": "40f8087c815403d64e3dd4044411022cc4bedd5b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "status-im",
+        "ref": "v4.4.1",
+        "repo": "nim-chronos",
+        "type": "github"
+      }
+    },
     "nim-faststreams": {
       "flake": false,
       "locked": {
@@ -1202,6 +1219,23 @@
         "owner": "status-im",
         "ref": "v0.6.0",
         "repo": "nim-faststreams",
+        "type": "github"
+      }
+    },
+    "nim-results": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1733582743,
+        "narHash": "sha256-KbNqt0FMuzDF4X+XM6JEaZJBypLDnvVPpnBpE7Sq6sA=",
+        "owner": "arnetheduck",
+        "repo": "nim-results",
+        "rev": "df8113dda4c2d74d460a8fa98252b0b771bf1f27",
+        "type": "github"
+      },
+      "original": {
+        "owner": "arnetheduck",
+        "ref": "v0.5.1",
+        "repo": "nim-results",
         "type": "github"
       }
     },
@@ -2101,7 +2135,9 @@
           "nixos-modules",
           "git-hooks-nix"
         ],
+        "nim-chronos": "nim-chronos",
         "nim-faststreams": "nim-faststreams",
+        "nim-results": "nim-results",
         "nim-stew": "nim-stew",
         "nix-nim-development": "nix-nim-development",
         "nixos-modules": "nixos-modules",

@@ -12,9 +12,11 @@ command-line tools beside them.
 ## What works today
 
 `import faststreams_pg/asyncdispatch` gives a program on `std/asyncdispatch`
-the following, and `import faststreams_pg/blocking` gives blocking code, such
-as a command-line tool, the same under the same names, each call returning
-its value once it is done:
+the following; `import faststreams_pg/chronos` gives the same, under the same
+names, to a program on [chronos](https://github.com/status-im/nim-chronos) 4,
+with chronos futures; and `import faststreams_pg/blocking` gives the same to
+blocking code, such as a command-line tool, each call returning its value
+once it is done:
 
 - connections opened without blocking the event loop, or with their whole
   handshake on a helper thread (`offLoop`), bounded by a connect timeout. A
@@ -40,6 +42,11 @@ its value once it is done:
   theirs, each of their operations raises `PgUsageError` before it reaches
   libpq. A program that forks creates its pools after the fork, in each
   process that uses them.
+
+On chronos, each procedure declares what it raises in chronos's `raises`
+list, and a future can be cancelled: it then ends at once, and leaves
+nothing behind. A cancelled batch's connection is closed, since the library
+does not yet cancel a running statement on the server; a pool replaces it.
 
 The blocking facade waits in `poll(2)` on the calling thread, so it must
 never run on an event loop's thread. Nothing runs in the background there: a
@@ -73,6 +80,8 @@ the program calls `refill`.
 - [nim-faststreams](https://github.com/status-im/nim-faststreams) 0.6 or later,
   and [nim-stew](https://github.com/status-im/nim-stew), which it requires;
   Nimble installs both from the package's `requires`.
+- [chronos](https://github.com/status-im/nim-chronos) 4.4.1 or later, which
+  Nimble also installs; only `faststreams_pg/chronos` imports it.
 - libpq 17 or later, the PostgreSQL client library: it is the first libpq
   that cancels a running statement without blocking
   ([PQcancelStart](https://www.postgresql.org/docs/17/libpq-cancel.html)). The

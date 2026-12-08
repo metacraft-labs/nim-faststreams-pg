@@ -1,14 +1,15 @@
 # The core and its adapters
 
 The library runs on more than one event loop, and without one:
-`std/asyncdispatch` and blocking code today, and chronos and the event loop
-of nginx worker processes later. Each has its own futures, timers and way of
+`std/asyncdispatch`, chronos and blocking code today, and the event loop of
+nginx worker processes later. Each has its own futures, timers and way of
 watching a socket, so the library is split in two:
 
 - **the core** (`src/faststreams_pg/core/`) holds every rule of the library
   and never waits. It holds no future, no timer and no global state;
 - **an adapter** (`src/faststreams_pg/asyncdispatch.nim`,
-  `src/faststreams_pg/blocking.nim`) drives the core with one loop's means.
+  `src/faststreams_pg/chronos.nim`, `src/faststreams_pg/blocking.nim`)
+  drives the core with one loop's means.
   It owns the futures its callers await, waits for what the core asks for,
   and calls the core again. The blocking facade is the adapter without a
   loop: it waits in `poll(2)` on the calling thread, and its procedures
@@ -130,6 +131,14 @@ statements handle it. A procedure that opens a connection for its caller
 leaves it in the context. Procedures nest: one runs another by yielding its
 steps.
 
+A procedure must be driven to its end: one dropped where it waits never
+runs its `finally` blocks, so its counts and its connections would be left
+behind. An adapter whose caller can stop waiting in the middle (chronos,
+where a future can be cancelled) unwinds it instead: it answers the step
+that was waiting with the cancellation, which the procedure raises where it
+reads the answer, and answers every later step the same way without
+performing it, until the procedure has ended.
+
 ## The contract: pools
 
 A pool's decisions are the core's; what waits is the adapter's:
@@ -150,6 +159,21 @@ A pool's decisions are the core's; what waits is the adapter's:
   a failed replacement.
 - `start` runs the self-test procedure, then `finishStart` records its
   verdict.
+
+## Errors and cancellation
+
+The core raises the library's errors, and what the caller's own code raises
+(row callbacks and notification handlers, which run inside `step`, and a
+re-resolver, which runs inside a procedure). The methods an adapter
+overrides (`unbind`, `deliver`) raise nothing, so that the core's
+bookkeeping around them always completes. chronos checks what an async
+procedure raises: the chronos adapter declares the library's errors, and
+`CatchableError` where the caller's code runs.
+
+When a caller stops waiting (a cancelled chronos future), the adapter tells
+the core: it calls `abandon` on a handshake on the loop or on a batch, sets
+`abandoned` on a handshake off the loop or on a pool's waiting caller, and
+answers a procedure's step with the cancellation (above).
 
 ## Writing an adapter
 
