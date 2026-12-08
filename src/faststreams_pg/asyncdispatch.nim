@@ -31,12 +31,21 @@
 ## THE ADAPTER. The core never waits (core/connection.nim, NO WAITING);
 ## this module waits for it, on the dispatcher of the calling thread:
 ## * Sockets. A connection's socket is registered with the dispatcher, and
-##   registered again in place of the old one when libpq replaces it while
-##   the connection opens. A socket has at most one read callback and one
-##   write callback armed at a time, shared by consecutive waits: a wait
-##   that gave up early (a connect timeout, `pumpNotifications`) leaves its
-##   callback in place, and the next wait shares it rather than arming a
-##   second one.
+##   taken off it (`unbind`) before libpq closes it, or as soon as the core
+##   finds that libpq has closed it or, while the connection opens, opened
+##   another in its place, which is then registered (core/connection.nim,
+##   THE ADAPTER'S HOLD ON THE SOCKET). A socket has at most one read
+##   callback and one write callback armed at a time, shared by consecutive
+##   waits: a wait that gave up early (a connect timeout,
+##   `pumpNotifications`) leaves its callback in place, and the next wait
+##   shares it rather than arming a second one. But nothing is left armed
+##   when the adapter calls the core in a way that can make libpq close the
+##   socket (`disarm`): std/selectors can take a closed descriptor off its
+##   records only while nothing is armed on it, and fails otherwise, leaving
+##   the number registered. A socket libpq opens in place of another while a
+##   connection opens can get the old one's number; the registration then
+##   stands for the new socket, since std/selectors hands a socket to the
+##   kernel's set only while a callback is armed on it.
 ## * Time. A need with a deadline is waited for with `withTimeout`, for the
 ##   milliseconds left until it; a pool's refill sleeps with `sleepAsync`,
 ##   unless a test replaced it (`sleeper`); and the refill is scheduled with
@@ -58,6 +67,8 @@
 import std/[asyncdispatch, options]
 import ./core/[types, connection, batch, procedures, rotating_target,
                selftest, pool, surface]
+when defined(faststreamsPgTestSwitches):
+  import ./private/test_switches
 
 export surface
 
@@ -88,12 +99,16 @@ type
 method unbind(b: AsyncBinding) =
   if b.registered:
     b.registered = false
+    b.pendingRead = nil
+    b.pendingWrite = nil
     try:
       unregister(b.fd)
     except CatchableError:
-      # The dispatcher holds this socket (`registered`), so taking it off
-      # does not fail; were it to, closing the connection must still go on
-      # (core/connection.nim, `unbind`).
+      # Taking the socket off does not fail: before libpq closes it, the
+      # dispatcher removes it from the kernel's set; once libpq has closed
+      # it, nothing is armed on it (`disarm`), and the dispatcher only
+      # forgets it. Were it to fail, closing the connection must still go
+      # on (core/connection.nim, `unbind`).
       discard
 
 method deliver(w: AsyncWaiter; c: PgConnection) =
@@ -110,8 +125,9 @@ proc asyncPool(p: PgPool): AsyncPool = AsyncPool(p.binding)
 # Waiting on the socket
 
 proc watch(b: AsyncBinding; fd: cint) =
-  ## Registers `fd` with the dispatcher, in place of the socket registered
-  ## before when libpq replaced it.
+  ## Registers `fd` with the dispatcher. When libpq replaced the socket
+  ## registered before, the core has normally let go of it already
+  ## (`unbind`); one still registered is taken off here.
   if b.registered and b.fd == AsyncFD(fd): return
   if b.registered:
     unregister(b.fd)
@@ -145,6 +161,31 @@ proc waitWritable(b: AsyncBinding): Future[void] =
     if not fut.finished: fut.complete()
     true)
   fut
+
+proc disarm(b: AsyncBinding) =
+  ## Takes off the socket a callback that an earlier wait left armed: a
+  ## flush whose wait ended on one of its two events leaves the other's, and
+  ## a wait that gave up early (`pumpNotifications`) leaves its own. Called
+  ## before each call into the core that can make libpq close the socket
+  ## (the server dropped the connection): std/selectors takes a closed
+  ## descriptor off its records only while nothing is armed on it, and
+  ## otherwise fails, leaving the number registered (module header,
+  ## Sockets). std/asyncdispatch cannot remove a single callback, so the
+  ## socket, still open here, is registered again, which removes them all.
+  ## A future that a callback left armed would have completed is not
+  ## completed any more: a wait that still shares one ends at its deadline.
+  if not b.registered: return
+  let armed = (b.pendingRead != nil and not b.pendingRead.finished) or
+              (b.pendingWrite != nil and not b.pendingWrite.finished)
+  when defined(faststreamsPgTestSwitches):
+    # The fault `keep_armed` (private/test_switches.nim): the callback is
+    # left armed.
+    if switchValue(socketSwitch) == "keep_armed": return
+  b.pendingRead = nil
+  b.pendingWrite = nil
+  if armed:
+    unregister(b.fd)
+    register(b.fd)
 
 proc finishedWithin(fut: FutureBase; ms: int): Future[bool] =
   ## Completes with true when `fut` finishes and with false after `ms`
@@ -256,6 +297,10 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
   ## batch uses it (core/batch.nim, BATCHES).
   c.checkUse(adapterName)
   let b = asyncBinding(c)
+  # Nothing may be armed on the socket while libpq writes the batch, or
+  # reads, which it can do then too (`disarm`); a busy connection's batch
+  # keeps what it armed, and `beginBatch` refuses this one.
+  if not c.busy: b.disarm()
   let run = c.beginBatch(items)
   var readable = false
   while true:
@@ -274,6 +319,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
       let rd = b.waitReadable()
       await w or rd
       readable = rd.finished
+    b.disarm() # the callback of the event that did not come, after `w or rd`
 
 proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam]): Future[
     PgResult] {.async.} =
@@ -337,8 +383,10 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): Future[
   ## readable.
   c.checkUse(adapterName)
   let need = c.beginNotificationWait(timeoutMs)
-  let r = asyncBinding(c).waitReadable()
+  let b = asyncBinding(c)
+  let r = b.waitReadable()
   if await withTimeout(r, millisUntil(need.deadline.get)):
+    b.disarm()
     c.consume()
     return true
   return false

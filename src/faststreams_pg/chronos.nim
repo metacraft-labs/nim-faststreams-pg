@@ -34,10 +34,14 @@
 ## THE ADAPTER. The core never waits (core/connection.nim, NO WAITING);
 ## this module waits for it on the chronos dispatcher of the calling thread:
 ## * Sockets. A connection's socket is registered with the dispatcher
-##   (`register2`) and unregistered before libpq closes it. Each wait arms a
-##   reader or a writer callback on it, or both (`addReader2`,
-##   `addWriter2`), which the wait removes when it ends, however it ends, so
-##   a wait that gave up leaves nothing armed. While a connection opens,
+##   (`register2`) and unregistered before libpq closes it, or as soon as
+##   the core finds that libpq has closed it by itself, when the server
+##   dropped the connection (core/connection.nim, THE ADAPTER'S HOLD ON THE
+##   SOCKET). Each wait arms a reader or a writer callback on it, or both
+##   (`addReader2`, `addWriter2`), which the wait removes when it ends,
+##   however it ends, so a wait that gave up leaves nothing armed, and
+##   nothing is armed while the core runs: the dispatcher can take a closed
+##   descriptor off its records only then. While a connection opens,
 ##   libpq may close its socket and open another, which can get the old
 ##   one's number (libpq says so of `PQsocket`,
 ##   https://www.postgresql.org/docs/17/libpq-connect.html#LIBPQ-PQCONNECTSTARTPARAMS);
@@ -192,9 +196,10 @@ proc attach(b: ChronosBinding; fd: cint): bool =
   true
 
 method unbind(b: ChronosBinding) =
-  ## libpq is about to close the socket. A wait still armed on it ends as
-  ## though the socket were readable, so that its caller asks the core
-  ## again, which finds the connection closed.
+  ## libpq is about to close the socket, or has closed it
+  ## (core/connection.nim, THE ADAPTER'S HOLD ON THE SOCKET). A wait still
+  ## armed on it ends as though the socket were readable, so that its caller
+  ## asks the core again, which finds the connection closed.
   let waiting = b.armed
   b.detach()
   if waiting != nil and not waiting.finished: waiting.complete(true)

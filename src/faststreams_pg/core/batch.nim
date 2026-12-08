@@ -383,7 +383,7 @@ proc advance(r: BatchRun; readable: bool): Need =
       let flushed = PQflush(conn)
       if flushed < 0: raise c.lost("sending to the server failed")
       if flushed > 0:
-        return Need(wait: waitReadWrite, fd: PQsocket(conn))
+        return c.waitOn(waitReadWrite)
       r.phase = bpResults
     of bpResults:
       # Each command's results, in order, until libpq returns NULL after
@@ -398,7 +398,7 @@ proc advance(r: BatchRun; readable: bool): Need =
         r.any = false
         r.entered = true
       if PQisBusy(conn) == 1:
-        return Need(wait: waitRead, fd: PQsocket(conn))
+        return c.waitOn(waitRead)
       let res = PQgetResult(conn)
       if res.isNil:
         if r.any: r.finishCommand()
@@ -408,7 +408,7 @@ proc advance(r: BatchRun; readable: bool): Need =
     of bpSync:
       # The batch ends with the result of its Sync.
       if PQisBusy(conn) == 1:
-        return Need(wait: waitRead, fd: PQsocket(conn))
+        return c.waitOn(waitRead)
       let res = PQgetResult(conn)
       if res.isNil: continue
       let st = PQresultStatus(res)
@@ -428,12 +428,16 @@ proc step*(r: BatchRun; readable: bool): Need =
   ## what arrived is read first. Raises `PgDriverError` (08006, the
   ## connection is then broken) when the connection fails, and whatever a
   ## row callback or a notification handler raises; the connection is no
-  ## longer busy once the batch has ended or raised.
+  ## longer busy once the batch has ended or raised. A step that finds that
+  ## libpq has closed the socket removes the adapter's hold on it before it
+  ## returns or raises (core/connection.nim, THE ADAPTER'S HOLD ON THE
+  ## SOCKET).
   var returned = false
   try:
     result = r.advance(readable)
     returned = true
   finally:
+    r.c.followSocket()
     if not returned or result.wait == waitNone: r.c.busy = false
 
 proc abandon*(r: BatchRun) =

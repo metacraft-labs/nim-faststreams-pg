@@ -98,7 +98,24 @@ Their states:
 
 When the core closes a connection, it first calls `unbind` on the adapter's
 `ConnBinding` (the adapter's hold on the socket), so the adapter can take
-the socket off its loop before libpq closes it.
+the socket off its loop before libpq closes it. libpq also closes the
+socket by itself: when the server drops the connection, and while a
+connection opens, when it moves on to another address and opens another
+socket in its place. The operating system gives the closed socket's number
+to the next descriptor the process opens, and an event loop asked to
+register a number it still holds fails an assertion, which ends the
+process. So wherever the core gives control back to the adapter or runs
+the caller's code, it checks that libpq still has the socket it last named
+to the adapter, and that the connection has not failed (`followSocket`);
+if not, it calls `unbind` there and then. From then on the connection
+names no socket: an operation that would wait on it raises `PgDriverError`
+(08006, `waitOn`) instead. An adapter keeps nothing armed on the socket
+while it calls the core, because an event loop can take a closed
+descriptor off its records only while nothing is armed on it: the chronos
+adapter removes what each wait armed when the wait ends, and the
+std/asyncdispatch adapter, which cannot remove a single callback,
+registers the socket again before such a call when a wait left one armed
+(`disarm`).
 
 ## The contract: ownership
 

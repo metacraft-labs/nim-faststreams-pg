@@ -14,9 +14,31 @@
 ## and, when time bounds the operation, the instant by which it must be
 ## resumed whatever the socket does. The adapter (asyncdispatch.nim) waits
 ## for that in its own loop's way and calls the core again. The adapter
-## also holds the socket's registration with its loop (`ConnBinding`), which
-## the core removes (`unbind`) before libpq closes the socket.
+## also holds the socket's registration with its loop (`ConnBinding`).
 ## Reference: https://www.postgresql.org/docs/17/libpq-async.html
+##
+## THE ADAPTER'S HOLD ON THE SOCKET. The core removes it (`unbind`) before
+## libpq closes the socket when the library closes a connection. libpq also
+## closes the socket by itself: when the server drops the connection (it
+## reads the end of the stream, or the connection is reset, and marks the
+## connection `CONNECTION_BAD`; `PQsocket` then reports -1, "no server
+## connection is currently open",
+## https://www.postgresql.org/docs/17/libpq-status.html#LIBPQ-PQSOCKET), and
+## while a connection opens, when it moves on to another address and opens
+## another socket in place of the first.
+## The operating system gives a closed descriptor's number to the next
+## descriptor opened anywhere in the process (socket(2), "the lowest-numbered
+## file descriptor not currently open",
+## https://man7.org/linux/man-pages/man2/socket.2.html), and an event loop
+## that is asked to register a number it still holds fails an assertion,
+## which ends the process (std/selectors and chronos's selector alike). So
+## the core checks, wherever it gives control back to the adapter or runs
+## the caller's code, that the socket it last named to the adapter is still
+## libpq's and the connection has not failed (`followSocket`); if not, it
+## calls `unbind` there and then, before any other socket can be
+## registered. Once the socket is gone, the connection names no socket
+## again: an operation that would wait on it fails with `PgDriverError`
+## (08006, `waitOn`), and the adapter never touches the old number.
 ##
 ## OPENING A CONNECTION. Even without any waiting, a handshake costs CPU
 ## time: libpq does the authentication's computation inside `PQconnectPoll`,
@@ -110,13 +132,17 @@ type
   ConnBinding* = ref object of RootObj
     ## An adapter's hold on a connection's socket: its registration with the
     ## adapter's event loop. The core calls `unbind` before libpq closes the
-    ## socket.
+    ## socket, and as soon as it finds that libpq has closed it (module
+    ## header, THE ADAPTER'S HOLD ON THE SOCKET).
     adapter*: string ## the adapter module that opened the connection, through
                        ## which alone it is used (core/ownership.nim)
 
   PgConnection* = ref object
     conn: PGconn
     binding: ConnBinding
+    socket: cint    ## the socket last named to the adapter, which its loop may
+                    ## hold; -1 for none (module header, THE ADAPTER'S HOLD ON
+                    ## THE SOCKET)
     profile*: PoolProfile
     target*: string ## its connection string, every secret masked
     prepared: OrderedTable[string, bool] ## statement names this connection prepared, oldest first
@@ -130,7 +156,8 @@ type
 
 method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
-  ## libpq closes it right after. It raises nothing, so that closing a
+  ## libpq closes it right after, or has closed it already (module header,
+  ## THE ADAPTER'S HOLD ON THE SOCKET). It raises nothing, so that closing a
   ## connection always goes on to close it.
   discard
 
@@ -142,13 +169,53 @@ proc millisUntil*(deadline: MonoTime): int =
   if ns <= 0: int(ns div 1_000_000)
   else: int((ns + 999_999) div 1_000_000)
 
+# The adapter's hold on the socket (module header)
+
+proc followSocket*(c: PgConnection) =
+  ## Calls `unbind` as soon as the socket last named to the adapter is no
+  ## longer libpq's, because libpq closed it or opened another in its place,
+  ## or the connection has failed; the connection then names no socket until
+  ## a handshake names another (module header, THE ADAPTER'S HOLD ON THE
+  ## SOCKET). The core calls it wherever it gives control back to the
+  ## adapter or runs the caller's code, after any libpq call that can close
+  ## the socket.
+  if c.socket < 0: return
+  if PQsocket(c.conn) == c.socket and PQstatus(c.conn) != CONNECTION_BAD:
+    return
+  c.socket = -1
+  when defined(faststreamsPgTestSwitches):
+    # The fault `keep_dropped` (private/test_switches.nim): the adapter
+    # keeps its hold on the socket until the connection is closed.
+    if switchValue(socketSwitch) == "keep_dropped": return
+  if c.binding != nil: c.binding.unbind()
+
+proc named(c: PgConnection; need: Need): Need =
+  ## `need`, whose socket the adapter is to wait on and may register:
+  ## recorded as the socket the adapter holds (`followSocket`).
+  c.socket = need.fd
+  need
+
 # Errors
 
 proc lost*(c: PgConnection; what: string): ref PgDriverError =
   ## The error of a connection that failed while in use: it is marked broken
-  ## and is not used again.
+  ## and is not used again. If libpq closed its socket, the adapter's hold
+  ## on it is removed first (`followSocket`).
   c.broken = true
+  c.followSocket()
   driverError(what & ": " & ($PQerrorMessage(c.conn)).strip, "08006")
+
+proc waitOn*(c: PgConnection; wait: Wait;
+             deadline = none(MonoTime)): Need =
+  ## The need to wait for `wait` on the connection's socket, the one the
+  ## adapter holds. Raises `PgDriverError` (08006; the connection is then
+  ## broken) when libpq no longer has that socket, so that the adapter never
+  ## waits on a descriptor whose number may already be another socket's
+  ## (module header, THE ADAPTER'S HOLD ON THE SOCKET).
+  c.followSocket()
+  if c.socket < 0:
+    raise c.lost("the connection to the server is lost")
+  Need(wait: wait, fd: c.socket, deadline: deadline)
 
 proc openError*(c: PgConnection; msg: string): ref PgDriverError =
   ## The error of a connection that could not be opened, naming its target
@@ -172,6 +239,7 @@ proc newConnection*(conninfo: string; profile: PoolProfile;
                       "it can quote the string, the password included)",
                       "08001")
   PgConnection(profile: profile, target: shown.get, binding: binding,
+               socket: -1,
                preparedLimit: (if profile ==
                    session: SessionStatementCache else: high(int)),
                owner: currentOwner())
@@ -214,6 +282,7 @@ proc closeConnection*(c: PgConnection) =
   ## connection. Does nothing when it is closed already.
   if c.conn.isNil: return
   if c.binding != nil: c.binding.unbind()
+  c.socket = -1
   PQfinish(c.conn)
   c.conn = PGconn(nil)
   c.broken = true
@@ -378,20 +447,23 @@ proc fail(o: OnLoopOpen; msg: string): ref PgDriverError =
 
 proc advance(o: OnLoopOpen): Need =
   ## Follows libpq's polling status until the handshake waits on its socket
-  ## or has finished.
+  ## or has finished. A `PQconnectPoll` may have closed the socket named
+  ## before and opened another, which the adapter is then named instead,
+  ## having let go of the old one (`followSocket`).
   while true:
+    o.c.followSocket()
     case o.status
     of PGRES_POLLING_OK:
       let problem = o.c.enterPipelineMode()
       if problem.len > 0: raise o.fail(problem)
-      return Need(wait: waitNone, fd: PQsocket(o.c.conn))
+      return o.c.named(Need(wait: waitNone, fd: PQsocket(o.c.conn)))
     of PGRES_POLLING_FAILED:
       raise o.fail(($PQerrorMessage(o.c.conn)).strip)
     of PGRES_POLLING_READING, PGRES_POLLING_WRITING:
       let fd = PQsocket(o.c.conn)
       if fd < 0: raise o.fail("no socket")
       let wait = if o.status == PGRES_POLLING_READING: waitRead else: waitWrite
-      return Need(wait: wait, fd: fd, deadline: some(o.deadline))
+      return o.c.named(Need(wait: wait, fd: fd, deadline: some(o.deadline)))
     of PGRES_POLLING_ACTIVE:
       discard
     o.status = PQconnectPoll(o.c.conn)
@@ -596,7 +668,8 @@ proc adopt*(o: OffLoopOpen): cint =
     let msg = ($PQerrorMessage(c.conn)).strip
     c.closeConnection()
     raise c.openError("cannot switch to non-blocking pipeline mode: " & msg)
-  PQsocket(c.conn)
+  c.socket = PQsocket(c.conn)
+  c.socket
 
 # LISTEN/NOTIFY (module header)
 
@@ -610,6 +683,11 @@ proc dispatchNotifications*(c: PgConnection) =
     let payload = $n.extra
     let pid = int(n.be_pid)
     PQfreemem(n)
+    # `PQnotifies` parses what libpq has read, and libpq closes the socket
+    # when that breaks the protocol: the adapter lets go of it before a
+    # handler, the caller's code, runs (module header, THE ADAPTER'S HOLD ON
+    # THE SOCKET).
+    c.followSocket()
     for h in c.subscribers.getOrDefault(channel):
       h(channel, payload, pid)
 
@@ -644,8 +722,13 @@ proc beginNotificationWait*(c: PgConnection; timeoutMs: int): Need =
   ## notifications collected so far to their handlers, and returns the wait
   ## for the socket to become readable. Once it does, `consume` reads what
   ## arrived; when the deadline passes first, there is nothing to do.
+  ## Raises `PgDriverError`: 08003 when the connection is closed or broken,
+  ## 55000 when another operation is using it, 08006 when libpq has closed
+  ## its socket (`waitOn`).
+  if c.conn.isNil or c.broken:
+    raise driverError("the connection is closed", "08003")
   if c.busy:
     raise driverError("the connection is in use by another operation", "55000")
   c.dispatchNotifications()
-  Need(wait: waitRead, fd: PQsocket(c.conn), deadline: some(getMonoTime() +
-      initDuration(milliseconds = timeoutMs)))
+  c.waitOn(waitRead, some(getMonoTime() + initDuration(
+      milliseconds = timeoutMs)))

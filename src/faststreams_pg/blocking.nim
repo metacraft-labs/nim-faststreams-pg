@@ -35,7 +35,9 @@
 ##   on the socket that need names, which it takes from every need, since
 ##   libpq can replace the socket while a connection opens. Nothing is
 ##   registered anywhere, so nothing needs undoing when libpq closes a
-##   socket.
+##   socket; and a need never names a socket libpq has closed, whose number
+##   may already be another descriptor's: an operation that would wait on it
+##   fails instead (core/connection.nim, THE ADAPTER'S HOLD ON THE SOCKET).
 ## * Time. A need with a deadline is waited for no longer than the
 ##   milliseconds left until it on the monotonic clock (`millisUntil`),
 ##   counted again whenever poll(2) returns early, a signal that interrupts it

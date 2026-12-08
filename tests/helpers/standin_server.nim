@@ -17,12 +17,21 @@
 ##   https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-START-UP),
 ##   so that libpq's handshake succeeds, and is kept open until the server
 ##   stops. Nothing after the handshake is simulated.
+## - `stalling`: answers every connection's startup message as `refusing`
+##   answers its chosen one, and then never reads from it again, so that a
+##   client that writes more than the sockets' buffers hold waits to write
+##   for as long as the test needs; its receive buffer is set small
+##   (`receiveBuffer`). `hangUp` then shuts the server's side of
+##   each such connection for writing: the client reads the end of the
+##   stream, as from a server that dropped the connection, while its own
+##   writes still find no room. Nothing after the handshake is simulated.
 ##
 ## Clients must connect without TLS and GSS encryption (`sslmode=disable
 ## gssencmode=disable`), so that each attempt is one TCP connection that
 ## begins with a startup message. `accepts` counts the connections
 ## accepted, and `peerClosed` those of them the client closed while the
-## server still held them open.
+## server still held them open (not counted for `stalling`, which never
+## reads).
 ##
 ## Stand-ins: this module is one; each test that uses it says why in its
 ## header comment.
@@ -33,11 +42,13 @@ type
   StandInMode* = enum
     silent
     refusing
+    stalling
 
   Shared = object
     accepts: Atomic[int]
     peerClosed: Atomic[int]
     stop: Atomic[bool]
+    hangUp: Atomic[bool] ## `stalling`: shut the stalled connections for writing
 
   ServeArgs = object
     listener: SocketHandle
@@ -47,7 +58,9 @@ type
     shared: ptr Shared
 
   StandInServer* = ref object
-    port*: int ## the loopback port it listens on
+    port*: int          ## the loopback port it listens on
+    receiveBuffer*: int ## `stalling`: the receive buffer of each connection
+                        ## (SO_RCVBUF), set small; 0 for the other modes
     listener: Socket
     shared: ptr Shared
     thread: Thread[ServeArgs]
@@ -88,9 +101,14 @@ proc trustHandshake(fd: SocketHandle) =
 
 proc serve(a: ServeArgs) {.thread.} =
   var held: seq[(SocketHandle, MonoTime)] # open connections, and when to close each
+  var stalled: seq[SocketHandle] # `stalling`: connections never read again
+  var hungUp = false # `stalling`: they have been shut for writing
   var pfds: seq[TPollfd]
   var buffer: array[512, char]
   while not a.shared.stop.load:
+    if not hungUp and a.shared.hangUp.load:
+      hungUp = true
+      for c in stalled: discard posix.shutdown(c, SHUT_WR)
     # The listener first, then each connection held open, whose client may
     # close it or send more (a startup message, which is read and ignored).
     pfds.setLen(0)
@@ -126,13 +144,24 @@ proc serve(a: ServeArgs) {.thread.} =
         held.add (c, now + initDuration(days = 1))
       else:
         discard posix.close(cint(c))
+    of stalling:
+      trustHandshake(c)
+      stalled.add c
   for (c, _) in held: discard posix.close(cint(c))
+  for c in stalled: discard posix.close(cint(c))
 
 proc startStandIn*(mode: StandInMode; holdMs = 3000;
                    trustOn = 0): StandInServer =
   ## Starts a stand-in server on a loopback port of its own (module header).
   result = StandInServer(listener: newSocket())
   result.listener.setSockOpt(OptReuseAddr, true)
+  if mode == stalling:
+    # A small receive buffer, set before `listen` so that each accepted
+    # connection inherits it, keeps what a stalled connection takes in
+    # small; the kernel reports the size it actually reserved.
+    let fd = result.listener.getFd
+    setSockOptInt(fd, SOL_SOCKET, SO_RCVBUF, 4096)
+    result.receiveBuffer = getSockOptInt(fd, SOL_SOCKET, SO_RCVBUF)
   result.listener.bindAddr(Port(0), "127.0.0.1")
   result.listener.listen()
   result.port = int(result.listener.getLocalAddr()[1])
@@ -148,6 +177,11 @@ proc accepts*(s: StandInServer): int =
 proc peerClosed*(s: StandInServer): int =
   ## The connections it held open that their client closed.
   s.shared.peerClosed.load
+
+proc hangUp*(s: StandInServer) =
+  ## `stalling`: shuts the server's side of each stalled connection for
+  ## writing, still without reading it (module header).
+  s.shared.hangUp.store(true)
 
 proc target*(s: StandInServer): string =
   ## A connection string for it: an address, so a client opens on its loop

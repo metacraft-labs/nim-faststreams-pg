@@ -86,6 +86,12 @@
 ##   (core/connection.nim). Every libpq the library supports is
 ##   thread-safe, so no other way shows what the library does with one that
 ##   is not.
+## - `FASTSTREAMS_PG_TEST_SOCKET` injects faults into how the adapters let go
+##   of a socket libpq closed by itself: `keep_dropped` leaves the adapter's
+##   registration of it in place until the connection is closed
+##   (core/connection.nim, `followSocket`); and `keep_armed` lets the
+##   std/asyncdispatch adapter call the core with a callback still armed
+##   on the socket (asyncdispatch.nim, `disarm`).
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"
@@ -101,6 +107,7 @@ const
   chronosSwitch* = "FASTSTREAMS_PG_TEST_CHRONOS"
   selectionSwitch* = "FASTSTREAMS_PG_TEST_SELECTION"
   poolSwitch* = "FASTSTREAMS_PG_TEST_POOL"
+  socketSwitch* = "FASTSTREAMS_PG_TEST_SOCKET"
 
 when defined(faststreamsPgTestSwitches):
   import std/os
