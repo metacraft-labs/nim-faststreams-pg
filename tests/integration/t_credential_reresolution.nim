@@ -44,14 +44,29 @@
 ##    string, as one that "could not be parsed", when the pool starts, when
 ##    an on-demand pool opens a connection for `acquire`, and when a warm
 ##    pool's refill opens a replacement and writes its line about the
-##    failure to standard error.
+##    failure to standard error;
+## 8. pools that require verified TLS and whose configured string the policy
+##    refuses: one over TCP without TLS, holding the role's password, and one
+##    libpq cannot parse (a password with an unquoted space in it). Each
+##    fails its self-test when it starts: `start` raises `PoolSelfTestError`
+##    with the policy's reason, the pool records that reason, and every
+##    `acquire` after it is refused (`PoolRefused`) with it, before anything
+##    is sent: the pool opens no connection;
+## 9. the same for a pool that requires verified TLS, whose configured string
+##    the policy accepts but whose credential the server refuses, and whose
+##    `reresolve` answers case 8's string without TLS: the policy refuses the
+##    re-resolved string, so the pool retries nothing and adopts nothing,
+##    and it refuses every `acquire` with the policy's reason.
 ## And through PgBouncer, with a `txPrepared` pool: case 1 and the bound of
 ## case 3, PgBouncer's own refusal being what the pool recognizes.
 ##
 ## THE LEAK CHECK: the cases run in a child process of this test, whose whole
 ## output (standard output and error: the library's errors, and every
 ## refusal written out in full, case 7's from `start`, `acquire` and the
-## refill included) must hold none of the passwords the run used.
+## refill, and cases 8's and 9's from `start` and from every `acquire`,
+## included) must hold none of the passwords the run used. Cases 8 and 9
+## also check, each for itself, that no password of the run is in `start`'s
+## error, in the reason the pool records or in any refusal of `acquire`.
 ##
 ## Vacuity guard: before each read, the server refuses the credential the
 ## pool holds, so the read needed the rotated one; and the pool's idle
@@ -60,10 +75,15 @@
 ## library's classifier: it says "SASL authentication failed" and not
 ## "password authentication failed", so only the classifier's SCRAM branch
 ## can recognize it. The leak check holds the run's passwords and the full
-## messages of its refusals: case 7's refusal from each of its three paths
-## is in the child's output. In case 7 the configured string passes the
-## policy and the server refuses its credential, so each refusal is that of
-## the re-resolved string, which libpq cannot parse.
+## messages of its refusals: case 7's refusal from each of its three paths,
+## and every refusal of cases 8 and 9, are in the child's output. In case 7
+## the configured string passes the policy and the server refuses its
+## credential, so each refusal is that of the re-resolved string, which
+## libpq cannot parse. In case 8 a pool of the string without TLS starts and
+## reads when it is not under the policy, so it is the policy that refuses
+## it. In case 9 the policy accepts the configured string and the server
+## refuses its credential, so the self-test asks `reresolve`, and the
+## re-resolved string connects when it is not under the policy.
 ##
 ## Falsifying mutations, each run in a child process
 ## (src/faststreams_pg/private/test_switches.nim,
@@ -78,10 +98,16 @@
 ## recognized) fails case 1 through PgBouncer while every case against
 ## PostgreSQL still passes, which shows that only the PgBouncer cases guard
 ## that branch; `echo_candidate` (the retried connection string written to
-## stderr) fails the leak check. And the fault `libpq_message` of
-## `FASTSTREAMS_PG_TEST_VERIFIED_TLS` (the policy's refusal of a string
-## libpq cannot parse quotes libpq's message) fails the leak check, while
-## case 7 still passes: the string is still refused.
+## stderr) fails the leak check. And two faults of
+## `FASTSTREAMS_PG_TEST_VERIFIED_TLS`: `libpq_message` (the policy's refusal
+## of a string libpq cannot parse quotes libpq's message) fails the leak
+## check, and case 8, whose string libpq cannot parse then has a word of its
+## password in the pool's reason, while case 7 and case 9 still pass: the
+## strings are still refused. `selftest_uncaught` (the policy's refusal
+## escapes the self-test: `start` raises `VerifiedTlsError`, the pool
+## records no refusal, and `acquire` says only that the pool was not
+## started) fails cases 8 and 9, while their vacuity guards and case 7's
+## `start`, which checks only the refusal's message, still pass.
 ##
 ## Stand-ins: none. The servers are a real PostgreSQL and a real PgBouncer;
 ## the "unreachable server" is a port nothing listens on.
@@ -97,8 +123,8 @@ const
   role = "app_user"      ## authenticated by PostgreSQL
   poolRole = "pool_user" ## authenticated by PgBouncer
   majors = [16, 17]
-  passwordsPerMajor = 15
-  testsPerMajor = 28     ## the tests `cases` runs for one server
+  passwordsPerMajor = 17
+  testsPerMajor = 34     ## the tests `cases` runs for one server
   bouncerRefusal = "SASL authentication failed"
   serverRefusal = "password authentication failed"
 
@@ -125,6 +151,12 @@ const
   unparsableInRefill = "and when a warm pool's refill opens a replacement"
   refusedUnparsable = "refused before connecting: the connection string could not be parsed"
     ## how the policy's refusal of a string libpq cannot parse begins
+  policyRefusesTargets = "vacuity: the verified-TLS policy refuses case 8's strings, and a pool of the one without TLS starts and reads when it is not under the policy"
+  refusedTargetsAtStart = "pools whose configured string the verified-TLS policy refuses fail their self-test at start, with the policy's reason and no password"
+  refusedTargetsAtAcquire = "and refuse every acquire with that reason, opening no connection"
+  policyRefusesCandidate = "vacuity: the server refuses case 9's configured credential, and the policy refuses the re-resolved string, which connects when it is not under the policy"
+  refusedCandidateAtStart = "a pool whose re-resolved string the verified-TLS policy refuses fails its self-test at start, with the policy's reason and no password"
+  refusedCandidateAtAcquire = "and refuses every acquire with that reason, opening no connection and adopting nothing"
   viaBouncer = "through PgBouncer: "
   bouncerRefuses = "set-up: PgBouncer refuses a wrong password with its own SCRAM refusal"
   bouncerSetUp = "the txPrepared pool starts and reads before any rotation"
@@ -232,6 +264,43 @@ proc acquireFailure(p: PgPool; label: string): Future[string] {.async.} =
   except CatchableError as e:
     echo label, "acquire failed: ", e.msg
     return e.msg
+
+proc secretsIn(text: string; secrets: openArray[string]): int =
+  ## How many of `secrets` appear in `text`. A check of the count, rather
+  ## than of each secret, cannot write a secret out when it fails.
+  for s in secrets:
+    if s in text: inc result
+
+proc policyReason(conninfo: string): string =
+  ## What the verified-TLS policy's refusal of `conninfo` says
+  ## (`requireVerifiedTls`).
+  "refused before connecting: " & verifiedTlsProblem(conninfo)
+
+proc policyPool(name, target: string; reresolve: Reresolver = nil): PgPool =
+  ## An on-demand pool of `target` that requires verified TLS (cases 8 and
+  ## 9).
+  result = newPgPool(name, target, session, maxSize = 2, reresolve = reresolve)
+  result.rotation.requireVerifiedTls = true
+
+proc raisedByStart(p: PgPool; label: string): ref CatchableError =
+  ## What `start` raises, written out in full after `label`, as the leak
+  ## check reads it; nil when the pool started.
+  try:
+    waitFor p.start()
+  except CatchableError as e:
+    echo label, "start failed (", e.name, "): ", e.msg
+    return e
+
+proc raisedByAcquire(p: PgPool; label: string): Future[
+    ref CatchableError] {.async.} =
+  ## What `acquire` raises, written out in full after `label`; nil when it
+  ## returned a connection, which goes back to the pool at once.
+  try:
+    let c = await p.acquire()
+    p.release(c)
+  except CatchableError as e:
+    echo label, "acquire refused (", e.name, "): ", e.msg
+    return e
 
 proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
   ## Every case of the module header against cluster `c`, directly and
@@ -389,6 +458,87 @@ proc cases(h: Harness; c: PgCluster; pw: seq[string]) =
       check refilling.rotation.retries == 0
     refilling.close()
 
+    # 8. Pools whose configured string the verified-TLS policy refuses: one
+    # over TCP without TLS, holding the role's password, and one libpq cannot
+    # parse, whose password has an unquoted space in it.
+    let plainText = delivery.conninfo(pw[6])
+    let refusedTargets = [
+      policyPool("refused-plain-text-" & $c.major, plainText),
+      policyPool("refused-unparsable-" & $c.major,
+                 tlsPrefix & " password=" & pw[15] & " " & pw[16])]
+    test pm & policyRefusesTargets:
+      check "this one has sslmode=disable" in verifiedTlsProblem(plainText)
+      check "could not be parsed" in verifiedTlsProblem(
+          refusedTargets[1].rotation.target)
+      let notUnderPolicy = newPgPool("plain-text-" & $c.major, plainText,
+                                     session, maxSize = 1)
+      waitFor notUnderPolicy.start()
+      check waitFor notUnderPolicy.readOnce(role)
+      notUnderPolicy.close()
+    let targetsAtStart = refusedTargets.mapIt(it.raisedByStart(pm & "case 8: "))
+    test pm & refusedTargetsAtStart:
+      for i, p in refusedTargets:
+        let reason = policyReason(p.rotation.target)
+        let e = targetsAtStart[i]
+        check e != nil and e of PoolSelfTestError
+        check e != nil and reason in e.msg
+        check e != nil and secretsIn(e.msg, pw) == 0
+        check reason in p.refused
+        check secretsIn(p.refused, pw) == 0
+    test pm & refusedTargetsAtAcquire:
+      for p in refusedTargets:
+        let reason = policyReason(p.rotation.target)
+        for attempt in 1 .. 3:
+          let e = waitFor p.raisedByAcquire(pm & "case 8: ")
+          check e != nil and e of PoolRefused
+          check e != nil and reason in e.msg
+          check e != nil and secretsIn(e.msg, pw) == 0
+        check p.opened == 0 and p.open == 0 and p.maxHandshaking == 0
+    for p in refusedTargets: p.close()
+
+    # 9. A pool whose configured string the policy accepts, whose credential
+    # the server refuses, and whose `reresolve` answers case 8's string
+    # without TLS, which the policy refuses.
+    let configured9 = Delivery(password: pw[7], prefix: tlsPrefix).conninfo(pw[7])
+    let plain = Delivery(password: pw[6], prefix: delivery.prefix)
+    let afterReresolution = policyPool("refused-after-reresolution-" &
+        $c.major, configured9, plain.resolver)
+    test pm & policyRefusesCandidate:
+      check verifiedTlsProblem(configured9) == ""
+      check waitFor waitRefused(configured9)
+      let candidate = resolver(plain)(configured9)
+      # Compared outside `check`, which would write both strings out.
+      let sameAsCase8 = candidate == plainText
+      check sameAsCase8
+      check "this one has sslmode=disable" in verifiedTlsProblem(candidate)
+      let conn = waitFor connectPg(candidate, session)
+      check conn.isOpen
+      conn.close()
+    let candidateAtStart = afterReresolution.raisedByStart(pm & "case 9: ")
+    test pm & refusedCandidateAtStart:
+      let reason = policyReason(plainText)
+      let e = candidateAtStart
+      check e != nil and e of PoolSelfTestError
+      check e != nil and reason in e.msg
+      check e != nil and secretsIn(e.msg, pw) == 0
+      check reason in afterReresolution.refused
+      check secretsIn(afterReresolution.refused, pw) == 0
+      check afterReresolution.rotation.retries == 0
+    test pm & refusedCandidateAtAcquire:
+      let reason = policyReason(plainText)
+      for attempt in 1 .. 3:
+        let e = waitFor afterReresolution.raisedByAcquire(pm & "case 9: ")
+        check e != nil and e of PoolRefused
+        check e != nil and reason in e.msg
+        check e != nil and secretsIn(e.msg, pw) == 0
+      check afterReresolution.opened == 0 and afterReresolution.open == 0 and
+        afterReresolution.maxHandshaking == 0
+      check afterReresolution.rotation.retries == 0 and
+        afterReresolution.rotation.adopted == 0
+      let unchanged = afterReresolution.rotation.target == configured9
+      check unchanged
+    afterReresolution.close()
+
     # Through PgBouncer, which checks the password itself (module header).
     let bouncer = h.bouncer("scram")
     bouncer.setAuthUsers([(poolRole, pw[8])])
@@ -484,7 +634,10 @@ else:
     let direct = @[pm & case1, pm & retained, pm & case2, pm & bound,
                    pm & trigger, pm & lateStart, pm & policyAgain,
                    pm & unparsableAtStart, pm & unparsableAtAcquire,
-                   pm & unparsableInRefill]
+                   pm & unparsableInRefill, pm & policyRefusesTargets,
+                   pm & refusedTargetsAtStart, pm & refusedTargetsAtAcquire,
+                   pm & policyRefusesCandidate, pm & refusedCandidateAtStart,
+                   pm & refusedCandidateAtAcquire]
     @[Fault(name: "no_retry", mustFail: @[pm & case1, pm & viaBouncer & case1],
             mustPass: @[pm & setUp], vacuity: pm & rotated),
       Fault(name: "stale", mustFail: @[pm & case1, pm & viaBouncer & case1],
@@ -521,6 +674,23 @@ else:
               found = true
           checkpoint prefix
           check found
+    test "vacuity: the leak check has the refusals of cases 8 and 9 from start and from every acquire":
+      for major in majors:
+        let pm = "PostgreSQL " & $major & ": "
+        # Case 8 has two pools and case 9 one; each tries `acquire` three
+        # times.
+        for (label, starts, acquires) in [(pm & "case 8: ", 2, 6),
+                                          (pm & "case 9: ", 1, 3)]:
+          var startLines, acquireLines = 0
+          for line in run.output.splitLines:
+            if "refused before connecting: " notin line: continue
+            if line.startsWith(label & "start failed (PoolSelfTestError): "):
+              inc startLines
+            if line.startsWith(label & "acquire refused (PoolRefused): "):
+              inc acquireLines
+          checkpoint label
+          check startLines == starts
+          check acquireLines == acquires
     test "THE LEAK CHECK: no password in the run's output or its results":
       check leaks(run) == 0
 
@@ -567,8 +737,34 @@ else:
     for major in majors:
       let pm = "PostgreSQL " & $major & ": "
       for name in [heldRefusedTls, unparsableAtStart, unparsableAtAcquire,
-                   unparsableInRefill]:
+                   unparsableInRefill, policyRefusesTargets,
+                   policyRefusesCandidate, refusedCandidateAtStart,
+                   refusedCandidateAtAcquire]:
         test "still passes under libpq_message: " & pm & name:
           check run.results.getOrDefault(pm & name, false)
+      # Case 8's string libpq cannot parse: the pool's reason then quotes a
+      # word of its password.
+      for name in [refusedTargetsAtStart, refusedTargetsAtAcquire]:
+        test "killed by libpq_message: " & pm & name:
+          check run.killed(pm & name)
     test "killed by the leak check under libpq_message":
       check leaks(run) > 0
+
+  suite "test_credential_reresolution_retries_once: falsifying mutation selftest_uncaught":
+    let run = runChild({passwordsVar: passwords.join(","),
+                        verifiedTlsSwitch: "selftest_uncaught"})
+    test "the run with FASTSTREAMS_PG_TEST_VERIFIED_TLS=selftest_uncaught reported its tests":
+      checkpoint run.report
+      check run.results.len == majors.len * testsPerMajor
+    for major in majors:
+      let pm = "PostgreSQL " & $major & ": "
+      # Case 7's start checks only the refusal's message, which the escaped
+      # `VerifiedTlsError` carries too.
+      for name in [policyRefusesTargets, policyRefusesCandidate,
+                   unparsableAtStart]:
+        test "still passes under selftest_uncaught: " & pm & name:
+          check run.results.getOrDefault(pm & name, false)
+      for name in [refusedTargetsAtStart, refusedTargetsAtAcquire,
+                   refusedCandidateAtStart, refusedCandidateAtAcquire]:
+        test "killed by selftest_uncaught: " & pm & name:
+          check run.killed(pm & name)

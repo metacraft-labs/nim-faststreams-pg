@@ -57,7 +57,8 @@
 ## leave that message out for the same reason (private/conninfo.nim). The
 ## string may be a credential the pool re-resolved (rotating_target.nim),
 ## and the refusal may reach a log: a warm pool's refill writes it to
-## standard error.
+## standard error, and a pool whose self-test it fails repeats it in every
+## refusal of `acquire` (pool.nim).
 ##
 ## TEST BUILDS (private/test_switches.nim) read
 ## `FASTSTREAMS_PG_TEST_VERIFIED_TLS`, the faults
@@ -65,7 +66,9 @@
 ## `ignore_env` judges the string without the environment, and
 ## `libpq_message` adds libpq's message to the refusal of a string it cannot
 ## parse, which tests/integration/t_credential_reresolution.nim must catch
-## too.
+## too. pool.nim reads `selftest_uncaught` (the refusal escapes a pool's
+## self-test), which tests/integration/t_credential_reresolution.nim must
+## catch.
 
 import std/[os, strutils]
 import ./private/libpq

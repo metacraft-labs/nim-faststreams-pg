@@ -23,6 +23,13 @@
 ## * `session`: a named statement runs in two transactions while a second
 ##   client keeps a transaction open, and both must use the same server
 ##   connection, which a transaction pool would not keep.
+## The check opens its connections the way the pool does, through the pool's
+## rotating target (rotating_target.nim), so a connection it cannot make
+## fails it: a server that cannot be reached or refuses the credential, and
+## also a connection string the verified-TLS policy refuses before anything
+## is sent (verified_tls.nim), whether it is the pool's target or the one a
+## credential re-resolution answered. The pool then refuses every `acquire`
+## with the policy's reason, which quotes none of the string's secrets.
 ##
 ## A connection that failed, or that comes back still inside a transaction,
 ## is closed instead of being reused: with transaction pooling, one caller's
@@ -73,7 +80,7 @@
 ## has been), and `refillFailures` (replacements that failed in a row).
 
 import std/[asyncdispatch, deques, random, sysrand]
-import ./driver, ./rotating_target
+import ./driver, ./rotating_target, ./verified_tls
 import ./private/libpq
 when defined(faststreamsPgTestSwitches):
   import ./private/test_switches
@@ -209,13 +216,28 @@ proc holdServer(rt: RotatingTarget; profile: PoolProfile): Future[(
           "holding a server connection failed: " & o.message)
   return (h, outs[1].result.rows[0].values[0].get)
 
+proc refusedByPolicy(e: ref VerifiedTlsError): string =
+  ## The self-test's reason when the verified-TLS policy refused one of its
+  ## connection strings before anything was sent: the target, or the one a
+  ## credential re-resolution answered (rotating_target.nim). The policy's
+  ## message quotes none of the string's secrets (verified_tls.nim), which
+  ## matters here because a pool repeats the reason in every refusal of
+  ## `acquire`.
+  when defined(faststreamsPgTestSwitches):
+    # The fault `selftest_uncaught`: the refusal escapes the self-test, and
+    # `start` with it, so the pool records no refusal.
+    if switchValue(verifiedTlsSwitch) == "selftest_uncaught": raise e
+  "cannot connect: " & e.msg
+
 proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
                maxHolders = 4): Future[string] {.async.} =
   ## Runs the profile's self-test (module header) and returns "" when it
   ## passes, or the reason it failed. It opens its connections through `rt`
   ## like the pool does, so a process that starts in the middle of a
   ## credential rotation, while its configuration still names the old
-  ## password, already follows the new one here (rotating_target.nim).
+  ## password, already follows the new one here (rotating_target.nim); and a
+  ## connection string the verified-TLS policy refuses fails it, with the
+  ## policy's reason, rather than escaping it as `VerifiedTlsError`.
   let probe = statement("SELECT pg_backend_pid()::text AS pool_self_test")
   var a: PgConnection
   try:
@@ -229,6 +251,8 @@ proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
         else: await rt.connect(profile)
   except PgDriverError as e:
     return "cannot connect: " & e.msg
+  except VerifiedTlsError as e:
+    return refusedByPolicy(e)
   var holders: seq[PgConnection] = @[]
   var reason = ""
   try:
@@ -265,6 +289,10 @@ proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
     reason = e.msg
   except PgDriverError as e:
     reason = e.sqlState & " " & e.msg
+  except VerifiedTlsError as e:
+    # A holder's connection, which a re-resolution in the middle of the
+    # self-test can point at a string the policy refuses.
+    reason = refusedByPolicy(e)
   finally:
     a.close()
     for h in holders: h.close()
@@ -353,11 +381,13 @@ proc withhold*(p: PgPool; reason: string) =
   p.refused = reason
 
 proc start*(p: PgPool) {.async.} =
-  ## Runs the self-test. If it fails, the pool refuses to serve and `start`
-  ## raises; a later `start` that passes makes it serve again. A warm pool
-  ## then fills up to its size in the background (module header). A
-  ## withheld pool is left alone: no self-test, no connection, and it keeps
-  ## refusing.
+  ## Runs the self-test. If it fails, for any reason the self-test reports,
+  ## the verified-TLS policy's refusal of a connection string included, the
+  ## pool refuses every `acquire` with the reason (`PoolRefused`), and
+  ## `start` raises `PoolSelfTestError` carrying it; a later `start` that
+  ## passes makes it serve again. A warm pool then fills up to its size in
+  ## the background (module header). A withheld pool is left alone: no
+  ## self-test, no connection, and it keeps refusing.
   if p.withheld: return
   let reason = await selfTest(p.rt, p.profile)
   p.started = true

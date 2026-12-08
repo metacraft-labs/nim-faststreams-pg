@@ -26,7 +26,9 @@ command-line tools beside them.
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not
-  verify the server's certificate and name.
+  verify the server's certificate and name. A pool whose connection string
+  it refuses when the pool starts fails its self-test, and refuses every
+  `acquire` with the policy's reason.
 
 ## What it is being built to provide
 
