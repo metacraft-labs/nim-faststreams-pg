@@ -478,12 +478,15 @@ proc acquire*(p: PgPool): Future[PgConnection] {.async.} =
   of acquireWait:
     let w = AsyncWaiter(fut: newFuture[PgConnection]("pool.acquire"))
     p.wait(w)
-    if not await withTimeout(w.fut, millisUntil(d.deadline)):
-      # The waiter stays queued; handing out and releasing pass over it.
-      w.abandoned = true
-      w.fut.fail(newException(PoolTimeout, p.timeoutMessage))
-      raise newException(PoolTimeout, p.timeoutMessage)
-    return w.fut.read
+    discard await withTimeout(w.fut, millisUntil(d.deadline))
+    # The core decides how the wait ended (core/pool.nim, `endWait`): a
+    # connection handed over before now is the caller's, even when the
+    # timeout fired in the same turn of the loop. The waiter stays queued;
+    # handing out and releasing pass over it.
+    let handed = p.endWait(w)
+    if handed != nil: return handed
+    if w.fut.failed: raise w.fut.error # the replacement opened for it failed
+    raise newException(PoolTimeout, p.timeoutMessage)
 
 proc reopen(p: PgPool; w: AsyncWaiter) {.async.}
 
@@ -501,10 +504,11 @@ proc release*(p: PgPool; c: PgConnection) =
 proc reopen(p: PgPool; w: AsyncWaiter) {.async.} =
   ## Opens a new connection for a caller waiting in `acquire`, in place of
   ## one the pool closed on its release.
+  var fresh: PgConnection
   try:
-    let fresh = await p.handshake()
-    if not w.abandoned: w.fut.complete(fresh)
-    else: p.release(fresh)
+    fresh = await p.handshake()
   except CatchableError as e:
     p.openFailed()
     if not w.abandoned: w.fut.fail(e)
+    return
+  if not p.handTo(w, fresh): p.release(fresh) # the caller's wait has ended

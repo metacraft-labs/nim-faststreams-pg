@@ -154,8 +154,13 @@ A pool's decisions are the core's; what waits is the adapter's:
   how to serve the caller: an idle connection, a new one to open (already
   counted, with `openFailed` when it cannot be opened), or a wait until the
   decision's `deadline`. A waiting caller is a `PoolWaiter` the adapter
-  queues (`wait`) and marks `abandoned` when it stops waiting; the core hands
-  it a connection with `deliver`.
+  queues (`wait`). The core hands it a connection (`handTo`), which wakes it
+  through the adapter's `deliver`; and when the adapter ends the wait,
+  whatever woke it (a hand-over, its timeout, its caller's cancellation),
+  `endWait` returns the connection handed over, which the caller then
+  holds, or nil, and no connection reaches the caller afterwards. A
+  hand-over and a timeout in the same turn of the loop thus decide one
+  outcome.
 - `beginRelease` closes the connection when it cannot be reused, hands a
   reusable one out or keeps it, and says whether to schedule the refill or
   to open a connection for a waiting caller.
@@ -179,7 +184,8 @@ procedure raises: the chronos adapter declares the library's errors, and
 
 When a caller stops waiting (a cancelled chronos future), the adapter tells
 the core: it calls `abandon` on a handshake on the loop or on a batch, sets
-`abandoned` on a handshake off the loop or on a pool's waiting caller, and
+`abandoned` on a handshake off the loop, ends a pool's waiting caller's
+wait (`endWait`, and gives back a connection handed over meanwhile), and
 answers a procedure's step with the cancellation (above).
 
 ## Writing an adapter

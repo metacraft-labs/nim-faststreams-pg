@@ -66,6 +66,8 @@
 import std/[deques, monotimes, random, sysrand, times]
 import ../private/libpq
 import ./[types, connection, ownership, procedures, rotating_target]
+when defined(faststreamsPgTestSwitches):
+  import ../private/test_switches
 
 type
   PoolBinding* = ref object of RootObj
@@ -74,8 +76,13 @@ type
                      ## alone it is used (core/ownership.nim)
 
   PoolWaiter* = ref object of RootObj
-    ## A caller waiting in `acquire`, as the adapter represents it.
+    ## A caller waiting in `acquire`, as the adapter represents it. How its
+    ## wait ends is decided here, once (`endWait`): a connection handed to
+    ## it (`handTo`) before its adapter ends the wait is the caller's, even
+    ## when its timeout fired in the same turn of the loop, and a caller
+    ## whose wait has ended is handed nothing more.
     abandoned*: bool ## the caller stopped waiting; no connection goes to it
+    handed: PgConnection ## handed over and not yet taken (`endWait`)
 
   Jitter* = proc (): float {.closure, gcsafe.}
     ## Replaces the random source of a warm pool's refill: each call returns
@@ -227,14 +234,35 @@ proc close*(p: PgPool) =
   p.open -= p.idle.len
   p.idle.setLen(0)
 
+proc handTo*(p: PgPool; w: PoolWaiter; c: PgConnection): bool =
+  ## Hands `c` to the waiting caller `w`, and wakes it (`deliver`); false,
+  ## handing nothing, once its wait has ended (`endWait`).
+  if w.abandoned: return false
+  w.handed = c
+  w.deliver(c)
+  true
+
+proc endWait*(p: PgPool; w: PoolWaiter): PgConnection =
+  ## The adapter ends the wait of `w`, whatever woke it: a hand-over, its
+  ## timeout or its caller's cancellation. Returns the connection handed to
+  ## it, which the caller now holds, or nil; either way nothing is handed to
+  ## it afterwards. So a hand-over and a timeout that land in the same turn
+  ## of the loop decide one outcome: the connection is the caller's, never
+  ## nobody's.
+  w.abandoned = true
+  result = w.handed
+  w.handed = nil
+  when defined(faststreamsPgTestSwitches):
+    # The fault `lose_handover` (private/test_switches.nim): the timeout
+    # wins, and what was handed over is dropped.
+    if switchValue(poolSwitch) == "lose_handover": result = nil
+
 proc handOut(p: PgPool; c: PgConnection): bool =
   ## Hands `c` to the earliest caller still waiting in `acquire`; false if
   ## there is none.
   while p.waiters.len > 0:
     let w = p.waiters.popFirst()
-    if w.abandoned: continue # that caller's acquire timed out
-    w.deliver(c)
-    return true
+    if p.handTo(w, c): return true # else that caller's wait has ended
   false
 
 # Starting
@@ -313,7 +341,7 @@ proc beginRelease*(p: PgPool; c: PgConnection): ReleaseDecision =
     let w = p.waiters.popFirst()
     if w.abandoned: continue
     if reuse:
-      w.deliver(c)
+      discard p.handTo(w, c)
       return
     # Open a new connection for that caller in place of the closed one.
     inc p.open

@@ -78,6 +78,9 @@
 ##   build-wide define reach every module that imports the library; and
 ##   `read_loop_define` reads that define and refuses to build unless it is
 ##   unset.
+## - `FASTSTREAMS_PG_TEST_POOL=lose_handover` ends an `acquire`'s wait
+##   without the connection a release handed it in the turn its timeout
+##   fired, which the caller then never holds (core/pool.nim, `endWait`).
 ## - `FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE=0` stands in for a libpq built
 ##   without thread safety: the library reads `PQisthreadsafe()` as 0
 ##   (core/connection.nim). Every libpq the library supports is
@@ -97,6 +100,7 @@ const
   blockingSwitch* = "FASTSTREAMS_PG_TEST_BLOCKING"
   chronosSwitch* = "FASTSTREAMS_PG_TEST_CHRONOS"
   selectionSwitch* = "FASTSTREAMS_PG_TEST_SELECTION"
+  poolSwitch* = "FASTSTREAMS_PG_TEST_POOL"
 
 when defined(faststreamsPgTestSwitches):
   import std/os

@@ -654,20 +654,22 @@ proc acquire*(p: PgPool): Future[PgConnection] {.async: (
       discard await race(w.fut, timer)
     except CancelledError as e:
       timer.cancelSoon()
-      w.abandoned = true
+      let handed = p.endWait(w)
       var giveBack = true
       when defined(faststreamsPgTestSwitches):
         # The fault `lose_delivered`: a connection handed over in this turn
         # is dropped.
         giveBack = switchValue(chronosSwitch) != "lose_delivered"
-      if giveBack and w.fut.completed: p.release(w.fut.value)
+      if giveBack and handed != nil: p.release(handed)
       raise e
     timer.cancelSoon()
-    # Whatever reached the waiter first decides, even when the timer fired
-    # in the same turn of the loop as a release.
-    if w.fut.finished: return await w.fut
-    # The waiter stays queued; handing out and releasing pass over it.
-    w.abandoned = true
+    # The core decides how the wait ended (core/pool.nim, `endWait`): a
+    # connection handed over before now is the caller's, even when the timer
+    # fired in the same turn of the loop. The waiter stays queued; handing
+    # out and releasing pass over it.
+    let handed = p.endWait(w)
+    if handed != nil: return handed
+    if w.fut.failed: return await w.fut # the replacement opened for it failed
     raise newException(PoolTimeout, p.timeoutMessage)
 
 proc reopen(p: PgPool; w: ChronosWaiter) {.async: (raises: []).} =
@@ -680,9 +682,7 @@ proc reopen(p: PgPool; w: ChronosWaiter) {.async: (raises: []).} =
     p.openFailed()
     if not w.abandoned: w.fut.fail(e)
     return
-  if not w.abandoned:
-    w.fut.complete(fresh)
-  else:
+  if not p.handTo(w, fresh): # the caller's wait has ended
     try:
       p.release(fresh)
     except CatchableError:
