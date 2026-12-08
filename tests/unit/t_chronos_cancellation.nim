@@ -30,6 +30,16 @@
 ##    cancelled, the pool counts no handshake in progress and nothing open,
 ##    and the stand-in sees the connection closed: the pool's handshake
 ##    procedure was unwound, not dropped.
+## 6. A WARM POOL'S REFILL, which nothing in the library cancels yet,
+##    cancelled through the adapter's test hook (`runningRefill`, test
+##    builds only), on pools of one connection: a. while it opens a
+##    replacement on the stand-in, whose handshake waits; b. while it waits
+##    after a failed replacement, against a stand-in that refuses every
+##    connection, with a `sleeper` that never ends. Each time the refill
+##    ends, without retrying: nothing is counted open or in a handshake,
+##    the cancellation is not counted as a failed replacement (b keeps the
+##    one real failure), and a later `refill` runs, so the pool does not
+##    take itself to be refilling still.
 ## The module also declares a procedure that awaits `connectPg` under
 ## chronos's `raises: [PgError, CancelledError]`: it builds only while
 ## `connectPg` declares no more than the library's errors.
@@ -38,7 +48,9 @@
 ## and 5 the stand-in accepted the connection before the cancel; in 3 the
 ## same handshake, not cancelled, opens under the same delay; in 4 a
 ## release does hand its connection to a caller waiting in `acquire`, the
-## same connection, when nothing cancels it.
+## same connection, when nothing cancels it; in 6a the stand-in accepted the
+## replacement's connection before the cancel, and in 6b the refill had
+## failed once and was waiting in the sleeper.
 ##
 ## Falsifying mutations (`FASTSTREAMS_PG_TEST_CHRONOS`,
 ## private/test_switches.nim), each run by this program in a child process
@@ -48,14 +60,21 @@
 ## loop; `keep_late` (a connection a helper thread
 ## delivers after its caller left is left open) fails 3; `lose_delivered`
 ## (a connection handed to a cancelled acquire is dropped) fails 4; and
-## `no_unwind` (a procedure is dropped where it waits) fails 5. Each leaves
-## the other scenarios passing.
+## `no_unwind` (a procedure is dropped where it waits) fails 5, and 6, whose
+## refill is left counted and running. And
+## `FASTSTREAMS_PG_TEST_POOL=retry_cancelled` (the refill retries the
+## cancellation like a failed replacement, which the adapter answers at
+## once, so that it would spin forever but for the fault's cap of 16
+## retries) fails 6. Each leaves the other scenarios passing.
 ##
 ## Stand-ins: the stand-in server (tests/helpers/standin_server.nim) stands
 ## in for a server that accepts a connection and never answers, which keeps
 ## a handshake waiting for as long as the test needs, and reports when its
-## client closes the connection. `FASTSTREAMS_PG_TEST_HANDSHAKE_MS` stands in
-## for a slow handshake. Everything else runs on a real PostgreSQL.
+## client closes the connection, and for one that refuses every connection
+## (6b), which fails a replacement on cue. `FASTSTREAMS_PG_TEST_HANDSHAKE_MS`
+## stands in for a slow handshake, and 6b's sleeper replaces only the clock
+## the refill waits on, which a pool takes as a parameter for tests.
+## Everything else runs on a real PostgreSQL.
 
 import std/[exitprocs, os, strutils, tables, unittest]
 import pkg/chronos
@@ -104,6 +123,10 @@ const
   handoverControl = "4. vacuity: a release hands its connection to a caller waiting in acquire"
   handoverKept = "4. an acquire cancelled in the turn a release hands it a connection gives it back"
   unwound = "5. a cancelled acquire unwinds its pool's handshake"
+  refillOpened = "6a. vacuity: the refill was opening a replacement when it was cancelled"
+  refillOpening = "6a. a refill cancelled while it opens a replacement ends, and leaves no count"
+  refillWaited = "6b. vacuity: the refill had failed once and waited when it was cancelled"
+  refillWaiting = "6b. a refill cancelled while it waits after a failure ends, and leaves no count"
 
 recordResultsIfChild()
 
@@ -213,6 +236,54 @@ try:
   echo "    5. reached ", reached, "; after the cancel ", unwinding,
        "; closed ", closedToo
 
+  # 6a. A refill cancelled while it opens a replacement.
+  let p6 = newPgPool("chronos-refill-open", silentServer.target, session,
+                     maxSize = 1, warm = true)
+  p6.started = true # skips the self-test, which needs a real server: the refill is under test
+  let accepted6 = silentServer.accepts
+  p6.refill()
+  let opening6 = eventually(proc (): bool =
+    silentServer.accepts == accepted6 + 1, 5.0)
+  let refill6 = p6.runningRefill()
+  waitFor refill6.cancelAndWait()
+  let afterOpening = (ended: refill6.finished, open: p6.open,
+                      handshaking: p6.handshaking, failures: p6.refillFailures)
+  p6.refill() # runs, unless the pool takes itself to be refilling still
+  let again6 = eventually(proc (): bool =
+    silentServer.accepts == accepted6 + 2, 5.0)
+  waitFor p6.runningRefill().cancelAndWait()
+  p6.close()
+  echo "    6a. opening ", opening6, "; after the cancel ", afterOpening,
+       "; a later refill ran ", again6
+
+  # 6b. A refill cancelled while it waits after a failed replacement.
+  let refusingServer = startStandIn(refusing)
+  let p7 = newPgPool("chronos-refill-wait", refusingServer.target, session,
+                     maxSize = 1, warm = true)
+  p7.started = true # as in 6a
+  var waits = 0
+  p7.sleeper = proc (ms: int): Future[void].Raising([CancelledError]) {.
+      closure, gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      inc waits
+    # Never completed: the refill waits until it is cancelled.
+    Future[void].Raising([CancelledError]).init("t_chronos_cancellation.sleeper")
+  p7.refill()
+  let waited7 = eventually(proc (): bool = waits == 1, 5.0)
+  let refill7 = p7.runningRefill()
+  waitFor refill7.cancelAndWait()
+  let afterWaiting = (ended: refill7.finished, open: p7.open,
+                      handshaking: p7.handshaking, failures: p7.refillFailures)
+  let attempts7 = refusingServer.accepts
+  p7.refill() # as in 6a
+  let again7 = eventually(proc (): bool =
+    refusingServer.accepts == attempts7 + 1 and waits == 2, 5.0)
+  waitFor p7.runningRefill().cancelAndWait()
+  p7.close()
+  refusingServer.stop()
+  echo "    6b. waited ", waited7, "; after the cancel ", afterWaiting,
+       "; a later refill ran ", again7
+
   silentServer.stop()
   observer.close()
 
@@ -243,18 +314,32 @@ try:
       check reached
       check unwinding == (cancelled: true, handshaking: 0, open: 0)
       check closedToo
+    test refillOpened:
+      check opening6
+    test refillOpening:
+      check afterOpening == (ended: true, open: 0, handshaking: 0,
+                             failures: 0)
+      check again6
+    test refillWaited:
+      check waited7
+    test refillWaiting:
+      check afterWaiting == (ended: true, open: 0, handshaking: 0,
+                             failures: 1)
+      check again7
 finally:
   h.stop(printLogs = getProgramResult() != 0)
 
 if not isChild():
   type Fault = object
+    variable: string      ## the switch: `FASTSTREAMS_PG_TEST_CHRONOS` unless set
     name: string
     mustFail: seq[string] ## the tests the fault must break
     mustPass: seq[string] ## tests that show the faulty run did run its cases
 
   let all = @[batchRan, batchAtOnce, batchClosed, onLoopClosed,
               offLoopControl, offLoopClosed, handoverControl, handoverKept,
-              unwound]
+              unwound, refillOpened, refillOpening, refillWaited,
+              refillWaiting]
   proc without(names: seq[string]; dropped: varargs[string]): seq[string] =
     for n in names:
       if n notin dropped: result.add n
@@ -268,14 +353,20 @@ if not isChild():
           mustPass: all.without(offLoopClosed)),
     Fault(name: "lose_delivered", mustFail: @[handoverKept],
           mustPass: all.without(handoverKept)),
-    Fault(name: "no_unwind", mustFail: @[unwound],
-          mustPass: all.without(unwound))]
+    Fault(name: "no_unwind",
+          mustFail: @[unwound, refillOpening, refillWaiting],
+          mustPass: all.without(unwound, refillOpening, refillWaiting)),
+    Fault(variable: poolSwitch, name: "retry_cancelled",
+          mustFail: @[refillOpening, refillWaiting],
+          mustPass: all.without(refillOpening, refillWaiting))]
 
   for fault in faultRuns:
+    let variable = if fault.variable.len > 0: fault.variable
+                   else: chronosSwitch
     suite "test_chronos_cancellation_leaves_nothing_behind: falsifying mutation " &
         fault.name:
-      let run = runChild({chronosSwitch: fault.name})
-      test "the run with FASTSTREAMS_PG_TEST_CHRONOS=" & fault.name & " reported its tests":
+      let run = runChild({variable: fault.name})
+      test "the run with " & variable & "=" & fault.name & " reported its tests":
         checkpoint run.report
         check run.results.len > 0
       for name in fault.mustFail:

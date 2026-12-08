@@ -50,7 +50,10 @@
 ##   the adapter waits on. Every replacement is opened through the pool's
 ##   rotating target (core/rotating_target.nim), so the refill also picks up
 ##   a rotated credential. `close` stops the refill, and a replacement that
-##   finishes afterwards is closed.
+##   finishes afterwards is closed. A refill that its adapter unwinds,
+##   because the adapter's caller was cancelled (core/procedures.nim,
+##   CANCELLATION), ends at once without retrying, and leaves the pool's
+##   counts as they were before the replacement it was opening.
 ##
 ## A WITHHELD POOL (`withhold`) is one its owner must not open, for example
 ## because its credential has no share of the server's connection budget.
@@ -142,6 +145,11 @@ const
   RefillFirstDelayMs* = 1_000 ## the step after the first failed replacement
   RefillMaxDelayMs* = 30_000  ## the step doubles up to this
   PoolConnectTimeoutMs = 10_000 ## how long each of the pool's connections may take to open
+
+when defined(faststreamsPgTestSwitches):
+  const RetriedCancellationsCap = 16
+    ## How often the fault `retry_cancelled` retries a cancelled refill, so
+    ## that the faulty run ends (`refillProcedure`).
 
 proc refillDelayMs*(failures: int): int =
   ## The STEP that follows `failures` failed replacements in a row: 1 s,
@@ -393,9 +401,18 @@ proc logRefillFailure(p: PgPool; msg: string; waitMs: int) =
 proc refillProcedure*(p: PgPool; ctx: StepContext): Procedure =
   ## Opens replacements, one at a time, until the pool is back at its size,
   ## waiting `refillWaitMs` (a random part of the step `refillDelayMs`) after
-  ## every failure (module header). Ends once the pool is full or closed.
+  ## every failure (module header). Ends once the pool is full or closed, or
+  ## when its adapter unwinds it (core/procedures.nim, CANCELLATION): then
+  ## it raises the cancellation without retrying, and the replacement it was
+  ## opening is no longer counted.
   result = iterator (): Step {.closure.} =
     p.refilling = true
+    when defined(faststreamsPgTestSwitches):
+      # The fault `retry_cancelled` (private/test_switches.nim): a
+      # cancellation is retried like any failure, as the refill did before
+      # it asked (`cancelled`), at most `RetriedCancellationsCap` times.
+      let retryCancelled = switchValue(poolSwitch) == "retry_cancelled"
+      var retriedCancellations = 0
     try:
       while not p.closed and p.open < p.maxSize:
         inc p.open # a connection counts as open while it is being opened
@@ -409,10 +426,24 @@ proc refillProcedure*(p: PgPool; ctx: StepContext): Procedure =
           failure = e
         if failure != nil:
           dec p.open
+          var retry = not ctx.cancelled
+          when defined(faststreamsPgTestSwitches):
+            if not retry and retryCancelled and
+                retriedCancellations < RetriedCancellationsCap:
+              inc retriedCancellations
+              retry = true
+          # Once its adapter unwinds it, every attempt fails at once with
+          # the same cancellation, which the adapter answers without
+          # waiting for anything: a retry would spin forever.
+          if not retry: raise failure
           inc p.refillFailures
           let ms = p.refillWaitMs(p.refillFailures)
           p.logRefillFailure(failure.msg, ms)
           yield sleepStep(ms)
+          var readWait = true
+          when defined(faststreamsPgTestSwitches):
+            readWait = not retryCancelled
+          if readWait: ctx.slept() # a cancelled wait ends the refill here
           continue
         p.refillFailures = 0
         if p.closed:

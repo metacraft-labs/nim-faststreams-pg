@@ -20,6 +20,17 @@
 ## connection for its caller leaves it in the context as the answer of its
 ## last step, so that `connected` returns it to the caller, as after a
 ## `stepConnect` the caller yielded itself.
+##
+## CANCELLATION. An adapter whose caller can stop waiting (a cancelled
+## chronos future) unwinds the procedure rather than dropping it, so that
+## its clean-up runs: it answers the step that was waiting with the
+## cancellation (`answerCancellation`), and every later step the same way
+## without performing it, until the procedure has ended. A procedure reads
+## the answer of every step it yields, a sleep's included (`slept`), so the
+## cancellation is raised wherever it waits; and one that would retry after
+## a failed step asks whether the adapter is unwinding it (`cancelled`),
+## and ends instead, since every retry would fail at once with the same
+## cancellation, forever.
 
 import ./[types, connection]
 
@@ -50,6 +61,7 @@ type
     connection: PgConnection
     outcomes: seq[Outcome]
     failure: ref CatchableError
+    cancelled: bool ## the adapter unwinds the procedure (`answerCancellation`)
 
 proc connectStep*(conninfo: string; profile: PoolProfile; timeoutMs: int;
                   offLoop: bool): Step =
@@ -85,6 +97,18 @@ proc answerDone*(ctx: StepContext) =
   ctx.outcomes = @[]
   ctx.failure = nil
 
+proc answerCancellation*(ctx: StepContext; e: ref CatchableError) =
+  ## The adapter's caller stopped waiting, and the adapter unwinds the
+  ## procedure (module header, CANCELLATION): the step is answered with the
+  ## cancellation `e`, as is every later step, which the adapter no longer
+  ## performs. `cancelled` is true from then on.
+  ctx.answerFailure(e)
+  ctx.cancelled = true
+
+proc cancelled*(ctx: StepContext): bool = ctx.cancelled
+  ## Whether the adapter unwinds the procedure (`answerCancellation`): a
+  ## procedure that would retry a failed step ends instead.
+
 proc raiseFailure(ctx: StepContext) =
   if ctx.failure != nil:
     let e = ctx.failure
@@ -101,3 +125,8 @@ proc ran*(ctx: StepContext): seq[Outcome] =
   ## failed with.
   ctx.raiseFailure()
   ctx.outcomes
+
+proc slept*(ctx: StepContext) =
+  ## Reads the answer of the `stepSleep` the procedure yielded last: raises
+  ## the error the wait failed with (its caller's cancellation).
+  ctx.raiseFailure()

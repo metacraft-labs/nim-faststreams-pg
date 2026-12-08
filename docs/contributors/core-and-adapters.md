@@ -162,9 +162,14 @@ A procedure must be driven to its end: one dropped where it waits never
 runs its `finally` blocks, so its counts and its connections would be left
 behind. An adapter whose caller can stop waiting in the middle (chronos,
 where a future can be cancelled) unwinds it instead: it answers the step
-that was waiting with the cancellation, which the procedure raises where it
-reads the answer, and answers every later step the same way without
-performing it, until the procedure has ended.
+that was waiting with the cancellation (`answerCancellation`), which the
+procedure raises where it reads the answer, and answers every later step
+the same way without performing it, until the procedure has ended. A
+procedure therefore reads the answer of every step, a sleep's included
+(`slept`), and one that would retry a failed step, as a pool's refill
+does, asks `cancelled` first and ends instead: each retry would fail at
+once with the same cancellation, which the adapter answers without
+waiting, forever.
 
 ## The contract: pools
 

@@ -94,7 +94,9 @@
 ##   answered with the cancellation, which the procedure raises where it
 ##   reads the answer, so that its own clean-up runs (a self-test closes its
 ##   connections, the pool's handshake takes back its count), and no further
-##   step is performed.
+##   step is performed. A pool's refill, which nothing cancels yet, would
+##   end the same way, without retrying (core/procedures.nim,
+##   CANCELLATION).
 ##
 ## Every future it returns is a chronos future, and it registers its sockets
 ## with the dispatcher of the thread that opened them. A connection or a
@@ -135,6 +137,8 @@ type
   ChronosPool = ref object of PoolBinding
     ## What a pool keeps for this adapter.
     sleeper: Sleeper
+    when defined(faststreamsPgTestSwitches):
+      refillRun: FutureBase ## test builds only: the refill, for tests to cancel
 
   ChronosWaiter = ref object of PoolWaiter
     ## A caller waiting in `acquire`. Only this module finishes `fut`:
@@ -484,8 +488,9 @@ proc drive(p: Procedure; ctx: StepContext; pool: PgPool = nil) {.async: (
   ## too, which the procedure raises where it reads it; what the procedure
   ## itself raises fails the returned future. `pool` is the pool whose
   ## sleeper a sleep waits on. Cancelled while a step waits, it answers that
-  ## step, and every later one without performing it, with the
-  ## cancellation, and then ends cancelled (module header, CANCELLATION).
+  ## step, and every later one without performing it, with the cancellation
+  ## (`answerCancellation`), and then ends cancelled (module header,
+  ## CANCELLATION).
   var cancelled: ref CancelledError = nil
   while true:
     var step: Step
@@ -495,7 +500,7 @@ proc drive(p: Procedure; ctx: StepContext; pool: PgPool = nil) {.async: (
       done = finished(p)
     if done: break
     if cancelled != nil:
-      ctx.answerFailure(cancelled)
+      ctx.answerCancellation(cancelled)
       continue
     try:
       case step.kind
@@ -516,7 +521,7 @@ proc drive(p: Procedure; ctx: StepContext; pool: PgPool = nil) {.async: (
         # The fault `no_unwind`: the procedure is dropped where it waits.
         unwind = switchValue(chronosSwitch) != "no_unwind"
       if not unwind: raise e
-      ctx.answerFailure(e)
+      ctx.answerCancellation(e)
     except CatchableError as e:
       ctx.answerFailure(e)
   if cancelled != nil: raise cancelled
@@ -598,7 +603,18 @@ proc refill*(p: PgPool) =
   if not p.requestRefill(): return
   let pool = p
   callSoon(proc (udata: pointer) {.gcsafe, raises: [].} =
-    if pool.refillDue(): asyncSpawn refillTask(pool))
+    if pool.refillDue():
+      let running = refillTask(pool)
+      when defined(faststreamsPgTestSwitches):
+        chronosPool(pool).refillRun = running
+      asyncSpawn running)
+
+when defined(faststreamsPgTestSwitches):
+  proc runningRefill*(p: PgPool): FutureBase =
+    ## Test builds only: the future of the pool's latest refill, which
+    ## nothing in the library cancels, for a test to cancel; nil before the
+    ## first.
+    chronosPool(p).refillRun
 
 proc start*(p: PgPool) {.async: (raises: [CatchableError]).} =
   ## Runs the self-test. If it fails, for any reason the self-test reports,

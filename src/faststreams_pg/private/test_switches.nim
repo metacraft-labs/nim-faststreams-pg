@@ -80,9 +80,12 @@
 ##   build-wide define reach every module that imports the library; and
 ##   `read_loop_define` reads that define and refuses to build unless it is
 ##   unset.
-## - `FASTSTREAMS_PG_TEST_POOL=lose_handover` ends an `acquire`'s wait
-##   without the connection a release handed it in the turn its timeout
-##   fired, which the caller then never holds (core/pool.nim, `endWait`).
+## - `FASTSTREAMS_PG_TEST_POOL` injects faults into a pool (core/pool.nim):
+##   `lose_handover` ends an `acquire`'s wait without the connection a
+##   release handed it in the turn its timeout fired, which the caller then
+##   never holds (`endWait`); and `retry_cancelled` lets a refill that its
+##   adapter unwinds retry the cancellation like a failed replacement, as
+##   often as 16 times so that the faulty run ends (`refillProcedure`).
 ## - `FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE=0` stands in for a libpq built
 ##   without thread safety: the library reads `PQisthreadsafe()` as 0
 ##   (core/connection.nim). Every libpq the library supports is
