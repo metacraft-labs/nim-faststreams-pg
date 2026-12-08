@@ -436,6 +436,20 @@ proc step*(r: BatchRun; readable: bool): Need =
   finally:
     if not returned or result.wait == waitNone: r.c.busy = false
 
+proc abandon*(r: BatchRun) =
+  ## The adapter stops waiting for the batch before it ended, between two
+  ## steps: its caller's future was cancelled, or the adapter could not wait
+  ## for the socket. The server may still be running the batch's statements,
+  ## and what it sends for them must never reach the connection's next batch
+  ## as that batch's results (core/connection.nim). The library does not yet
+  ## cancel a batch on the server and read the rest of it, so the connection
+  ## is closed: it is not used again, and its pool replaces it on release.
+  ## Does nothing once the batch has ended.
+  if r.phase == bpDone: return
+  r.phase = bpDone
+  r.c.busy = false
+  r.c.closeConnection()
+
 proc outcomes*(r: BatchRun): seq[Outcome] =
   ## Each statement's outcome, in the order of the batch's items, once
   ## `step` has returned `waitNone`.

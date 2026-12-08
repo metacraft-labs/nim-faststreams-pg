@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## nim-faststreams-pg without an event loop: the module a program imports to
+## use the library from ordinary, blocking code, such as a command-line tool,
+## a migration runner or a test harness.
+##
+## ```nim
+## import faststreams_pg/blocking
+##
+## let pool = newPgPool("tool", "host=/run/postgresql dbname=app", session)
+## pool.start()
+## let c = pool.acquire()
+## try:
+##   let r = c.query(statement("SELECT $1::int4 + 1", [Int4Oid]), [param(41)])
+##   echo r.rows[0].values[0].get
+## finally:
+##   pool.release(c)
+## ```
+##
+## It brings in the library's types and the procedures that need no event
+## loop (core/surface.nim), and adds the procedures that wait, under the
+## names and with the meaning the event-loop adapters give them
+## (asyncdispatch.nim), except that each one returns its value, or raises its
+## error, once its wait is over: opening a connection (`connectPg`), batches
+## and the one-statement procedures, LISTEN and notifications, a rotating
+## target's `connect`, and a pool's self-test, `start`, `acquire`, `release`
+## and `refill`.
+##
+## THE FACADE. The core never waits (core/connection.nim, NO WAITING); a
+## call of this module waits for it on the calling thread, which it blocks
+## until the call returns. It must therefore never run on an event loop's
+## thread.
+## * Sockets. A call waits for what the core needs in poll(2)
+##   (https://pubs.opengroup.org/onlinepubs/9699919799/functions/poll.html)
+##   on the socket that need names, which it takes from every need, since
+##   libpq can replace the socket while a connection opens. Nothing is
+##   registered anywhere, so nothing needs undoing when libpq closes a
+##   socket.
+## * Time. A need with a deadline is waited for no longer than the
+##   milliseconds left until it on the monotonic clock (`millisUntil`),
+##   counted again whenever poll(2) returns early, a signal that interrupts it
+##   included (EINTR). Once the deadline has passed, the core is told so
+##   (`timedOut`), ready or not. A need without a deadline is waited for as
+##   long as it takes.
+## * Helper threads. An off-loop handshake's thread wakes the caller by
+##   writing to a pipe, which the caller waits on in poll(2) until the
+##   handshake's deadline. When the caller gives up first, the call returns
+##   at the deadline as usual, and the facade closes the connection the
+##   thread delivers later, and joins the thread, at the next connection the
+##   calling thread opens (`reapLateHandshakes`), as an event loop would on
+##   a later turn. libpq's `connect_timeout` bounds how long that thread runs
+##   (core/connection.nim, OPENING A CONNECTION).
+## * Procedures (core/procedures.nim): `drive` performs each step a
+##   procedure yields with `connectPg`, `runBatch` or a sleep.
+## * Pools. Nothing runs in the background, since nothing but the caller's
+##   own call runs on its thread. A warm pool (core/pool.nim, ON DEMAND OR
+##   WARM) is filled by `start`, and a connection it closes is replaced when
+##   the program calls `refill`, never inside `acquire` or `release`: a warm
+##   pool's request path still never runs a handshake. And while a caller
+##   waits in `acquire`, no other code of its thread can release a
+##   connection to it, so a wait ends at the pool's acquire timeout with
+##   `PoolTimeout`: a program that holds every connection of a pool releases
+##   one before it acquires another.
+##
+## A connection or a pool is used only on the thread that created it, and
+## never in a process forked from its own: anywhere else, each of its
+## operations raises `PgUsageError` before it reaches libpq
+## (core/ownership.nim).
+
+import std/[monotimes, options, os, posix, times]
+import ./core/[types, connection, batch, procedures, rotating_target,
+               selftest, pool, surface]
+when defined(faststreamsPgTestSwitches):
+  import ./private/test_switches
+
+export surface
+
+type
+  BlockingBinding = ref object of ConnBinding
+    ## A connection of this facade. Its socket is registered nowhere, so
+    ## the base `unbind` (nothing to undo) is right for it.
+
+  BlockingPool = ref object of PoolBinding
+    ## What a pool keeps for this facade: its refill while that waits after
+    ## a failed replacement (`refill`).
+    refilling: Procedure ## the refill, suspended at its wait; nil when none is
+    refillCtx: StepContext
+    resumeAt: MonoTime ## when that wait ends
+
+  LateHandshake = ref object
+    ## An off-loop handshake a call gave up on, kept until its thread has
+    ## delivered its connection, which is closed then, and has ended.
+    opening: OffLoopOpen
+    readFd, writeFd: cint ## the pipe its thread wakes the caller through
+    arrived: bool ## its result is in, and its connection was closed
+
+  Woke = enum
+    ## How a wait in poll(2) ended.
+    wokeWritable ## the socket is writable, and not readable
+    wokeReadable ## the socket is readable, or has an error or hung up,
+                 ## which only the core's next read can tell apart
+    wokeLate     ## the deadline passed first
+    wokeFailed   ## poll(2) itself failed (`osLastError`)
+
+var lateHandshakes {.threadvar.}: seq[LateHandshake]
+  ## The off-loop handshakes this thread's calls gave up on (module header,
+  ## Helper threads). The facade's only state outside its objects, kept per
+  ## thread, since a connection belongs to the thread that opened it.
+
+proc blockingPool(p: PgPool): BlockingPool = BlockingPool(p.binding)
+
+# Waiting
+
+proc waitReady(fd: cint; wait: Wait; deadline: Option[MonoTime]): Woke =
+  ## Waits in poll(2) until `fd` is ready for `wait`, or until `deadline`
+  ## passes (module header, Time). An error or a hang-up on the socket counts
+  ## as readable: the core's next read reports it.
+  var deadline = deadline
+  when defined(faststreamsPgTestSwitches):
+    # The fault `no_deadline` (private/test_switches.nim): the wait ignores
+    # the deadline.
+    if switchValue(blockingSwitch) == "no_deadline": deadline = none(MonoTime)
+  var events: cshort = 0
+  if wait in {waitRead, waitReadWrite}: events = events or POLLIN
+  if wait in {waitWrite, waitReadWrite}: events = events or POLLOUT
+  var pfd = TPollfd(fd: fd, events: events)
+  while true:
+    var timeout: cint = -1
+    if deadline.isSome:
+      let ms = millisUntil(deadline.get)
+      if ms <= 0: return wokeLate
+      timeout = cint(min(ms, int(high(cint))))
+    pfd.revents = 0
+    let n = posix.poll(addr pfd, Tnfds(1), timeout)
+    if n > 0:
+      if (pfd.revents and (POLLIN or POLLERR or POLLHUP or POLLNVAL)) != 0:
+        return wokeReadable
+      return wokeWritable
+    if n < 0 and osLastError() != OSErrorCode(EINTR):
+      return wokeFailed
+    # A timeout or a signal: the deadline, if any, is judged again above.
+
+proc sleepUntil(deadline: MonoTime) =
+  ## Blocks the calling thread until `deadline` has passed on the monotonic
+  ## clock.
+  while true:
+    let ms = millisUntil(deadline)
+    if ms <= 0: return
+    os.sleep(ms)
+
+proc pollFailure(): string =
+  "waiting for the server failed: " & osErrorMsg(osLastError())
+
+# Opening a connection (core/connection.nim, OPENING A CONNECTION)
+
+proc openOnLoop(c: PgConnection; conninfo: string; timeoutMs: int) =
+  var (opening, need) = c.startOnLoop(conninfo, timeoutMs)
+  while need.wait != waitNone:
+    case waitReady(need.fd, need.wait, need.deadline)
+    of wokeLate:
+      raise opening.timedOut()
+    of wokeFailed:
+      let msg = pollFailure()
+      opening.abandon()
+      raise c.openError(msg)
+    of wokeReadable, wokeWritable:
+      need = opening.resume()
+
+proc wakeThroughPipe(ctx: pointer) {.nimcall, gcsafe.} =
+  ## Runs on the helper thread once its result is in the channel: wakes the
+  ## caller by writing a byte to the pipe it waits on. `ctx` is the pipe's
+  ## write end, which stays open until the thread has been joined.
+  var b = 1'u8
+  discard posix.write(cint(cast[int](ctx)), addr b, 1)
+
+proc closePipe(h: LateHandshake) =
+  discard posix.close(h.readFd)
+  discard posix.close(h.writeFd)
+
+proc reapLateHandshakes() =
+  ## Closes the connection of each handshake this thread gave up on, once
+  ## its thread delivers it, and joins each thread once it has ended (module
+  ## header, Helper threads). Never blocks.
+  when defined(faststreamsPgTestSwitches):
+    # The fault `keep_late`: a handshake given up on is never cleaned up.
+    if switchValue(blockingSwitch) == "keep_late": return
+  var i = 0
+  while i < lateHandshakes.len:
+    let h = lateHandshakes[i]
+    if not h.arrived and h.opening.receive():
+      h.opening.closeLate()
+      h.arrived = true
+    if h.arrived and not h.opening.threadRunning():
+      h.opening.joinThread()
+      h.closePipe()
+      lateHandshakes.del(i)
+    else:
+      inc i
+
+proc openOffLoop(c: PgConnection; conninfo: string; timeoutMs: int) =
+  let opening = c.prepareOffLoop(conninfo, timeoutMs)
+  var fds: array[0..1, cint]
+  if posix.pipe(fds) != 0:
+    let msg = osErrorMsg(osLastError())
+    opening.dispose()
+    raise c.openError("cannot start the handshake thread: " & msg)
+  for fd in fds:
+    discard fcntl(fd, F_SETFD, FD_CLOEXEC) # no child process inherits it
+  let h = LateHandshake(opening: opening, readFd: fds[0], writeFd: fds[1])
+  try:
+    opening.startThread(wakeThroughPipe, cast[pointer](fds[1]))
+  except CatchableError as e:
+    h.closePipe()
+    raise c.openError("cannot start the handshake thread: " & e.msg)
+  while not opening.receive():
+    case waitReady(h.readFd, waitRead, some(opening.deadline))
+    of wokeReadable, wokeWritable:
+      # The thread wrote its byte after sending its result, which `receive`
+      # now takes; reading the byte keeps a spurious wake-up from spinning.
+      var b: uint8
+      discard posix.read(h.readFd, addr b, 1)
+    of wokeLate:
+      let e = opening.timedOut()
+      lateHandshakes.add h
+      raise e
+    of wokeFailed:
+      let msg = pollFailure()
+      discard opening.timedOut() # a connection that arrives later is closed
+      lateHandshakes.add h
+      raise c.openError(msg)
+  # The thread sends its result and then writes to the pipe, which is all
+  # it has left to do: joining it waits only for that.
+  opening.joinThread()
+  h.closePipe()
+  discard opening.adopt()
+
+proc connectPg*(conninfo: string; profile: PoolProfile;
+                timeoutMs = 10_000; offLoop = false): PgConnection =
+  ## Opens a connection, waiting at most `timeoutMs` for it. Raises
+  ## `PgDriverError` with SQLSTATE 08001 if libpq cannot parse `conninfo`,
+  ## the server is unreachable or refuses the credentials, or the connection
+  ## is not ready in time; the error names the target with every secret
+  ## masked. With `offLoop`, the handshake runs on a helper thread, as it
+  ## does anyway for a target that names a host without `hostaddr`, whose
+  ## name libpq would look up for as long as the lookup takes, past the
+  ## timeout (core/connection.nim, OPENING A CONNECTION).
+  reapLateHandshakes()
+  let c = newConnection(conninfo, profile, BlockingBinding())
+  if opensOffLoop(conninfo, offLoop):
+    c.openOffLoop(conninfo, timeoutMs)
+  else:
+    c.openOnLoop(conninfo, timeoutMs)
+  c
+
+# Batches (core/batch.nim)
+
+proc runBatch*(c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
+  ## Writes the batch's statements and a single Sync at once, then reads
+  ## each statement's outcome in order. Statements after a failed one do not
+  ## run, and their outcomes say `aborted`. A failing statement is reported
+  ## in its outcome, with the server's error, also when what failed is the
+  ## Parse that prepared it; `PgDriverError` is raised only when the
+  ## connection itself fails. A named statement the connection has not
+  ## prepared yet is prepared once, before its first use, however often the
+  ## batch uses it (core/batch.nim, BATCHES).
+  c.checkOwner()
+  let run = c.beginBatch(items)
+  var readable = false
+  while true:
+    let need = run.step(readable)
+    if need.wait == waitNone:
+      return run.outcomes()
+    case waitReady(need.fd, need.wait, need.deadline)
+    of wokeReadable: readable = true
+    of wokeWritable: readable = false
+    of wokeLate: readable = false # a batch has no deadline yet
+    of wokeFailed:
+      let msg = pollFailure()
+      run.abandon()
+      raise driverError(msg, "08006")
+
+proc query*(c: PgConnection; stmt: Statement;
+            args: openArray[PgParam] = []): PgResult =
+  ## Runs a single statement and returns its rows as an owned result.
+  let outcomes = c.runBatch(@[item(stmt, args)])
+  outcomes[0].raiseFor()
+  outcomes[0].result
+
+proc query*(c: PgConnection; sql: string;
+            args: openArray[PgParam] = []): PgResult =
+  c.query(statement(sql), args)
+
+proc forEachRow*(c: PgConnection; stmt: Statement; args: openArray[PgParam];
+                 onRow: proc (row: PgRowBorrowed) {.closure.}): int64 =
+  ## Runs a single statement in single-row mode and calls `onRow` for each
+  ## row with a borrowed view, valid only during that call (core/types.nim,
+  ## READING ROWS). Returns the number of rows.
+  let outcomes = c.runBatch(@[item(stmt, args, onRow)])
+  outcomes[0].raiseFor()
+  outcomes[0].result.rowsAffected
+
+proc forEachRow*(c: PgConnection; sql: string; args: openArray[PgParam];
+                 onRow: proc (row: PgRowBorrowed) {.closure.}): int64 =
+  c.forEachRow(statement(sql), args, onRow)
+
+proc exec*(c: PgConnection; sql: string;
+           args: openArray[PgParam] = []): int64 =
+  ## Runs a statement whose rows are not wanted, always as the unnamed
+  ## statement whatever the profile: meant for transaction control and for
+  ## statements that run once.
+  let outcomes = c.runBatch(@[item(Statement(sql: sql), args)])
+  outcomes[0].raiseFor()
+  outcomes[0].result.rowsAffected
+
+# LISTEN/NOTIFY (core/connection.nim)
+
+proc listen*(c: PgConnection; channel: string; onNotify: NotifyHandler) =
+  ## Adds `onNotify` to the handlers of `channel`, sending LISTEN only for
+  ## the channel's first handler.
+  c.checkOwner()
+  let sql = c.subscribe(channel, onNotify)
+  if sql.len > 0:
+    discard c.exec(sql)
+
+proc pumpNotifications*(c: PgConnection; timeoutMs: int): bool =
+  ## Waits at most `timeoutMs` for data from the server and hands any
+  ## notifications to their handlers. Returns true if the socket became
+  ## readable.
+  c.checkOwner()
+  let need = c.beginNotificationWait(timeoutMs)
+  case waitReady(need.fd, waitRead, need.deadline)
+  of wokeReadable, wokeWritable:
+    c.consume()
+    true
+  of wokeLate:
+    false
+  of wokeFailed:
+    let msg = pollFailure()
+    c.broken = true
+    raise driverError(msg, "08006")
+
+# Procedures (core/procedures.nim)
+
+proc perform(step: Step; ctx: StepContext) =
+  ## Performs a step that opens a connection or runs a batch, and records
+  ## its answer, or the error it failed with, in `ctx`.
+  case step.kind
+  of stepConnect:
+    try:
+      ctx.answer(connectPg(step.conninfo, step.profile, step.timeoutMs,
+                           step.offLoop))
+    except CatchableError as e:
+      ctx.answerFailure(e)
+  of stepBatch:
+    try:
+      ctx.answer(step.conn.runBatch(step.items))
+    except CatchableError as e:
+      ctx.answerFailure(e)
+  of stepSleep:
+    os.sleep(step.ms)
+    ctx.answerDone()
+
+proc drive(p: Procedure; ctx: StepContext) =
+  ## Runs a procedure to its end: performs each step it yields and records
+  ## the answer in `ctx` before resuming it. A step's error is the answer
+  ## too, which the procedure raises where it reads it; what the procedure
+  ## itself raises leaves this call.
+  while true:
+    let step = p()
+    if finished(p): break
+    perform(step, ctx)
+
+proc connect*(rt: RotatingTarget; profile: PoolProfile;
+              timeoutMs = 10_000): PgConnection =
+  ## A connection with the target; on a refused credential, one
+  ## re-resolution and at most one more attempt (core/rotating_target.nim).
+  ## A target that requires verified TLS and does not pass the policy is
+  ## refused before anything is sent (`VerifiedTlsError`).
+  let ctx = StepContext()
+  drive(rt.connectProcedure(profile, timeoutMs, ctx), ctx)
+  ctx.connected()
+
+proc selfTest*(rt: RotatingTarget; profile: PoolProfile;
+               maxHolders = 4): string =
+  ## Runs the profile's self-test (core/selftest.nim) and returns "" when it
+  ## passes, or the reason it failed. It opens its connections through `rt`
+  ## like the pool does, so a process that starts in the middle of a
+  ## credential rotation already follows the new credential here; and a
+  ## connection string the verified-TLS policy refuses fails it, with the
+  ## policy's reason, rather than escaping it as `VerifiedTlsError`.
+  let ctx = SelfTestContext()
+  drive(selfTestProcedure(rt, profile, maxHolders, ctx), ctx)
+  ctx.reason
+
+proc selfTest*(target: string; profile: PoolProfile; maxHolders = 4): string =
+  ## The self-test for a target without credential re-resolution.
+  selfTest(newRotatingTarget(target), profile, maxHolders)
+
+# Pools (core/pool.nim)
+
+proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
+                acquireTimeoutMs = 5_000; reresolve: Reresolver = nil;
+                offLoopConnect = false; warm = false): PgPool =
+  ## `reresolve` lets the pool follow a rotated credential when the server
+  ## refuses a new connection's authentication (core/rotating_target.nim);
+  ## leave it nil when the credential never changes. With `offLoopConnect`,
+  ## every new connection's handshake runs on a helper thread, as it does
+  ## anyway for a target that names a host without `hostaddr`
+  ## (core/connection.nim, OPENING A CONNECTION). With `warm`, `start` opens
+  ## the pool to `maxSize`, `refill` replaces what it closed, and `acquire`
+  ## never opens a connection (module header, Pools).
+  createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
+             offLoopConnect, warm, BlockingPool())
+
+proc handshake(p: PgPool): PgConnection =
+  ## Opens one new connection for the pool, counted (core/pool.nim).
+  let ctx = StepContext()
+  drive(p.handshakeProcedure(ctx), ctx)
+  ctx.connected()
+
+proc refill*(p: PgPool) =
+  ## Runs a warm pool's refill (core/pool.nim, ON DEMAND OR WARM) in the
+  ## call: it opens replacements one after another until the pool is back
+  ## at its size. When one fails, the refill waits a random part of its step
+  ## before the next attempt, as on every adapter, but without blocking: the
+  ## call returns, and a later `refill` goes on once that wait is over.
+  ## Does nothing for an on-demand or closed pool, for a full one, and while
+  ## the refill waits.
+  p.checkOwner()
+  let bp = blockingPool(p)
+  if bp.refilling == nil:
+    # Count it scheduled where that is warranted (a warm, open pool that is
+    # not refilling), then ask whether to run it.
+    discard p.requestRefill()
+    if not p.warm or not p.refillDue(): return
+    bp.refillCtx = StepContext()
+    bp.refilling = p.refillProcedure(bp.refillCtx)
+  elif getMonoTime() < bp.resumeAt:
+    return # it waits after a failed replacement
+  else:
+    bp.refillCtx.answerDone() # its wait is over
+  let refilling = bp.refilling
+  while true:
+    let step = refilling()
+    if finished(refilling):
+      bp.refilling = nil
+      return
+    if step.kind == stepSleep:
+      when defined(faststreamsPgTestSwitches):
+        # The fault `refill_sleeps`: the call sleeps through the wait.
+        if switchValue(blockingSwitch) == "refill_sleeps":
+          os.sleep(step.ms)
+          bp.refillCtx.answerDone()
+          continue
+      bp.resumeAt = getMonoTime() + initDuration(milliseconds = step.ms)
+      return
+    perform(step, bp.refillCtx)
+
+proc start*(p: PgPool) =
+  ## Runs the self-test. If it fails, for any reason the self-test reports,
+  ## the verified-TLS policy's refusal of a connection string included, the
+  ## pool refuses every `acquire` with the reason (`PoolRefused`), and
+  ## `start` raises `PoolSelfTestError` carrying it; a later `start` that
+  ## passes makes it serve again. A warm pool is then filled to its size
+  ## (`refill`). A withheld pool is left alone: no self-test, no connection,
+  ## and it keeps refusing.
+  p.checkOwner()
+  if p.withheld: return
+  p.finishStart(selfTest(p.rotation, p.profile))
+  p.refill()
+
+proc acquire*(p: PgPool): PgConnection =
+  ## Returns an idle connection; an on-demand pool that is not full opens a
+  ## connection instead, and a warm pool never does. When neither applies,
+  ## the call waits until the pool's `acquireTimeoutMs` has passed and
+  ## raises `PoolTimeout`, since nothing on the calling thread can release a
+  ## connection meanwhile (module header, Pools).
+  p.checkOwner()
+  let d = p.beginAcquire()
+  if d.refill:
+    # A warm pool dropped an idle connection that had failed: the refill
+    # replaces it at the program's next `refill`, never here.
+    discard p.requestRefill()
+  case d.kind
+  of acquireIdle:
+    return d.conn
+  of acquireOpen:
+    try:
+      return p.handshake()
+    except CatchableError:
+      p.openFailed()
+      raise
+  of acquireWait:
+    when defined(faststreamsPgTestSwitches):
+      # The fault `refill_in_acquire`: a warm pool's refill runs here.
+      if switchValue(blockingSwitch) == "refill_in_acquire":
+        p.refill()
+        let again = p.beginAcquire()
+        if again.kind == acquireIdle: return again.conn
+    sleepUntil(d.deadline)
+    raise newException(PoolTimeout, p.timeoutMessage)
+
+proc release*(p: PgPool; c: PgConnection) =
+  ## Gives a connection back. A connection that failed, is retired or is
+  ## still inside a transaction is closed instead of reused; a warm pool
+  ## replaces it at the program's next `refill`.
+  p.checkOwner()
+  let d = p.beginRelease(c)
+  if d.refill: discard p.requestRefill()
+  if d.reopenFor != nil:
+    # No caller of this facade waits in a pool's queue (`acquire`), so no
+    # replacement is owed to anyone: give back what the pool counted for it.
+    d.reopenFor.abandoned = true
+    p.openFailed()

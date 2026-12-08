@@ -1,15 +1,18 @@
 # The core and its adapters
 
-The library runs on more than one event loop: `std/asyncdispatch` today, and
-chronos, the event loop of nginx worker processes and blocking code later.
-Each loop has its own futures, timers and way of watching a socket, so the
-library is split in two:
+The library runs on more than one event loop, and without one:
+`std/asyncdispatch` and blocking code today, and chronos and the event loop
+of nginx worker processes later. Each has its own futures, timers and way of
+watching a socket, so the library is split in two:
 
 - **the core** (`src/faststreams_pg/core/`) holds every rule of the library
   and never waits. It holds no future, no timer and no global state;
-- **an adapter** (`src/faststreams_pg/asyncdispatch.nim`) drives the core
-  with one loop's means. It owns the futures its callers await, waits for
-  what the core asks for, and calls the core again.
+- **an adapter** (`src/faststreams_pg/asyncdispatch.nim`,
+  `src/faststreams_pg/blocking.nim`) drives the core with one loop's means.
+  It owns the futures its callers await, waits for what the core asks for,
+  and calls the core again. The blocking facade is the adapter without a
+  loop: it waits in `poll(2)` on the calling thread, and its procedures
+  return their values instead of futures.
 
 An application imports one adapter module, which re-exports the core's
 public types and loop-free procedures (`core/surface.nim`) beside its own
@@ -64,7 +67,8 @@ Their states:
   socket to become writable (`PQconnectStart`'s first status), then calls
   `PQconnectPoll` each time the socket it waits on is ready, until libpq
   reports the connection made or failed. At the deadline, `timedOut` closes
-  the connection and returns the error to raise.
+  the connection and returns the error to raise; `abandon` closes it when
+  the adapter stops waiting for a reason of its own.
 - **A handshake off the loop** (`OffLoopOpen`) is prepared (libpq checked
   to be thread-safe, its connection string bounded by libpq's
   `connect_timeout`, its channel created), then
@@ -82,6 +86,10 @@ Their states:
   ran, frees the connection, and has its outcomes. `step(readable)` is told
   whether the socket became readable since the last step, and reads that
   input first. Row callbacks and notification handlers run inside `step`.
+  An adapter that stops waiting for a batch between two steps calls
+  `abandon`: until the library can cancel a batch on the server and read the
+  rest of it, the connection is closed, so that nothing of the abandoned
+  batch reaches the next one.
 - **A connection** is open, and busy while a batch or a notification wait
   uses it; broken once it failed (it is not used again); retired when its
   holder may finish with it but its pool must close it on release; and
@@ -136,7 +144,10 @@ A pool's decisions are the core's; what waits is the adapter's:
   reusable one out or keeps it, and says whether to schedule the refill or
   to open a connection for a waiting caller.
 - The refill: `requestRefill` says whether to schedule it; on the loop,
-  later, `refillDue` says whether to run `refillProcedure` now.
+  later, `refillDue` says whether to run `refillProcedure` now. The
+  blocking facade, which has no loop to run it later, runs it when the
+  program calls `refill`, and returns from it while the refill waits after
+  a failed replacement.
 - `start` runs the self-test procedure, then `finishStart` records its
   verdict.
 

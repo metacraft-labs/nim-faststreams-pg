@@ -418,6 +418,13 @@ proc timedOut*(o: OnLoopOpen): ref PgDriverError =
   ## returns the error to raise.
   o.fail("timed out after " & $o.timeoutMs & " ms")
 
+proc abandon*(o: OnLoopOpen) =
+  ## The adapter stops waiting for the handshake before it finished, for a
+  ## reason of its own (its caller's future was cancelled, or it could not
+  ## wait for the socket): closes the half-open connection, which also takes
+  ## its socket off the adapter's loop. The adapter raises its own error.
+  o.c.closeConnection()
+
 # Opening off the loop (module header, OPENING A CONNECTION)
 
 type

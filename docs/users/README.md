@@ -11,7 +11,10 @@ command-line tools beside them.
 
 ## What works today
 
-`import faststreams_pg/asyncdispatch` gives a program on `std/asyncdispatch`:
+`import faststreams_pg/asyncdispatch` gives a program on `std/asyncdispatch`
+the following, and `import faststreams_pg/blocking` gives blocking code, such
+as a command-line tool, the same under the same names, each call returning
+its value once it is done:
 
 - connections opened without blocking the event loop, or with their whole
   handshake on a helper thread (`offLoop`), bounded by a connect timeout. A
@@ -37,6 +40,11 @@ command-line tools beside them.
   theirs, each of their operations raises `PgUsageError` before it reaches
   libpq. A program that forks creates its pools after the fork, in each
   process that uses them.
+
+The blocking facade waits in `poll(2)` on the calling thread, so it must
+never run on an event loop's thread. Nothing runs in the background there: a
+warm pool is filled by `start`, and a connection it closed is replaced when
+the program calls `refill`.
 
 ## What it is being built to provide
 

@@ -397,8 +397,12 @@ let cases*: seq[Case] = @[
          t.profile != session,
        run: listenRefusedCase)]
 
+proc caseOnTarget*(t: Target; c: Case): string =
+  ## Names a case on a target, whatever the adapter.
+  t.label & ": " & c.name
+
 proc testName*(a: ConformanceAdapter; t: Target; c: Case): string =
-  a.name & ": " & t.label & ": " & c.name
+  a.name & ": " & caseOnTarget(t, c)
 
 proc expectedCases*(targets: seq[Target]): int =
   ## How many cases the suite holds for `targets`.
@@ -415,15 +419,16 @@ type SuiteRun* = object
 proc runSuite*(a: ConformanceAdapter; targets: seq[Target];
                skip = ""): SuiteRun =
   ## Runs every case on every target it applies to, each as a test named
-  ## by `testName`, and counts them. `skip` names one test not to run: the
-  ## falsifying fault of the count (t_conformance.nim).
+  ## by `testName`, and counts them. `skip` names one case on one target
+  ## (`caseOnTarget`) not to run, on whichever adapter: the falsifying fault
+  ## of the count (t_conformance.nim).
   for t in targets:
     suite "test_conformance_suite_on_every_adapter: " & a.name & ", " &
         t.label:
       for c in cases:
         if not c.applies(t): continue
+        if caseOnTarget(t, c) == skip: continue
         let name = testName(a, t, c)
-        if name == skip: continue
         test name:
           var failures: Failures
           try:

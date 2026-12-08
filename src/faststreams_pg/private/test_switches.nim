@@ -53,6 +53,13 @@
 ##   `no_process_check` lets a child forked from its process use it; and
 ##   `no_threadsafe_check` starts an off-loop handshake's helper thread
 ##   without asking libpq whether it is thread-safe (core/connection.nim).
+## - `FASTSTREAMS_PG_TEST_BLOCKING` injects faults into the blocking facade
+##   (blocking.nim): `no_deadline` waits for a socket or a helper thread
+##   without the core's deadline; `keep_late` never closes the connection of
+##   an off-loop handshake the facade gave up on, nor joins its thread;
+##   `refill_sleeps` sleeps through the refill's wait after a failed
+##   replacement inside the call; and `refill_in_acquire` runs a warm pool's
+##   refill when `acquire` would wait.
 ## - `FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE=0` stands in for a libpq built
 ##   without thread safety: the library reads `PQisthreadsafe()` as 0
 ##   (core/connection.nim). Every libpq the library supports is
@@ -69,6 +76,7 @@ const
   redactSwitch* = "FASTSTREAMS_PG_TEST_REDACT"
   guardSwitch* = "FASTSTREAMS_PG_TEST_GUARD"
   libpqThreadsafeSwitch* = "FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE"
+  blockingSwitch* = "FASTSTREAMS_PG_TEST_BLOCKING"
 
 when defined(faststreamsPgTestSwitches):
   import std/os

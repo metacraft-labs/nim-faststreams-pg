@@ -2,10 +2,10 @@
 
 ## test_conformance_suite_on_every_adapter: the conformance suite
 ## (conformance_suite.nim: batches, both kinds of results, the three profiles, LISTEN
-## and errors) on every adapter of the library. Today that is
-## std/asyncdispatch (adapter_asyncdispatch.nim); each later adapter adds a
-## module like it and an entry in `adapters` below, and the suite runs on it
-## unchanged.
+## and errors) on every adapter of the library: std/asyncdispatch
+## (adapter_asyncdispatch.nim) and the blocking facade (adapter_blocking.nim).
+## Each later adapter adds a module like them and an entry in `adapters`
+## below, and the suite runs on it unchanged.
 ##
 ## The matrix, the same for every adapter, on PostgreSQL 16 and 17:
 ## `session` directly on PostgreSQL; `txPrepared` through PgBouncer in
@@ -25,11 +25,11 @@
 ## - `FASTSTREAMS_PG_TEST_PREPARE=per_use` (a statement prepared again at
 ##   each use in its batch), together with `FASTSTREAMS_PG_TEST_BORROWED=copy`
 ##   (a row callback reads a copy of its row) and
-##   `FASTSTREAMS_PG_TEST_CONFORMANCE_SKIP` naming one test, which the
-##   runner then leaves out: the batch case fails on every target that names
-##   statements and passes on `txUnnamed`'s; the borrowed views case fails
-##   on every target while the borrowed bytes case passes; and the vacuity
-##   guard fails.
+##   `FASTSTREAMS_PG_TEST_CONFORMANCE_SKIP` naming one case on one target,
+##   which the runner then leaves out on every adapter: the batch case fails
+##   on every target that names statements and passes on `txUnnamed`'s; the
+##   borrowed views case fails on every target while the borrowed bytes case
+##   passes; and the vacuity guard fails for every adapter.
 ## - `FASTSTREAMS_PG_TEST_PREPARE=drop_parse_error` (a refused Parse's error
 ##   dropped, and its statement reported aborted): the refused Parse case
 ##   fails on every target that names statements and passes on
@@ -49,18 +49,19 @@ import std/[exitprocs, os, sequtils, strutils, tables, unittest]
 import faststreams_pg/core/surface
 import faststreams_pg/private/test_switches
 import ../harness, ../harness/ports, ../helpers/faults
-import ./conformance_suite, ./adapter_asyncdispatch
+import ./conformance_suite, ./adapter_asyncdispatch, ./adapter_blocking
 
 const
   skipVar = "FASTSTREAMS_PG_TEST_CONFORMANCE_SKIP"
-    ## names a test the runner leaves out: the fault of the vacuity guard
+    ## names a case on a target that the runner leaves out on every
+    ## adapter: the fault of the vacuity guard
   majors = [16, 17]
   schema = "CREATE TABLE conformance_items (id bigserial PRIMARY KEY, " &
            "tag text NOT NULL, qty int4 NOT NULL)"
 
 proc adapters(): seq[ConformanceAdapter] =
   ## Every adapter of the library, as the suite drives it.
-  @[asyncdispatchAdapter()]
+  @[asyncdispatchAdapter(), blockingAdapter()]
 
 type Planned = object
   ## A target of the matrix before the harness gives it an address.
@@ -155,7 +156,7 @@ if not isChild():
   let failedStatement = caseNamed("errors: a failing statement")
   let refusedParse = caseNamed("errors: a Parse the server refuses")
   let owned = caseNamed("owned results:")
-  let skipped = testName(adapters()[0], Target(label: servers[0].label), owned)
+  let skipped = caseOnTarget(Target(label: servers[0].label), owned)
 
   type Fault = object
     env: seq[(string, string)]
