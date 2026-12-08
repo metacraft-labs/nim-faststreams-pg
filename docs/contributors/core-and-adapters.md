@@ -21,6 +21,7 @@ which an application never calls.
 | Module                     | Holds                                                                                       |
 | -------------------------- | ------------------------------------------------------------------------------------------- |
 | `core/types.nim`           | Profiles, statements, parameters, batch items and outcomes, owned results, borrowed rows.   |
+| `core/ownership.nim`       | The thread and process an object belongs to, and the check that refuses its use elsewhere.  |
 | `core/connection.nim`      | `PgConnection`; opening one on the loop or on a helper thread; closing; notifications.      |
 | `core/batch.nim`           | The batch state machine: queueing, flushing, reading results, the record of prepared names. |
 | `core/procedures.nim`      | Procedures: what takes several connections and batches in a row, written once (below).      |
@@ -59,8 +60,9 @@ Their states:
   `PQconnectPoll` each time the socket it waits on is ready, until libpq
   reports the connection made or failed. At the deadline, `timedOut` closes
   the connection and returns the error to raise.
-- **A handshake off the loop** (`OffLoopOpen`) is prepared (its connection
-  string bounded by libpq's `connect_timeout`, its channel created), then
+- **A handshake off the loop** (`OffLoopOpen`) is prepared (libpq checked
+  to be thread-safe, its connection string bounded by libpq's
+  `connect_timeout`, its channel created), then
   started on a helper thread with a `WakeProc` that wakes the adapter's loop
   once the result is in the channel. The adapter waits for that until the
   handshake's `deadline`. It then `receive`s the result, and either `adopt`s
@@ -83,6 +85,17 @@ Their states:
 When the core closes a connection, it first calls `unbind` on the adapter's
 `ConnBinding` (the adapter's hold on the socket), so the adapter can take
 the socket off its loop before libpq closes it.
+
+## The contract: ownership
+
+A connection and a pool belong to the thread and the process that created
+them (`core/ownership.nim`): the socket is registered with that thread's
+loop, libpq's state is used without locks, and a process forked from it
+shares its sockets. Each records its owner when it is created. An adapter
+calls `checkOwner` first in each of its operations, before it reaches libpq
+or its loop, and the core's own operations that touch libpq (`close`,
+`transactionStatus`, `backendPid`, a pool's `close` and `withhold`) check it
+too. Anywhere else they raise `PgUsageError`.
 
 ## The contract: procedures
 

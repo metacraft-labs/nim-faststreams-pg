@@ -54,6 +54,13 @@
 ## would keep it for the operating system's TCP connect timeout: one more
 ## stuck thread for every retry while an outage lasts.
 ##
+## A connection belongs to the thread and the process that opened it
+## (core/ownership.nim): its operations raise `PgUsageError` anywhere else.
+## The only time the library itself moves a connection between threads is
+## while a helper thread opens it, and libpq allows that only when it was
+## built thread-safe, which the library checks before it starts the thread
+## (`PQisthreadsafe`, https://www.postgresql.org/docs/17/libpq-threading.html).
+##
 ## A connection error names the target as libpq reads it, with the password
 ## and every other secret masked (private/conninfo.nim), so that it can be
 ## logged. A connection string libpq cannot parse is refused before anything
@@ -70,7 +77,7 @@
 
 import std/[monotimes, options, strutils, tables, times]
 import ../private/[conninfo, libpq]
-import ./types
+import ./[types, ownership]
 when defined(faststreamsPgTestSwitches):
   import std/os
   import ../private/test_switches
@@ -106,6 +113,7 @@ type
     retire*: bool   ## its holder may go on using it, but the pool closes it on release
     subscribers: Table[string, seq[NotifyHandler]]
     preparedLimit: int
+    owner: Owner    ## the thread and process that opened it (core/ownership.nim)
 
 method unbind*(b: ConnBinding) {.base, gcsafe.} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -151,7 +159,14 @@ proc newConnection*(conninfo: string; profile: PoolProfile;
                       "08001")
   PgConnection(profile: profile, target: shown.get, binding: binding,
                preparedLimit: (if profile ==
-                   session: SessionStatementCache else: high(int)))
+                   session: SessionStatementCache else: high(int)),
+               owner: currentOwner())
+
+proc checkOwner*(c: PgConnection) =
+  ## Raises `PgUsageError` unless the caller is the thread, in the process,
+  ## that opened `c` (core/ownership.nim). Every operation that reaches
+  ## libpq or the adapter's loop checks it first.
+  checkOwner(c.owner, "the connection to " & c.target)
 
 proc binding*(c: PgConnection): ConnBinding = c.binding
   ## The adapter's hold on the connection's socket.
@@ -182,7 +197,10 @@ proc closeConnection*(c: PgConnection) =
   c.broken = true
 
 proc close*(c: PgConnection) =
-  ## Closes the connection; it is not used again.
+  ## Closes the connection; it is not used again. Raises `PgUsageError` on
+  ## another thread, or in a forked child, whose closing it would end the
+  ## parent's session (core/ownership.nim).
+  c.checkOwner()
   c.closeConnection()
 
 proc isOpen*(c: PgConnection): bool = not c.conn.isNil and not c.broken
@@ -191,9 +209,11 @@ proc backendPid*(c: PgConnection): int =
   ## The backend process id the server reported when the connection opened.
   ## Through PgBouncer it is not a server process's id; ask
   ## `SELECT pg_backend_pid()` for that.
+  c.checkOwner()
   int(PQbackendPID(c.conn))
 
 proc transactionStatus*(c: PgConnection): PGTransactionStatusType =
+  c.checkOwner()
   PQtransactionStatus(c.conn)
 
 proc preparedNames*(c: PgConnection): seq[string] =
@@ -359,12 +379,31 @@ proc handshakeThread(a: HandshakeArgs) {.thread.} =
   a.ch[].send(o)
   a.wake(a.wakeCtx)
 
+proc requireThreadSafeLibpq() =
+  ## Raises `PgUsageError` when libpq was built without thread safety, with
+  ## which a connection must not be handed from one thread to another
+  ## (module header).
+  var threadSafe = PQisthreadsafe() == 1
+  when defined(faststreamsPgTestSwitches):
+    # The stand-in for a libpq that is not thread-safe, and the fault of
+    # test_ownership_guard: the library does not ask
+    # (private/test_switches.nim).
+    if switchValue(libpqThreadsafeSwitch) == "0": threadSafe = false
+    if switchValue(guardSwitch) == "no_threadsafe_check": threadSafe = true
+  if not threadSafe:
+    raise usageError("libpq reports that it is not thread-safe " &
+                     "(PQisthreadsafe), so no helper thread can open a " &
+                     "connection for the loop: open it on the loop, or link " &
+                     "a thread-safe libpq")
+
 proc prepareOffLoop*(c: PgConnection; conninfo: string;
                      timeoutMs: int): OffLoopOpen =
   ## A handshake of `c` for a helper thread, with its channel; `startThread`
-  ## starts it. The thread's connection string carries libpq's own time
-  ## limit as well, so the handshake still ends after the loop stops waiting
-  ## for it (module header, OPENING A CONNECTION).
+  ## starts it. Raises `PgUsageError`, before anything else, when libpq is
+  ## not thread-safe (module header). The thread's connection string carries
+  ## libpq's own time limit as well, so the handshake still ends after the
+  ## loop stops waiting for it (module header, OPENING A CONNECTION).
+  requireThreadSafeLibpq()
   var bounded = withConnectTimeout(conninfo, timeoutMs)
   when defined(faststreamsPgTestSwitches):
     # The fault of test_off_loop_handshake_ends_after_its_loop_gave_up:

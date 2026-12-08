@@ -55,11 +55,22 @@ type
     res: libpq.PGresult
     row: cint
 
-  PgDriverError* = object of CatchableError
+  PgError* = object of CatchableError
+    ## The base of the library's own errors. `sqlState` is the server's
+    ## SQLSTATE, one the library assigns, or empty.
+    sqlState*: string
+
+  PgDriverError* = object of PgError
     ## Raised when a statement or the connection fails. `sqlState` holds the
     ## server's SQLSTATE, or `08006` when the connection was lost and `08001`
     ## when it could not be made.
-    sqlState*: string
+
+  PgUsageError* = object of PgError
+    ## A programming error, raised before anything reaches libpq: a
+    ## connection or a pool used from a thread other than the one that
+    ## created it, or in a process forked from the one that created it
+    ## (core/ownership.nim), or a helper thread needed from a libpq that is
+    ## not thread-safe. `sqlState` is empty.
 
   PgPipelineAborted* = object of PgDriverError
     ## A statement the server did not run because one before it in the same
@@ -159,6 +170,9 @@ proc item*(sql: string; params: openArray[PgParam] = []): BatchItem =
 proc driverError*(msg, sqlState: string): ref PgDriverError =
   result = newException(PgDriverError, msg)
   result.sqlState = sqlState
+
+proc usageError*(msg: string): ref PgUsageError =
+  newException(PgUsageError, msg)
 
 proc raiseFor*(o: Outcome) =
   ## Raises the statement's error when its outcome is not `ok`:

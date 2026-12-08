@@ -11,7 +11,7 @@
 
 import ./[types, connection, rotating_target, pool, verified_tls]
 
-export types except borrowedRow, driverError
+export types except borrowedRow, driverError, usageError
 export connection.PgConnection, connection.close, connection.isOpen,
   connection.backendPid, connection.transactionStatus,
   connection.preparedNames, connection.channels, connection.withConnectTimeout

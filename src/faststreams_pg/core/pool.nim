@@ -11,6 +11,10 @@
 ## core/selftest.nim): a pool whose self-test failed refuses every `acquire`
 ## with the reason.
 ##
+## A pool belongs to the thread and the process that created it, as its
+## connections do (core/ownership.nim): its operations raise `PgUsageError`
+## on any other thread, and in a process forked from its own.
+##
 ## A connection that failed, or that comes back still inside a transaction,
 ## is closed instead of being reused: with transaction pooling, one caller's
 ## transaction must never reach the server connection the next caller gets.
@@ -61,7 +65,7 @@
 
 import std/[deques, monotimes, random, sysrand, times]
 import ../private/libpq
-import ./[types, connection, procedures, rotating_target]
+import ./[types, connection, ownership, procedures, rotating_target]
 
 type
   PoolBinding* = ref object of RootObj
@@ -102,6 +106,7 @@ type
     closed: bool       ## set by `close`, cleared by the next `start`
     jitter*: Jitter    ## where the random fraction of the step comes from; nil means `rng`
     rng: Rand          ## this pool's own random generator (module header)
+    owner: Owner       ## the thread and process that created it (core/ownership.nim)
 
   AcquireKind* = enum
     acquireIdle ## `conn` is an idle connection for the caller
@@ -168,10 +173,16 @@ proc createPool*(name, target: string; profile: PoolProfile; maxSize: int;
   PgPool(name: name, rt: newRotatingTarget(target, reresolve, offLoopConnect),
          binding: binding, profile: profile, maxSize: maxSize,
          acquireTimeoutMs: acquireTimeoutMs, waiters: initDeque[PoolWaiter](),
-         warm: warm, rng: poolRand())
+         warm: warm, rng: poolRand(), owner: currentOwner())
 
 proc binding*(p: PgPool): PoolBinding = p.binding
   ## The adapter's state for the pool.
+
+proc checkOwner*(p: PgPool) =
+  ## Raises `PgUsageError` unless the caller is the thread, in the process,
+  ## that created `p` (module header). Every operation of the pool checks
+  ## it first.
+  checkOwner(p.owner, "pool " & p.name)
 
 proc refillWaitMs*(p: PgPool; failures: int): int =
   ## How long the refill waits after `failures` failed replacements in a
@@ -190,6 +201,7 @@ proc idleCount*(p: PgPool): int = p.idle.len
 proc withhold*(p: PgPool; reason: string) =
   ## Marks the pool as withheld (module header): it will not start, and every
   ## `acquire` is refused with `reason`.
+  p.checkOwner()
   p.withheld = true
   p.refused = reason
 
@@ -197,6 +209,7 @@ proc close*(p: PgPool) =
   ## Closes the idle connections. A warm pool also stops refilling until the
   ## next `start`; a replacement still being opened is closed when it
   ## arrives.
+  p.checkOwner()
   p.closed = true
   for c in p.idle: c.closeConnection()
   p.open -= p.idle.len

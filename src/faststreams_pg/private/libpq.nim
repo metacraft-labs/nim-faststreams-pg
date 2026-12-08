@@ -70,6 +70,11 @@ const
 proc isNil*(c: PGconn): bool {.borrow.}
 proc isNil*(r: PGresult): bool {.borrow.}
 
+# Whether libpq was built thread-safe, which handing a connection from a
+# helper thread to another thread needs
+# (https://www.postgresql.org/docs/17/libpq-threading.html)
+proc PQisthreadsafe*(): cint {.importc, cdecl.}
+
 # Opening and closing a connection
 proc PQconnectdb*(conninfo: cstring): PGconn {.importc, cdecl.}
 proc PQconnectStart*(conninfo: cstring): PGconn {.importc, cdecl.}

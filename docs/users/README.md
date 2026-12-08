@@ -28,7 +28,12 @@ command-line tools beside them.
 - a policy that refuses, before connecting, a connection string that does not
   verify the server's certificate and name. A pool whose connection string
   it refuses when the pool starts fails its self-test, and refuses every
-  `acquire` with the policy's reason.
+  `acquire` with the policy's reason;
+- connections and pools that belong to the thread and the process that
+  created them: used from another thread, or in a process forked from
+  theirs, each of their operations raises `PgUsageError` before it reaches
+  libpq. A program that forks creates its pools after the fork, in each
+  process that uses them.
 
 ## What it is being built to provide
 

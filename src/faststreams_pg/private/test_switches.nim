@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ## Test switches: the faults the test suite injects into the library to show
-## that each test can fail, and one stand-in for work a test cannot make slow
-## on cue.
+## that each test can fail, and stand-ins for what a test cannot bring about
+## on cue: work that is slow, and a libpq that is not thread-safe.
 ##
 ## They exist only in a build with `-d:faststreamsPgTestSwitches`, which the
 ## test programs are compiled with (tests/config.nims). Every read of a
@@ -45,6 +45,17 @@
 ##   connection string only in a whitespace-separated token that begins with
 ##   `password=`, and shows the rest of the string as written
 ##   (private/conninfo.nim).
+## - `FASTSTREAMS_PG_TEST_GUARD` injects faults into the checks that keep a
+##   connection or a pool on its own thread and process
+##   (core/ownership.nim): `no_thread_check` lets another thread use it,
+##   `no_process_check` lets a child forked from its process use it; and
+##   `no_threadsafe_check` starts an off-loop handshake's helper thread
+##   without asking libpq whether it is thread-safe (core/connection.nim).
+## - `FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE=0` stands in for a libpq built
+##   without thread safety: the library reads `PQisthreadsafe()` as 0
+##   (core/connection.nim). Every libpq the library supports is
+##   thread-safe, so no other way shows what the library does with one that
+##   is not.
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"
@@ -54,6 +65,8 @@ const
   reresolveSwitch* = "FASTSTREAMS_PG_TEST_RERESOLVE"
   verifiedTlsSwitch* = "FASTSTREAMS_PG_TEST_VERIFIED_TLS"
   redactSwitch* = "FASTSTREAMS_PG_TEST_REDACT"
+  guardSwitch* = "FASTSTREAMS_PG_TEST_GUARD"
+  libpqThreadsafeSwitch* = "FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE"
 
 when defined(faststreamsPgTestSwitches):
   import std/os
