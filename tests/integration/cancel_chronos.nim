@@ -337,10 +337,13 @@ proc foreignCanceller*(target, tag: string): ForeignCancellerSeen =
 proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   ## The scenario of t_callback_release.nim: on a pool of one connection,
   ## the row callback of a batch in flight releases the batch's connection
-  ## at the first row (`way` "release") or closes it ("close").
+  ## at the first row (`way` "release"), closes it ("close"), or triggers
+  ## the batch's `Canceller` ("cancel"), after which the connection is
+  ## released while it drains.
   let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
   waitFor p.start()
   let c = waitFor p.acquire()
+  let canceller = newCanceller()
   var calls = 0
   var inFlight = false
   var askedAt, endedAt: MonoTime
@@ -349,8 +352,12 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
     if calls == 1:
       inFlight = c.busy
       askedAt = getMonoTime()
-      if way == "release": p.release(c) else: c.close()
-  let fut = c.forEachRow(rowsThenSleep(tag), [], onRow)
+      case way
+      of "release": p.release(c)
+      of "cancel": canceller.cancel()
+      else: c.close()
+  let fut = c.runBatch(@[item(statement(rowsThenSleep(tag)), [], onRow)],
+                       canceller = canceller)
   fut.addCallback(proc (udata: pointer) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
       endedAt = getMonoTime())
@@ -361,17 +368,18 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   result.inFlight = inFlight
   result.callbacks = calls
   result.endedAfterMs = msBetween(askedAt, endedAt)
-  if way == "release":
-    result.back = eventually(proc (): bool = p.stats.idle == 1, 5.0)
-  else:
+  if way == "close":
     result.closed = not c.isOpen
     p.release(c)
+  else:
+    if way == "cancel": p.release(c) # while it drains: taken back once drained
+    result.back = eventually(proc (): bool = p.stats.idle == 1, 5.0)
   result.drain = c.lastDrain
   result.statsAfter = p.stats
   try:
     let next = waitFor p.acquire(deadlineIn(5000.milliseconds))
-    # After a release the same connection, after a close a new one.
-    let expected = if way == "release": next == c else: next != c
+    # After an abandonment the same connection, after a close a new one.
+    let expected = if way == "close": next != c else: next == c
     result.serves = expected and
         (waitFor next.query("SELECT 'served'")).rows[0].values[0] ==
         some("served")

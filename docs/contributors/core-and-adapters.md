@@ -364,7 +364,11 @@ Either can be triggered while the batch's own `step` runs, from a row
 callback, so neither abandons the batch there and then: each only asks for
 it, and the adapter abandons the batch after the step returns, or as soon
 as its wait is woken. The core's `step` and `abandon` therefore never run
-inside each other. The blocking facade has no `Canceller`, since nothing but
+inside each other. The adapter records the request on the connection
+(`askAbandon`), and the step that runs that code calls no row callback and
+no notification handler again, for the rows and notifications libpq has
+read already, reads nothing more, and returns (`abandonAsked`), as it does
+for a close (below); `abandon` clears the request. The blocking facade has no `Canceller`, since nothing but
 the call runs on its thread to trigger one. But the batch's own row
 callbacks and notification handlers run there, inside the call, and can
 release its connection: the facade keeps the batch in flight on its binding

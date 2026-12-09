@@ -88,7 +88,10 @@
 ## batch in flight through the
 ## batch's adapter (`CancelListener`, `wake`), which abandons the batch once
 ## its own step has returned: `cancel` may be called from a row callback,
-## inside that step. A `Canceller` belongs to the thread that created it, as
+## inside that step, which then calls no row callback and no notification
+## handler again, reads nothing more and returns (core/connection.nim,
+## `abandonAsked`), as it does after a release from such code. A
+## `Canceller` belongs to the thread that created it, as
 ## connections do (core/ownership.nim): `cancel` raises `PgUsageError` on
 ## another thread, and an adapter refuses a batch given another thread's
 ## canceller with `PgUsageError`, before anything is sent (`checkOwner`),
@@ -114,7 +117,10 @@
 ## accept a batch given a `Canceller` another thread created
 ## (`checkOwner`); and, in the adapters, `drain_wait_ignores_canceller` has
 ## a batch wait out an earlier batch's drain although its `Canceller` was
-## triggered meanwhile.
+## triggered meanwhile; and in the core, `callbacks_after_abandon` lets a
+## batch's step go on calling its row callbacks and notification handlers
+## after a release or its `Canceller` asked for it to be abandoned
+## (core/connection.nim, `abandonAsked`).
 
 import std/[monotimes, options, strutils, times]
 import ../private/libpq
@@ -418,7 +424,9 @@ proc abandon*(r: BatchRun): Drain =
   ## it into a drain, which sends the cancel at once, and returns it for the
   ## adapter to drive (module header); nil when the batch has ended, which
   ## leaves nothing to do. The connection is draining from then on, and is
-  ## counted in its pool's `draining`.
+  ## counted in its pool's `draining`. Either way the request to abandon it
+  ## (core/connection.nim, `abandonAsked`) has been met.
+  r.conn.clearAbandon()
   if r.ended: return nil
   let c = r.conn
   r.startDraining()

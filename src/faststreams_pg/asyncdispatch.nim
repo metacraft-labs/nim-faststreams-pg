@@ -165,6 +165,9 @@ type
     ## ABANDONING A BATCH); also a batch that waits for an earlier batch's
     ## drain before it starts, which its `Canceller` can end (`waitForDrain`).
     abandoned: ref PgCancelled ## set once it is to be abandoned
+    # The batch's connection; nil for a batch that waits for a drain, which
+    # has no step to stop.
+    conn: PgConnection
     woken: Future[void] ## completed then, to end the batch's wait
 
   AsyncPool = ref object of PoolBinding
@@ -250,6 +253,10 @@ proc abandonWith(f: Flight; e: ref PgCancelled) =
   ## A BATCH): its `runBatch` does so once its step has returned.
   if f.abandoned != nil: return
   f.abandoned = e
+  # Its step, if one runs now (the request came from a row callback or a
+  # notification handler), runs none of that code again and returns
+  # (core/connection.nim, `abandonAsked`).
+  if f.conn != nil: f.conn.askAbandon()
   # `complete` queues the future's callbacks through the dispatcher's
   # callSoon hook, a procedure variable, which Nim assumes can raise
   # anything; the dispatcher's own hook only appends to its queue.
@@ -821,7 +828,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
     except DispatcherError as e:
       raise c.watchLost(e)
   let run = c.beginBatch(items, deadline.at)
-  let flight = Flight(woken: newFuture[void]("pg.abandoned"))
+  let flight = Flight(conn: c, woken: newFuture[void]("pg.abandoned"))
   b.flight = flight
   if canceller != nil: canceller.listen(flight)
   var timer: Future[void] = nil # the deadline, one timer for the whole batch

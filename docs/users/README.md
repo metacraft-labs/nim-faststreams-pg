@@ -70,7 +70,9 @@ once it is done:
   canceller fails with `PgUsageError`, before anything is sent. A row
   callback may release its batch's connection on every adapter, the
   blocking facade included, where the call then drains the batch before it
-  raises `PgCancelled`. A row callback or a notification handler may also
+  raises `PgCancelled`; a row callback may trigger its batch's canceller
+  too. Once it has done either, it is not called again, nor is a
+  notification handler, for that batch. A row callback or a notification handler may also
   close its batch's connection: the batch then stops reading and fails with
   `PgConnectionError` (`08003`), and the pool replaces the connection when
   it is released. On an event loop, a connection closed by another task

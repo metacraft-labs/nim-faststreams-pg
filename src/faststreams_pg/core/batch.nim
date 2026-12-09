@@ -271,6 +271,7 @@ proc beginBatch*(c: PgConnection; items: seq[BatchItem];
   if c.busy or c.draining:
     raise usageError("the connection is in use by another operation")
   c.busy = true
+  c.clearAbandon()
   var queued = false
   try:
     let r = BatchRun(c: c, outcomes: newSeq[Outcome](items.len),
@@ -475,6 +476,14 @@ proc advance(r: BatchRun; readable: bool): Need =
     # `step` closes it on its way out (core/connection.nim, CLOSING A
     # CONNECTION).
     if c.closeAsked: raise c.closedInStep()
+    # Or for the batch to be abandoned (a release, or the batch's
+    # `Canceller`; core/cancel.nim, ABANDONING A BATCH): the step returns
+    # without calling the caller's code again, for the rows or the
+    # notifications libpq has already read, and its adapter abandons the
+    # batch, whose drain reads the rest. A batch that has read its Sync has
+    # ended, and is left to end.
+    if c.abandonAsked and not r.draining and r.phase != bpDone:
+      return Need(wait: waitRead, fd: c.heldSocket, deadline: r.waitDeadline)
     case r.phase
     of bpFlush:
       # Push out everything libpq has queued, reading meanwhile (module
@@ -538,7 +547,11 @@ proc step*(r: BatchRun; readable: bool): Need =
   ## once that code has returned, closes the connection on its way out, and
   ## raises `PgConnectionError` (08003), or what that code raised after it
   ## asked; the batch has then ended (core/connection.nim, CLOSING A
-  ## CONNECTION). A step that finds the connection closed by other code
+  ## CONNECTION). Once a release or the batch's `Canceller` has asked for
+  ## the batch to be abandoned (`abandonAsked`), the step calls no row
+  ## callback and no notification handler, reads nothing more, and returns
+  ## a need that its adapter does not wait for: it abandons the batch
+  ## (core/cancel.nim, ABANDONING A BATCH). A step that finds the connection closed by other code
   ## while the batch waited raises `PgConnectionError` (08003) too, and the
   ## batch has ended.
   let c = r.c
@@ -563,6 +576,7 @@ proc step*(r: BatchRun; readable: bool): Need =
     c.followSocket()
     if not r.draining and (not returned or result.wait == waitNone):
       c.busy = false
+      c.clearAbandon() # the batch has ended: nothing is left to abandon
 
 proc timedOut*(r: BatchRun): ref PgDeadlineExceeded =
   ## The batch's deadline passed before it ended: returns the error its

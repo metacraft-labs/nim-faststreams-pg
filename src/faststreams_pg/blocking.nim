@@ -754,5 +754,8 @@ proc release*(p: PgPool; c: PgConnection) =
     if switchValue(cancelSwitch) == "release_ignores_flight": inFlight = false
   if inFlight:
     b.pendingRelease = p # finished by `runBatch`
+    # The step that runs the caller's code runs none of it again, and
+    # returns (core/connection.nim, `abandonAsked`).
+    c.askAbandon()
     return
   p.finishRelease(c)

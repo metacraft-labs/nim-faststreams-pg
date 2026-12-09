@@ -158,6 +158,10 @@
 ##   connection: the std/asyncdispatch adapter does not wake its wait, and
 ##   the core reads the closed connection as a lost one (08006) instead of
 ##   failing with 08003 (core/connection.nim, `closeStrands`);
+##   `callbacks_after_abandon` lets a batch's step go on calling its row
+##   callbacks and notification handlers, for what libpq has read already,
+##   after a release or the batch's `Canceller` asked for the batch to be
+##   abandoned (core/connection.nim, `abandonAsked`);
 ##   and in the core, `ignore_canceller` triggers a `Canceller` without
 ##   waking the batches it was given, `canceller_checked_early` looks
 ##   at a batch's `Canceller` only before the batch waits for an earlier

@@ -249,6 +249,10 @@ type
     # the code has returned.
     stepping: bool
     closeAsked: bool
+    # A release or the batch's `Canceller` asked for the batch in flight to
+    # be abandoned (core/cancel.nim, ABANDONING A BATCH): its step runs none
+    # of the caller's code from then on.
+    abandonAsked: bool
 
 method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -494,6 +498,30 @@ proc closeAsked*(c: PgConnection): bool = c.closeAsked
   ## closed (`close`), which the step does once that code has returned.
 
 proc `closeAsked=`*(c: PgConnection; value: bool) = c.closeAsked = value
+
+proc abandonAsked*(c: PgConnection): bool =
+  ## A release or the batch's `Canceller` asked for the batch in flight to
+  ## be abandoned, which its adapter does once the batch's step has returned
+  ## (core/cancel.nim, ABANDONING A BATCH). From then on the step calls no
+  ## row callback and no notification handler, reads nothing more, and
+  ## returns; `abandon` clears it. Always false in a test build under the
+  ## fault `callbacks_after_abandon` (private/test_switches.nim), under
+  ## which the step goes on running that code.
+  when defined(faststreamsPgTestSwitches):
+    if switchValue(cancelSwitch) == "callbacks_after_abandon": return false
+  c.abandonAsked
+
+proc askAbandon*(c: PgConnection) =
+  ## An adapter records that the batch in flight on `c` is to be abandoned
+  ## (`abandonAsked`).
+  c.abandonAsked = true
+
+proc clearAbandon*(c: PgConnection) =
+  ## The batch the request was for has been abandoned, or has ended.
+  c.abandonAsked = false
+
+proc heldSocket*(c: PgConnection): cint = c.socket
+  ## The socket last named to the adapter; -1 for none.
 
 proc preparedSet*(c: PgConnection): var OrderedTable[string, bool] =
   ## The statement names the connection has prepared, oldest first: the
@@ -936,9 +964,10 @@ proc adopt*(o: OffLoopOpen): cint =
 proc dispatchNotifications*(c: PgConnection) =
   ## Hands every notification libpq has collected to the handlers of its
   ## channel; inside a batch's step, none after a handler asked for the
-  ## connection to be closed, and none once a handler closed it (module
-  ## header, CLOSING A CONNECTION).
-  while not c.closeAsked and not c.conn.isNil:
+  ## connection to be closed or for its batch to be abandoned
+  ## (`abandonAsked`), and none once a handler closed it (module header,
+  ## CLOSING A CONNECTION).
+  while not c.closeAsked and not c.abandonAsked and not c.conn.isNil:
     let n = PQnotifies(c.conn)
     if n.isNil: break
     let channel = $n.relname
@@ -951,7 +980,7 @@ proc dispatchNotifications*(c: PgConnection) =
     # THE SOCKET).
     c.followSocket()
     for h in c.subscribers.getOrDefault(channel):
-      if c.closeAsked or c.conn.isNil: break
+      if c.closeAsked or c.abandonAsked or c.conn.isNil: break
       h(channel, payload, pid)
 
 proc consumeInput*(c: PgConnection) =

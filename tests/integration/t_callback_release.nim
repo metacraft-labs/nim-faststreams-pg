@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ## test_release_or_close_from_a_row_callback: a row callback may release or
-## close the connection of its own batch, on every adapter, and the batch
-## then ends at once, its pool left consistent, without anything touching
-## the libpq connection after it was freed. The callback runs inside the
-## batch's step, which goes on with the connection once the callback
-## returns, so a release or a close there only asks, and is carried out
-## once the step has stopped (src/faststreams_pg/core/connection.nim,
+## close the connection of its own batch, on every adapter, or trigger the
+## batch's `Canceller`, on the event-loop adapters, and the batch then ends
+## at once, its pool left consistent, without anything touching the libpq
+## connection after it was freed, and without the callback running again.
+## The callback runs inside the batch's step, which goes on with the
+## connection once the callback returns, so a release, a `Canceller` or a
+## close there only asks, and is carried out once the step has stopped
+## (src/faststreams_pg/core/connection.nim,
 ## CLOSING A CONNECTION; src/faststreams_pg/core/cancel.nim, ABANDONING A
 ## BATCH; src/faststreams_pg/blocking.nim, Releasing from a callback).
 ##
@@ -25,7 +27,13 @@
 ##   pool's counters are then exactly one connection opened, open and idle,
 ##   one handshake at most at once, one cancel sent, nothing draining, no
 ##   deadline expired and nothing closed after a cancel; and the next
-##   `acquire` lends that same connection, which serves.
+##   `acquire` lends that same connection, which serves. The callback ran
+##   only that once: the step called it for none of the rows it had read
+##   already.
+## - TRIGGERS THE BATCH'S `Canceller` (std/asyncdispatch and chronos; the
+##   blocking facade has none), the batch run with `runBatch` given it. As
+##   for a release, with the connection released once the batch has
+##   failed, while it drains.
 ## - CLOSES the connection. The batch fails with `PgConnectionError`, 08003,
 ##   saying that the connection was closed while its batch ran; the
 ##   callback ran only that once, since the batch read nothing more; the
@@ -37,7 +45,8 @@
 ## On a quiet host (tests/helpers/quiet.nim; NOT MEASURED otherwise), each
 ## batch ends within 100 ms of the release or the close, and on the
 ## blocking facade a release within the cancel grace period (2 s), since
-## that call drains the batch before it returns.
+## that call drains the batch before it returns. (A `Canceller`'s case is
+## bounded like a release's on an event loop.)
 ##
 ## THE WATCHDOG. Each scenario runs in a process of its own: this program,
 ## run again (tests/helpers/faults.nim, `runChild`) with
@@ -66,7 +75,13 @@
 ## fails the close scenarios on every adapter: under either the step goes
 ## on with the libpq connection that frees, and whatever that does (a hang
 ## the watchdog ends, a crash, or another error) fails the scenario. Each
-## leaves the other way's scenarios passing.
+## leaves the other way's scenarios passing. `callbacks_after_abandon` (a
+## step goes on calling the row callback after a release or a `Canceller`
+## asked for its batch to be abandoned) fails the callback-once tests of
+## the release and `Canceller` scenarios on every adapter, since the first
+## rows arrive together, PostgreSQL sending its output in 8 kB pieces
+## (cancel_scenarios.nim, `rowsThenSleep`), and leaves every other test
+## passing.
 ##
 ## Stand-ins: none. A real PostgreSQL; `pg_sleep` stands for a slow
 ## statement.
@@ -87,12 +102,12 @@ const
     ## Begins the line on which a scenario's process prints what it saw.
   watchdogMs = 10_000
     ## How long a scenario's process may run before it is killed.
-  faultRunMs = 150_000
+  faultRunMs = 240_000
     ## How long a fault run of this program may take, watchdogs included.
 
 type
   Scenario = object
-    adapter, way: string ## `way` is "release" or "close"
+    adapter, way: string ## `way` is "release", "cancel" or "close"
     run: proc (target, way, tag: string): CallbackSeen {.nimcall.}
 
   ScenarioRun = object
@@ -103,22 +118,27 @@ type
     seen: CallbackSeen
 
 proc scenarios(): seq[Scenario] =
-  for way in ["release", "close"]:
+  for way in ["release", "cancel", "close"]:
     result.add Scenario(adapter: "asyncdispatch", way: way,
                         run: cancel_asyncdispatch.endedFromCallback)
     result.add Scenario(adapter: "chronos", way: way,
                         run: cancel_chronos.endedFromCallback)
-    result.add Scenario(adapter: "blocking", way: way,
-                        run: cancel_blocking.endedFromCallback)
+    if way != "cancel": # the blocking facade has no `Canceller`
+      result.add Scenario(adapter: "blocking", way: way,
+                          run: cancel_blocking.endedFromCallback)
 
 proc key(s: Scenario): string = s.adapter & "-" & s.way
-proc label(s: Scenario): string = s.adapter & ", a " & s.way & " from a row callback"
+proc label(s: Scenario): string =
+  let what = if s.way == "cancel": "a Canceller triggered" else: "a " & s.way
+  s.adapter & ", " & what & " from a row callback"
 proc endsName(s: Scenario): string =
   label(s) & ": the batch ends at once, with " &
-    (if s.way == "release": "PgCancelled" else: "PgConnectionError 08003")
+    (if s.way == "close": "PgConnectionError 08003" else: "PgCancelled")
 proc poolName(s: Scenario): string =
   label(s) & ": the pool is left consistent, " &
-    (if s.way == "release": "the connection drained and back" else: "the connection closed")
+    (if s.way == "close": "the connection closed" else: "the connection drained and back")
+proc onceName(s: Scenario): string =
+  label(s) & ": the callback runs no more once the batch is abandoned"
 proc vacuityName(s: Scenario): string =
   label(s) & ": vacuity: the batch was in flight when its callback ran"
 const timingName = "each batch ends within its bound of the release or the close (a timing bound)"
@@ -186,7 +206,7 @@ try:
         if not r.finished:
           checkpoint r.trouble & "; it printed:\n" & indent(r.output, 6)
         check r.finished
-        if s.way == "release":
+        if s.way != "close":
           check r.seen.raised.kind == "PgCancelled"
           check r.seen.raised.sqlState == ""
         else:
@@ -198,7 +218,7 @@ try:
         check r.finished
         let st = r.seen.statsAfter
         checkpoint $st
-        if s.way == "release":
+        if s.way != "close":
           check r.seen.back
           check r.seen.drain.ended and r.seen.drain.kept
           check r.seen.drain.cancelCompleted
@@ -210,10 +230,14 @@ try:
           check not r.seen.drain.ended
           check st == PoolStats(opened: 1, maxHandshaking: 1)
         check r.seen.serves
+      if s.way != "close":
+        test onceName(s):
+          check r.finished
+          check r.seen.callbacks == 1
       test vacuityName(s):
         check r.finished
         check r.seen.inFlight and r.seen.callbacks >= 1
-        if s.way == "release": check r.seen.drain.sqlState == "57014"
+        if s.way != "close": check r.seen.drain.sqlState == "57014"
     test timingName:
       if not (before.quiet and after.quiet):
         echo "    NOT MEASURED: the host was not quiet (", before.describe,
@@ -235,18 +259,29 @@ if not isChild():
   type Fault = object
     name: string
     mustFail, mustPass: seq[string]
-  var releases, closes: seq[Scenario]
+  var releases, cancels, closes: seq[Scenario]
   for s in scenarios():
-    if s.way == "release": releases.add s else: closes.add s
+    case s.way
+    of "release": releases.add s
+    of "cancel": cancels.add s
+    else: closes.add s
   proc names(ss: seq[Scenario]; f: proc (s: Scenario): string): seq[string] =
     for s in ss: result.add f(s)
   proc allNames(ss: seq[Scenario]): seq[string] =
-    names(ss, endsName) & names(ss, poolName) & names(ss, vacuityName)
+    result = names(ss, endsName) & names(ss, poolName) & names(ss, vacuityName)
+    for s in ss:
+      if s.way != "close": result.add onceName(s)
+  let abandoned = releases & cancels
   let faultRuns = [
     Fault(name: "release_ignores_flight", mustFail: names(releases, endsName),
-          mustPass: allNames(closes)),
+          mustPass: allNames(closes) & allNames(cancels)),
     Fault(name: "close_at_once", mustFail: names(closes, endsName),
-          mustPass: allNames(releases))]
+          mustPass: allNames(abandoned)),
+    Fault(name: "callbacks_after_abandon",
+          mustFail: names(abandoned, onceName),
+          mustPass: allNames(closes) & names(abandoned, endsName) &
+                    names(abandoned, poolName) &
+                    names(abandoned, vacuityName))]
   for fault in faultRuns:
     suite "test_release_or_close_from_a_row_callback: falsifying mutation " &
         fault.name:
