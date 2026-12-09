@@ -37,6 +37,15 @@
 ##    out (asyncdispatch.nim, `disarm`): `query` raises 08006, the
 ##    connection is broken, and closing it then raises nothing, since the
 ##    adapter knows that the dispatcher no longer holds its socket.
+## 9. `register`, while a wait for notifications registers the socket
+##    again, before it hands out the notifications libpq has collected, to
+##    take off the callback an earlier wait left armed when it timed out:
+##    `pumpNotifications` raises 08006, the connection is broken, and
+##    closing it then raises nothing. This shows that the wait takes the
+##    callback off before it calls the core; what that prevents, a
+##    descriptor libpq closes inside that call left registered, cannot be
+##    brought about with a real libpq (asyncdispatch.nim,
+##    `pumpNotifications`).
 ## On chronos (dispatcher_chronos.nim), the same where chronos has the
 ## call, under chronos's names for it:
 ## C1. `register2`, while a connection opens on the loop: 08001.
@@ -70,17 +79,20 @@
 ## * `FASTSTREAMS_PG_TEST_ERRORS=dispatcher_unwrapped` (the
 ##   std/asyncdispatch dispatcher's error reaches the caller as the
 ##   dispatcher raised it, and what the adapter cleans up after it is
-##   skipped) fails scenarios 1 to 8, and no chronos scenario;
+##   skipped) fails scenarios 1 to 9, and no chronos scenario;
 ## * `FASTSTREAMS_PG_TEST_ERRORS=connection_without_sqlstate` (a
 ##   `PgConnectionError` without its SQLSTATE) fails every scenario;
 ## * `FASTSTREAMS_PG_TEST_CHRONOS=drop_os_message` (the chronos adapter
-##   leaves the OS error's message out) fails C1 to C6, and none of 1 to 8;
+##   leaves the OS error's message out) fails C1 to C6, and none of 1 to 9;
 ## * `FASTSTREAMS_PG_TEST_CHRONOS=arm_as_ready` (the chronos adapter counts
 ##   a refused wait as the socket being ready, and the operation steps and
 ##   waits again) fails C2, C3, C5 and C6, the scenarios whose refused call
-##   is a wait, and none of 1 to 8: the handshake of C2 goes on and
+##   is a wait, and none of 1 to 9: the handshake of C2 goes on and
 ##   succeeds, C3's waits out its timeout, C5's query spins until its
-##   result arrives, and C6's wait reports the socket readable at once.
+##   result arrives, and C6's wait reports the socket readable at once;
+## * `FASTSTREAMS_PG_TEST_SOCKET=keep_armed` (the std/asyncdispatch adapter
+##   calls the core with a callback still armed, `disarm`) fails 8 and 9,
+##   whose operations then never register the socket again, and no other.
 ## Each leaves the vacuity guards passing.
 ##
 ## Stand-ins: `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` stands in for a call
@@ -119,6 +131,9 @@ type
     reregister: Seen
     reregisterBroken: bool
     reregisterClose: string ## what closing its connection raised, or ""
+    rewait: Seen
+    rewaitBroken: bool
+    rewaitClose: string ## what closing its connection raised, or ""
     onLoopServed, onLoopCounted, offLoopServed, offLoopCounted: bool
     queryServed, waitTimedOut, servedAfterWait: bool
 
@@ -228,6 +243,19 @@ proc scenarios(target: string; observer: PgConnection): Run =
       # registered.
       result.reregisterClose = $e.name & ": " & e.msg
 
+  # 9. A wait for notifications that takes off an armed callback.
+  block:
+    let c = waitFor connectPg(target, session)
+    discard waitFor c.pumpNotifications(10) # times out, its callback armed
+    result.rewait = failing("register", proc () =
+      discard waitFor c.pumpNotifications(100))
+    result.rewaitBroken = not c.isOpen
+    try:
+      c.close()
+    except Exception as e:
+      # A Defect too, as in 8.
+      result.rewaitClose = $e.name & ": " & e.msg
+
 const
   openRegisterTest = "1. register fails while a connection opens on the loop: PgConnectionError, 08001"
   openAddWriteTest = "2. addWrite fails while a connection opens on the loop: PgConnectionError, 08001"
@@ -237,10 +265,11 @@ const
   queryTest = "6. addRead fails while a query waits: PgConnectionError, 08006, and the connection is closed"
   notifyTest = "7. addRead fails while a connection waits for notifications: PgConnectionError, 08006, and the connection is broken"
   reregisterTest = "8. register fails while a batch takes off an armed callback: PgConnectionError, 08006, and the connection is broken"
+  rewaitTest = "9. register fails while a wait for notifications takes off an armed callback: PgConnectionError, 08006, and the connection is broken"
   vacuityTest = "vacuity: without the stand-in each operation succeeds, and an open connection's backend is counted"
   scenarioTests = [openRegisterTest, openAddWriteTest, openAddReadTest,
                    offRegisterTest, offAddEventTest, queryTest, notifyTest,
-                   reregisterTest]
+                   reregisterTest, rewaitTest]
   chronosOpenRegisterTest = "C1. chronos: register2 fails while a connection opens on the loop: PgConnectionError, 08001"
   chronosOpenAddWriterTest = "C2. chronos: addWriter2 fails while a connection opens on the loop: PgConnectionError, 08001"
   chronosOpenAddReaderTest = "C3. chronos: addReader2 fails while a connection opens on the loop: PgConnectionError, 08001, and the connection is closed"
@@ -285,7 +314,7 @@ try:
   observer.close()
   echo "    ", [run.openRegister, run.openAddWrite, run.openAddRead,
                 run.offRegister, run.offAddEvent, run.query, run.notify,
-                run.reregister].mapIt(it.brief).join("; ")
+                run.reregister, run.rewait].mapIt(it.brief).join("; ")
   let onChronos = chronosScenarios(target)
   echo "    chronos: ", [onChronos.openRegister, onChronos.openAddWriter,
                          onChronos.openAddReader, onChronos.offRegister,
@@ -318,6 +347,10 @@ try:
       checkRaised(run.reregister, "register", "08006")
       check run.reregisterBroken
       check run.reregisterClose == ""
+    test rewaitTest:
+      checkRaised(run.rewait, "register", "08006")
+      check run.rewaitBroken
+      check run.rewaitClose == ""
     test vacuityTest:
       check run.onLoopServed and run.onLoopCounted
       check run.offLoopServed and run.offLoopCounted
@@ -358,7 +391,8 @@ if not isChild():
     (errorsSwitch, "connection_without_sqlstate",
      @scenarioTests & @chronosTests),
     (chronosSwitch, "drop_os_message", @chronosTests),
-    (chronosSwitch, "arm_as_ready", @chronosWaitTests)]
+    (chronosSwitch, "arm_as_ready", @chronosWaitTests),
+    (socketSwitch, "keep_armed", @[reregisterTest, rewaitTest])]
   let allTests = @scenarioTests & @chronosTests & @vacuityTests
   for (variable, fault, killed) in faults:
     suite "test_dispatcher_failure_is_a_connection_error: falsifying " &

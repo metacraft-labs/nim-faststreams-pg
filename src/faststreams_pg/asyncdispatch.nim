@@ -335,7 +335,8 @@ proc disarm(b: AsyncBinding) =
   ## flush whose wait ended on one of its two events leaves the other's, and
   ## a wait that gave up early (`pumpNotifications`) leaves its own. Called
   ## before each call into the core that can make libpq close the socket
-  ## (the server dropped the connection): std/selectors takes a closed
+  ## (the server dropped the connection), the first of a batch and of a
+  ## wait for notifications included: std/selectors takes a closed
   ## descriptor off its records only while nothing is armed on it, and
   ## otherwise fails, leaving the number registered (module header,
   ## Sockets). std/asyncdispatch cannot remove a single callback, so the
@@ -990,6 +991,23 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): Future[
     except PgDeadlineExceeded:
       return false # the timeout passed while the connection drained
     timeoutMs = max(0, millisUntil(until))
+  # Nothing may be armed on the socket while the core hands out the
+  # notifications libpq has collected (`disarm`), as before a batch: libpq
+  # could close the socket there, and a read callback that an earlier wait
+  # for notifications left armed when it timed out would then keep
+  # std/selectors from forgetting the closed descriptor. No test shows it:
+  # libpq closes the socket only while it reads or writes, or parses what
+  # it has read, and parses every complete message it holds whenever it is
+  # asked for a result or a notification, which the core does after each
+  # read; so the call below, which only asks for notifications, finds
+  # nothing new to parse. The adapter keeps its rule of calling the core
+  # with nothing armed rather than rely on that. A busy connection's batch
+  # keeps what it armed, and `beginNotificationWait` refuses this wait.
+  if not c.busy and not c.draining:
+    try:
+      b.disarm()
+    except DispatcherError as e:
+      raise c.watchLost(e)
   let need = c.beginNotificationWait(timeoutMs)
   var r: Future[void]
   try:
