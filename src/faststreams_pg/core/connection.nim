@@ -93,10 +93,12 @@
 ## libpq that cancels a running statement without blocking (`PQcancelStart`,
 ## https://www.postgresql.org/docs/17/libpq-cancel.html) and closes a
 ## prepared statement at the protocol level (`PQsendClosePrepared`,
-## https://www.postgresql.org/docs/17/libpq-async.html#LIBPQ-PQSENDCLOSEPREPARED).
-## Before the library does anything for a new connection (parses its
-## connection string, judges it against the verified-TLS policy, or asks
-## libpq to connect), it asks libpq which version it is (`PQlibVersion`,
+## https://www.postgresql.org/docs/17/libpq-async.html#LIBPQ-PQSENDCLOSEPREPARED),
+## as the `session` profile's cache of statements does (core/batch.nim,
+## PROFILES). Before the library does anything for a new connection (parses
+## its connection string, judges it against the verified-TLS policy, or
+## asks libpq to connect), it asks libpq which version it is
+## (`PQlibVersion`,
 ## https://www.postgresql.org/docs/17/libpq-misc.html#LIBPQ-PQLIBVERSION)
 ## and refuses an older one with `PgUsageError` (`requireLibpqFloor`). Every
 ## operation that reaches a server opens a connection first, so the first
@@ -104,7 +106,14 @@
 ## `start` or `acquire`) is refused, and nothing is ever sent through an
 ## older libpq; what reaches no server (creating a pool, withholding it)
 ## needs no libpq and is not refused. The check keeps no state: it asks
-## libpq again for each connection, at the cost of one call.
+## libpq again for each connection, at the cost of one call. It is what a
+## program sees whose dynamic loader binds libpq's functions when they are
+## first called, and it keeps such a program from calling one that an older
+## libpq lacks. A program whose loader binds them all at start (linked with
+## `-z now`) never gets that far with an older libpq: the loader refuses to
+## start it, since that libpq lacks `PQsendClosePrepared`, which a program
+## that runs batches links; and such a program does not link against an
+## older libpq at all.
 ##
 ## A connection belongs to the thread and the process that opened it
 ## (core/ownership.nim): its operations raise `PgUsageError` anywhere else.

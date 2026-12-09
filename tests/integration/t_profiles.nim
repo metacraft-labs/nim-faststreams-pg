@@ -56,9 +56,9 @@
 ##    release, and the batch runs on its replacement;
 ## 4. `session` only, the cache of 256 statements: one batch fills it; two
 ##    new statements in one batch evict the two least recently used; a new
-##    statement after a failing one is skipped, and so is the DEALLOCATE that
-##    made room for it, so the statement that DEALLOCATE named stays prepared
-##    and the next batch only binds it; the skipped statement then takes its
+##    statement after a failing one is skipped, and so is the Close that
+##    made room for it, so the statement that Close named stays prepared and
+##    the next batch only binds it; the skipped statement then takes its
 ##    place;
 ## 5. a new statement whose own Parse fails, with a syntax error (42601), has
 ##    the server's error as its outcome, not "aborted": in a batch of its
@@ -74,8 +74,8 @@
 ##    again, on a full cache: a new statement evicts the least recently used
 ##    one, and a use of that one later in the batch evicts the next and
 ##    prepares it again. After a failing statement the server skips both
-##    DEALLOCATEs and both Parses: both evicted statements stay prepared, so
-##    the next batch only binds them, and the new one is not. Without the
+##    Closes and both Parses: both evicted statements stay prepared, so the
+##    next batch only binds them, and the new one is not. Without the
 ##    failure, the same shape leaves the new statement and the one prepared
 ##    again prepared, and the next least recently used gone;
 ## 8. `session` only, one batch of 258 new statements on a connection whose
@@ -84,25 +84,43 @@
 ##    after the 256th, both evictions and the last two Parses are skipped,
 ##    and the first 256 stay prepared; with a failure before them all,
 ##    nothing is prepared, although the batch both prepared and evicted its
-##    first two, and the next batch that uses those prepares them.
+##    first two, and the next batch that uses those prepares them;
+## 9. `session` only, inside a transaction that has already failed, on a
+##    full cache. There the server refuses every statement but one that ends
+##    the transaction ("current transaction is aborted", 25P02), and still
+##    runs the Close that makes room for a new statement, so a new statement
+##    has the outcome it would have with room in the cache: a new named
+##    `ROLLBACK` runs and ends the transaction; and a new `SELECT` fails in
+##    its own Parse with 25P02, not aborted, with the SQLSTATE and the
+##    message of the same text sent as an unnamed statement there. Each
+##    Close ran: the statement it named is gone from the record and from the
+##    server, and the refused `SELECT` was never prepared.
 ## Directly, after each batch the connection's record equals the server's
 ## own list of the session's prepared statements (`pg_prepared_statements`,
-## read with an unnamed statement, which adds none), and cases 4, 7 and 8
-## check that the record never grows past 256. In cases 5 and 6, the
-## server's error is what the library reports for the same text sent as an
-## unnamed statement (whose Parse, Bind and Execute libpq reports as one
-## command, so its error has always been that statement's): the named
-## statement's outcome must carry the same SQLSTATE and the same message, the
-## position of the error included (libpq writes it as a `LINE 1:` line).
+## read with an unnamed statement, which adds none), and cases 4, 7, 8 and 9
+## check that the record never grows past 256. Inside case 9's failed
+## transaction the server answers no query but the one that ends it, so
+## there the record is compared with the server's list once an unnamed
+## `ROLLBACK` has ended it, which changes neither: a prepared statement
+## lasts as long as the session
+## (https://www.postgresql.org/docs/17/sql-prepare.html), and the rollback
+## does not undo a Close the server ran. In cases 5 and 6, the server's
+## error is what the library reports for the same text sent as an unnamed
+## statement (whose Parse, Bind and Execute libpq reports as one command, so
+## its error has always been that statement's): the named statement's
+## outcome must carry the same SQLSTATE and the same message, the position
+## of the error included (libpq writes it as a `LINE 1:` line).
 ##
 ## Vacuity guards: each new statement is absent from the connection's record
 ## (and, directly, from the server's list) before its first batch; each
 ## failing statement fails with its own error (division by zero, 22012) and
-## the statements after it are reported aborted; cases 4 and 7 see the cache
-## full, and the statements evicted from it gone from the server; case 8's
-## connections start with an empty cache, and its batch without a failure
-## leaves its own first two statements gone from the server, so the batches
-## do evict statements they prepared themselves. The
+## the statements after it are reported aborted; cases 4, 7 and 9 see the
+## cache full, and the statements evicted from it gone from the server; case
+## 8's connections start with an empty cache, and its batch without a
+## failure leaves its own first two statements gone from the server, so the
+## batches do evict statements they prepared themselves; case 9's
+## transaction has failed (the connection reports it in error) before each
+## new statement, and its unnamed `SELECT` is refused there with 25P02. The
 ## control, a test of its own, shows the unnamed statement's error: SQLSTATE
 ## 42601, the server's message about the syntax error, and its position.
 ##
@@ -112,15 +130,19 @@
 ## each use in its batch) fails cases 1 to 3 on both profiles and the catalog
 ## on every profile that names statements, while the self-tests, the catalog
 ## of `txUnnamed` and case 4 still pass; `evict_early` (a statement the cache
-## evicts forgotten as soon as its DEALLOCATE is queued) fails case 4 while
-## case 1 still passes; `drop_parse_error` (the error of a Parse the server
-## refused dropped, and the statement it prepares reported aborted) fails
-## cases 5 and 6 on both profiles, while the control and cases 1 to 3 still
-## pass; `undo_oldest_first` (what the commands the server failed or skipped
-## did to the connection's record undone oldest first, instead of newest
-## first) fails cases 7 and 8, the only ones in which two skipped commands,
-## a Parse and a DEALLOCATE, name the same statement, while cases 1 to 4
-## still pass.
+## evicts forgotten as soon as its Close is queued) fails case 4 while case
+## 1 still passes; `deallocate` (a statement evicted with SQL `DEALLOCATE`,
+## a statement of the batch, instead of a Close) fails case 9, where the
+## server refuses the `DEALLOCATE` and skips the rest of the batch, while
+## cases 4, 7 and 8, whose evictions it runs or skips as it would a Close,
+## still pass; `drop_parse_error` (the error of a Parse the server refused
+## dropped, and the statement it prepares reported aborted) fails cases 5
+## and 6 on both profiles, and case 9, while the control and cases 1 to 3
+## still pass; `undo_oldest_first` (what the commands the server failed or
+## skipped did to the connection's record undone oldest first, instead of
+## newest first) fails cases 7 and 8, the only ones in which two skipped
+## commands, a Parse and a Close, name the same statement, while cases 1 to
+## 4 still pass.
 ##
 ## Stand-ins: none. Real PostgreSQL 16 and 17 servers and real PgBouncer
 ## instances, among them one in session pooling that this test asks the
@@ -177,6 +199,9 @@ let
   typoByQuery = statement("SELEC 2 AS typo")
   typoInBatch = statement("SELEC 3 AS typo")
   syntaxError = "syntax error at or near \"SELEC\""
+  # Case 9: a named ROLLBACK, new to the connection it opens.
+  rollback = statement("ROLLBACK")
+  abortedTransaction = "current transaction is aborted"
 
 proc value(r: PgResult; row = 0; col = 0): string =
   if row < r.rows.len and col < r.rows[row].values.len:
@@ -342,6 +367,7 @@ const
   case6 = "6. a failed Parse in the middle of a batch: its statement has the server's error, the later ones are aborted with its SQLSTATE"
   case7 = "7. one batch that evicts a statement and prepares it again keeps the cache exact, also when the server skips both"
   case8 = "8. one batch of more new statements than the cache holds keeps it exact, with a failure before them, after the 256th or none"
+  case9 = "9. inside a failed transaction, a full cache's Close runs, so a new ROLLBACK runs and a new statement has its own error, not aborted"
 
 proc directLabel(major: int): string = "PostgreSQL " & $major & ", session directly"
 
@@ -583,8 +609,8 @@ try:
               check filled[0].name notin conn.preparedNames and
                 filled[1].name notin conn.preparedNames
               check conn.agrees # and so they are gone from the server too
-              # A new statement after a failing one: its DEALLOCATE of the
-              # least recently used statement, filled[2], is skipped with it.
+              # A new statement after a failing one: its Close of the least
+              # recently used statement, filled[2], is skipped with it.
               let skipped = waitFor conn.runBatch(@[item(failing),
                                                     item(newStatement(3))])
               checkpoint describe(skipped)
@@ -694,7 +720,7 @@ try:
               # The new statement evicts filled[0], the least recently used,
               # and the use of filled[0] after it evicts filled[1] and
               # prepares filled[0] again. After the failing statement the
-              # server skips both DEALLOCATEs and both Parses.
+              # server skips both Closes and both Parses.
               let skipped = waitFor conn.runBatch(@[item(failing),
                                                     item(newStatement(4)),
                                                     item(filled[0])])
@@ -794,6 +820,71 @@ try:
                 check conn.agrees
               finally:
                 conn.close()
+
+          test label & ": " & case9:
+            let conn = waitFor connectPg(target, session)
+            try:
+              let filled = cacheFiller()
+              let fill = waitFor conn.runBatch(filled.mapIt(item(it)))
+              check fill.allIt(it.ok)
+              # Vacuity: the cache is full, and the two statements this case
+              # prepares are new to it.
+              check conn.preparedNames.len == SessionStatementCache
+              check rollback.name notin conn.preparedNames
+              check newStatement(9).name notin conn.preparedNames
+              check conn.agrees
+              # The transaction fails; vacuity: the connection reports it.
+              let failed = waitFor conn.runBatch(@[item(Statement(
+                  sql: "BEGIN")), item(failing)])
+              checkpoint describe(failed)
+              check failed.len == 2 and failed[0].ok and
+                failed[1].sqlState == "22012"
+              check conn.transactionStatus == PQTRANS_INERROR
+              # A new named ROLLBACK: the Close of filled[0], the least
+              # recently used, runs, and so does the ROLLBACK, which ends
+              # the transaction.
+              let rolledBack = waitFor conn.runBatch(@[item(rollback)])
+              checkpoint describe(rolledBack)
+              check rolledBack.len == 1 and rolledBack[0].ok
+              check conn.transactionStatus == PQTRANS_IDLE
+              check filled[0].name notin conn.preparedNames
+              check rollback.name in conn.preparedNames
+              check conn.preparedNames.len == SessionStatementCache
+              check conn.agrees # so filled[0] is gone from the server too
+              # The transaction fails again, on a cache full again.
+              let again = waitFor conn.runBatch(@[item(Statement(
+                  sql: "BEGIN")), item(failing)])
+              checkpoint describe(again)
+              check again.len == 2 and again[1].sqlState == "22012"
+              check conn.transactionStatus == PQTRANS_INERROR
+              # The control: the new SELECT's text as an unnamed statement,
+              # which adds nothing to the record, is refused.
+              let control = waitFor conn.serverError(newStatement(9).sql)
+              checkpoint describe(@[control])
+              check not control.ok and not control.aborted
+              check control.sqlState == "25P02"
+              check abortedTransaction in control.message
+              # The new SELECT: the Close of filled[1] runs, and the SELECT's
+              # own Parse is refused, with the control's error.
+              let refused = waitFor conn.runBatch(@[item(newStatement(9))])
+              checkpoint describe(refused)
+              check refused.len == 1 and not refused[0].ok and
+                not refused[0].aborted
+              check refused[0].sqlState == control.sqlState
+              check refused[0].message == control.message
+              check filled[1].name notin conn.preparedNames
+              check newStatement(9).name notin conn.preparedNames
+              check conn.preparedNames.len == SessionStatementCache - 1
+              # The server answers no query here: end the transaction with
+              # an unnamed ROLLBACK, which prepares nothing, then compare.
+              let ended = waitFor conn.runBatch(@[item(Statement(
+                  sql: "ROLLBACK"))])
+              checkpoint describe(ended)
+              check ended.len == 1 and ended[0].ok
+              check conn.transactionStatus == PQTRANS_IDLE
+              check conn.agrees # so filled[1] is gone from the server too
+            finally:
+              conn.close()
 finally:
   h.stop(printLogs = getProgramResult() != 0)
 
@@ -829,7 +920,10 @@ if not isChild():
           mustPass: directOnly(case4) & directOnly(selfTestPasses) & unnamed),
     Fault(name: "evict_early", mustFail: directOnly(case4),
           mustPass: forBoth([case1])),
-    Fault(name: "drop_parse_error", mustFail: forBoth([case5, case6]),
+    Fault(name: "deallocate", mustFail: directOnly(case9),
+          mustPass: directOnly(case4) & directOnly(case7) & directOnly(case8)),
+    Fault(name: "drop_parse_error", mustFail: forBoth([case5, case6]) &
+          directOnly(case9),
           mustPass: forBoth([parseControl, case1, case2, case3])),
     Fault(name: "undo_oldest_first", mustFail: directOnly(case7) &
           directOnly(case8), mustPass: forBoth([case1, case2, case3]) &

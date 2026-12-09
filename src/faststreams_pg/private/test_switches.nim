@@ -21,12 +21,14 @@
 ## - `FASTSTREAMS_PG_TEST_PREPARE` injects faults into how a batch prepares
 ##   named statements (core/batch.nim): `per_use` prepares a statement again at
 ##   each use in its batch; `evict_early` forgets a statement the session's
-##   cache evicts as soon as its DEALLOCATE is queued, even when the server
-##   then skips the DEALLOCATE; `drop_parse_error` drops the error of a
-##   Parse the server refused and reports the statement it prepares
-##   aborted; and `undo_oldest_first` undoes what the commands the server
-##   failed or skipped did to the connection's record of prepared statements
-##   oldest first, instead of newest first.
+##   cache evicts as soon as its Close is queued, even when the server then
+##   skips the Close; `deallocate` evicts a statement with SQL `DEALLOCATE`,
+##   a statement of the batch, instead of a Close at the protocol level;
+##   `drop_parse_error` drops the error of a Parse the server refused and
+##   reports the statement it prepares aborted; and `undo_oldest_first`
+##   undoes what the commands the server failed or skipped did to the
+##   connection's record of prepared statements oldest first, instead of
+##   newest first.
 ## - `FASTSTREAMS_PG_TEST_BORROWED=copy` hands a row callback a copy of the
 ##   row instead of a view into libpq's result (core/batch.nim).
 ## - `FASTSTREAMS_PG_TEST_OFFLOOP` injects faults into opening a connection

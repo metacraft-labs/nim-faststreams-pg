@@ -105,6 +105,9 @@ proc PQsendQueryPrepared*(conn: PGconn; stmtName: cstring; nParams: cint;
                           paramValues: cstringArray; paramLengths: ptr cint;
                           paramFormats: ptr cint;
                           resultFormat: cint): cint {.importc, cdecl.}
+# A Close of a prepared statement at the protocol level, new in libpq 17
+# (https://www.postgresql.org/docs/17/libpq-async.html#LIBPQ-PQSENDCLOSEPREPARED)
+proc PQsendClosePrepared*(conn: PGconn; stmtName: cstring): cint {.importc, cdecl.}
 proc PQflush*(conn: PGconn): cint {.importc, cdecl.}
 proc PQconsumeInput*(conn: PGconn): cint {.importc, cdecl.}
 proc PQisBusy*(conn: PGconn): cint {.importc, cdecl.}

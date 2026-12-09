@@ -30,7 +30,11 @@ once it is done:
 - `LISTEN` and notifications on a session;
 - pools whose capability profile (`txPrepared` and `txUnnamed` for PgBouncer's
   transaction pooling, `session` otherwise) is proved by a self-test when the
-  pool starts, on demand or kept warm with a jittered background refill;
+  pool starts, on demand or kept warm with a jittered background refill. A
+  `session` connection keeps up to 256 named statements prepared, and makes
+  room for a new one by closing the least recently used at the protocol
+  level, which the server allows even inside a transaction that has failed,
+  so the new statement runs as it would with room to spare;
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not
@@ -124,12 +128,18 @@ connection opens, `08006` once it is open.
   Nimble also installs; only `faststreams_pg/chronos` imports it.
 - libpq 17 or later, the PostgreSQL client library: it is the first libpq
   that cancels a running statement without blocking
-  ([PQcancelStart](https://www.postgresql.org/docs/17/libpq-cancel.html)). The
+  ([PQcancelStart](https://www.postgresql.org/docs/17/libpq-cancel.html)),
+  and the first that closes a prepared statement at the protocol level
+  ([PQsendClosePrepared](https://www.postgresql.org/docs/17/libpq-async.html#LIBPQ-PQSENDCLOSEPREPARED)),
+  which a `session` connection does to make room for a new statement. The
   library links it as a system library (`-lpq`); install your system's libpq
   development package, or take it from PostgreSQL 17 or later. Before it
   opens a connection, the library asks the libpq it runs with for its
   version ([PQlibVersion](https://www.postgresql.org/docs/17/libpq-misc.html#LIBPQ-PQLIBVERSION)),
-  and refuses an older one with `PgUsageError`, before anything is sent.
+  and refuses an older one with `PgUsageError`, before anything is sent. A
+  program linked to bind every function when it starts (`-z now`) does not
+  get that far with an older libpq: the system refuses to start it, since
+  that libpq lacks functions the library calls.
 - Linux or macOS. Windows is not supported yet.
 
 The tests run against PostgreSQL 16 and 17, directly and through PgBouncer

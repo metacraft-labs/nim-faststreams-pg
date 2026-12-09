@@ -49,9 +49,21 @@
 ##   does not follow them.
 ## * `txUnnamed`: only the unnamed statement (`PQsendQueryParams`), which the
 ##   server parses again for every execution.
-## * `session`: named statements, at most 256 per connection; when a new one
-##   needs room, the least recently used one is dropped with `DEALLOCATE`,
-##   which is safe because the connection is a real server session.
+## * `session`: named statements, at most 256 per connection. When a new one
+##   needs room, the least recently used one is closed at the protocol level
+##   (`PQsendClosePrepared`, a Close message,
+##   https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY),
+##   queued in the batch right before the Parse that needs the room, which
+##   is safe because the connection is a real server session. The server
+##   runs a Close even inside a transaction that has already failed, where
+##   it refuses every statement but one that ends the transaction (25P02,
+##   "current transaction is aborted"); so the statement that needed the
+##   room has its own outcome there, and a `ROLLBACK` runs, as they would
+##   with room in the cache. SQL `DEALLOCATE` would be refused there, being
+##   a statement, and the server would then skip the rest of the batch: the
+##   caller's statements would be reported aborted, although none of them
+##   failed. tests/integration/t_profiles.nim shows the first on PostgreSQL
+##   16 and 17 (case 9), and the second under the fault `deallocate`.
 ## A pool checks, when it starts, that the profile it was given works against
 ## its target (the self-test, core/selftest.nim).
 ##
@@ -68,7 +80,7 @@ when defined(faststreamsPgTestSwitches):
   import ../private/test_switches
 
 type
-  CommandKind = enum ckQuery, ckPrepare, ckDeallocate
+  CommandKind = enum ckQuery, ckPrepare, ckClose
 
   Command = object
     kind: CommandKind
@@ -77,8 +89,8 @@ type
     onRow: proc (row: PgRowBorrowed) {.closure.}
     resultIndex: int ## the batch item this command answers: for a Parse,
                      ## the item whose statement it prepares, whose outcome
-                     ## a failed Parse is; -1 for a DEALLOCATE, the
-                     ## library's own
+                     ## a failed Parse is; -1 for a Close, the library's
+                     ## own
 
   BatchPhase = enum
     bpFlush   ## pushing the commands out
@@ -126,9 +138,10 @@ proc affected(res: libpq.PGresult): int64 =
 
 # Writing the batch
 
-proc sendCommand(c: PgConnection; cmd: Command): bool =
+proc sendCommand(r: BatchRun; cmd: Command): bool =
   # libpq copies the parameter values into its own output buffer before the
   # call returns, so passing pointers into our strings is safe.
+  let c = r.c
   let conn = c.libpqConn
   var cvals = newSeq[cstring](cmd.params.len)
   var lengths = newSeq[cint](cmd.params.len)
@@ -144,9 +157,21 @@ proc sendCommand(c: PgConnection; cmd: Command): bool =
   of ckPrepare:
     PQsendPrepare(conn, cmd.stmt.name.cstring, cmd.stmt.sql.cstring,
                   cint(cmd.stmt.paramTypes.len), types) == 1
-  of ckDeallocate:
-    PQsendQueryParams(conn, ("DEALLOCATE " & cmd.stmt.name).cstring, 0, nil,
-        nil, nil, nil, 0) == 1
+  of ckClose:
+    # A Close at the protocol level (module header, PROFILES), which the
+    # server answers with CloseComplete, libpq's `PGRES_COMMAND_OK`, also
+    # for a name it does not hold.
+    var bySql = false
+    when defined(faststreamsPgTestSwitches):
+      # The fault `deallocate`: the statement is dropped with SQL
+      # `DEALLOCATE`, a statement of the batch, which the server refuses
+      # inside a transaction that has failed.
+      bySql = r.fault == "deallocate"
+    if bySql:
+      PQsendQueryParams(conn, ("DEALLOCATE " & cmd.stmt.name).cstring, 0, nil,
+          nil, nil, nil, 0) == 1
+    else:
+      PQsendClosePrepared(conn, cmd.stmt.name.cstring) == 1
   of ckQuery:
     if c.profile == txUnnamed or cmd.stmt.name.len == 0:
       PQsendQueryParams(conn, cmd.stmt.sql.cstring, cint(cmd.params.len),
@@ -184,16 +209,17 @@ proc queueCommands(r: BatchRun; items: seq[BatchItem]) =
         c.preparedSet[stmt.name] = true
       else:
         if c.preparedSet.len >= c.preparedLimit:
-          # The session's cache is full: drop its least recently used
-          # statement. One this batch used already has run by the time the
-          # server reaches the DEALLOCATE, and a later use prepares it again.
+          # The session's cache is full: close its least recently used
+          # statement (module header, PROFILES). One this batch used already
+          # has run by the time the server reaches the Close, and a later use
+          # prepares it again.
           var oldest = ""
           for k in c.preparedSet.keys:
             oldest = k
             break
           c.preparedSet.del(oldest)
           let evicted = Statement(name: oldest)
-          r.commands.add Command(kind: ckDeallocate, stmt: evicted,
+          r.commands.add Command(kind: ckClose, stmt: evicted,
               resultIndex: -1)
         c.preparedSet[stmt.name] = true
         r.commands.add Command(kind: ckPrepare, stmt: stmt, resultIndex: i)
@@ -223,7 +249,7 @@ proc beginBatch*(c: PgConnection; items: seq[BatchItem]): BatchRun =
     r.queueCommands(items)
     r.succeeded = newSeq[bool](r.commands.len)
     for cmd in r.commands:
-      if not c.sendCommand(cmd):
+      if not r.sendCommand(cmd):
         raise c.lost("queueing a command failed")
     if PQpipelineSync(c.libpqConn) != 1:
       raise c.lost("queueing the sync failed")
@@ -319,7 +345,7 @@ proc finishCommand(r: BatchRun) =
   of ckQuery:
     if not r.parseFailed[cmd.resultIndex]:
       r.outcomes[cmd.resultIndex] = move(r.outcome)
-  of ckDeallocate:
+  of ckClose:
     discard
   inc r.ci
   r.entered = false
@@ -334,10 +360,12 @@ proc undo(r: BatchRun) =
   ## server has prepared. A statement prepared before the failure stays: a
   ## prepared statement lasts as long as the session
   ## (https://www.postgresql.org/docs/17/sql-prepare.html), and the rollback
-  ## of the batch's transaction does not take it away. The order matters
-  ## when two skipped commands name the same statement: one batch can evict
-  ## a statement and prepare it again (its DEALLOCATE, then its Parse), or
-  ## prepare a new statement and evict it again, and undoing the later
+  ## of the batch's transaction does not take it away. Nor does it bring
+  ## back a statement a Close dropped: a Close the server ran stays done,
+  ## also inside a transaction that then fails or is rolled back. The order
+  ## matters when two skipped commands name the same statement: one batch
+  ## can evict a statement and prepare it again (its Close, then its Parse),
+  ## or prepare a new statement and evict it again, and undoing the later
   ## command first and the earlier one last leaves the statement as it was
   ## before the batch.
   let c = r.c
@@ -360,10 +388,10 @@ proc undo(r: BatchRun) =
         # ("prepared statement name is already in use"), so the connection
         # is retired and the pool closes it when it is released.
         c.retire = true
-    of ckDeallocate:
+    of ckClose:
       when defined(faststreamsPgTestSwitches):
         # The fault `evict_early`: an evicted statement is forgotten even
-        # when the server did not run its DEALLOCATE.
+        # when the server did not run its Close.
         if r.fault == "evict_early": continue
       # The server still holds the statement, now the most recently used.
       c.preparedSet[cmd.stmt.name] = true
