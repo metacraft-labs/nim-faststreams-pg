@@ -41,9 +41,23 @@
 ## * LISTEN: on a session, a notification reaches its handler during a wait
 ##   and during a batch; on a transaction profile, LISTEN is refused before
 ##   anything is sent (`PgUsageError`, which carries no SQLSTATE).
+## * DEADLINES AND CANCELLATION: a batch whose statement still runs on the
+##   server is abandoned in each way the adapter offers: by its deadline,
+##   on every adapter (`PgDeadlineExceeded`); by its `Canceller`, on the
+##   adapters that take one (`PgCancelled`); and by cancelling its future,
+##   on chronos, where it ends with chronos's own `CancelledError`, which is
+##   not an error of the library. Neither error carries a SQLSTATE. Each
+##   time the statement is cancelled on the server and the batch read to its
+##   end: the connection's last drain read 57014, its cancel completed and
+##   it kept the connection, whose next batch returns its own result. A
+##   case that an adapter does not offer is not run on it (`Case.needs`),
+##   and the program that runs the suite pins its count per adapter. This
+##   reads the drain's record from the core (`lastDrain`), which is the
+##   same on every adapter.
 
-import std/[options, os, sequtils, strutils, tables, unittest]
+import std/[monotimes, options, os, sequtils, strutils, tables, times, unittest]
 import faststreams_pg/core/surface
+from faststreams_pg/core/connection import lastDrain, DrainRecord
 
 type
   ConformanceAdapter* = object
@@ -65,6 +79,17 @@ type
     start*: proc (p: PgPool)
     acquire*: proc (p: PgPool): PgConnection
     release*: proc (p: PgPool; c: PgConnection)
+    runBatchWithin*: proc (c: PgConnection; items: seq[BatchItem];
+                           deadline: Deadline): seq[Outcome]
+      ## `runBatch` with a deadline.
+    runBatchCancelled*: proc (c: PgConnection; items: seq[BatchItem];
+                              afterMs: int): seq[Outcome]
+      ## `runBatch` given a `Canceller`, which is triggered `afterMs` after
+      ## the batch starts; nil for an adapter whose batches take none.
+    runBatchFutureCancelled*: proc (c: PgConnection; items: seq[BatchItem];
+                                    afterMs: int): seq[Outcome]
+      ## `runBatch`, whose future is cancelled `afterMs` after the batch
+      ## starts; nil for an adapter whose futures cannot be cancelled.
 
   TargetKind* = enum
     tkServer          ## a profile against the pooler it is made for
@@ -83,6 +108,9 @@ type
     name*: string
     applies*: proc (t: Target): bool {.nimcall.}
     run*: proc (a: ConformanceAdapter; t: Target): Failures {.nimcall.}
+    needs*: proc (a: ConformanceAdapter): bool {.nimcall.}
+      ## Whether the adapter offers what the case tests; nil for a case
+      ## every adapter runs.
 
 var tagCount = 0
 
@@ -369,6 +397,68 @@ proc listenRefusedCase(a: ConformanceAdapter; t: Target): Failures =
     result.verify("the connection serves the next batch",
                   r.value == "nothing was sent", r.value)
 
+# Deadlines and cancellation
+
+const abandonedSleep = "SELECT pg_sleep(2) AS conformance_abandoned"
+  ## The statement the abandoned batches run: long enough to be running
+  ## when the batch is abandoned, short enough that a faulty run which
+  ## never abandons it ends soon.
+
+proc abandonedCase(a: ConformanceAdapter; t: Target;
+                   abandon: proc (c: PgConnection;
+                                  items: seq[BatchItem]): seq[Outcome];
+                   judge: proc (e: ref CatchableError): string): Failures =
+  ## A batch of `SELECT 1` and `abandonedSleep` that `abandon` runs and
+  ## abandons; `judge` says what is wrong with what it raised, "" for
+  ## nothing. Then the drain and the next batch, as the module header says.
+  withConnection(a, t, c):
+    let started = getMonoTime()
+    try:
+      discard abandon(c, @[item(statement("SELECT 1 AS conformance_first")),
+                           item(statement(abandonedSleep))])
+      result.add "the abandoned batch returned"
+    except CatchableError as e:
+      let wrong = judge(e)
+      result.verify("what the batch raised", wrong.len == 0, wrong)
+    let elapsedMs = (getMonoTime() - started).inMilliseconds
+    result.verify("it ended before its statement would have",
+                  elapsedMs < 1500, $elapsedMs & " ms")
+    let next = a.query(c, statement("SELECT 'after the drain'"), @[])
+    result.verify("the next batch returns its own result",
+                  next.value == "after the drain", next.value)
+    let d = c.lastDrain
+    result.verify("the statement was cancelled on the server and drained",
+                  d.ended and d.kept and d.cancelSent and
+                  d.cancelCompleted and d.sqlState == "57014", $d)
+
+proc pgErrorOf(e: ref CatchableError; kind: string): string =
+  ## What is wrong with `e` as a `kind` of the library without a SQLSTATE.
+  if $e.name != kind: return $e.name & ": " & e.msg
+  if not (e of PgError): return $e.name & " is not a PgError"
+  if (ref PgError)(e).sqlState.len > 0:
+    return "SQLSTATE " & (ref PgError)(e).sqlState
+
+proc deadlineCase(a: ConformanceAdapter; t: Target): Failures =
+  abandonedCase(a, t, proc (c: PgConnection;
+                            items: seq[BatchItem]): seq[Outcome] =
+    a.runBatchWithin(c, items, deadlineIn(initDuration(milliseconds = 300))),
+    proc (e: ref CatchableError): string = pgErrorOf(e, "PgDeadlineExceeded"))
+
+proc cancellerCase(a: ConformanceAdapter; t: Target): Failures =
+  abandonedCase(a, t, proc (c: PgConnection;
+                            items: seq[BatchItem]): seq[Outcome] =
+    a.runBatchCancelled(c, items, 300),
+    proc (e: ref CatchableError): string = pgErrorOf(e, "PgCancelled"))
+
+proc futureCancelledCase(a: ConformanceAdapter; t: Target): Failures =
+  abandonedCase(a, t, proc (c: PgConnection;
+                            items: seq[BatchItem]): seq[Outcome] =
+    a.runBatchFutureCancelled(c, items, 300),
+    proc (e: ref CatchableError): string =
+      if $e.name != "CancelledError": $e.name & ": " & e.msg
+      elif e of PgError: "CancelledError is a PgError"
+      else: "")
+
 let cases*: seq[Case] = @[
   Case(name: "batches: a transaction's statements in one batch, a statement used twice in it",
        applies: onServer, run: batchCase),
@@ -399,7 +489,20 @@ let cases*: seq[Case] = @[
   Case(name: "LISTEN: refused on a transaction profile before anything is sent",
        applies: proc (t: Target): bool = t.kind == tkServer and
          t.profile != session,
-       run: listenRefusedCase)]
+       run: listenRefusedCase),
+  Case(name: "deadlines: a batch's deadline fails it with PgDeadlineExceeded, and it is cancelled and drained",
+       applies: onServer, run: deadlineCase),
+  Case(name: "cancellation: a Canceller fails its batch with PgCancelled, and it is cancelled and drained",
+       applies: onServer, run: cancellerCase,
+       needs: proc (a: ConformanceAdapter): bool = a.runBatchCancelled != nil),
+  Case(name: "cancellation: a cancelled future ends with CancelledError, and its batch is cancelled and drained",
+       applies: onServer, run: futureCancelledCase,
+       needs: proc (a: ConformanceAdapter): bool =
+  a.runBatchFutureCancelled != nil)]
+
+proc offers*(a: ConformanceAdapter; c: Case): bool =
+  ## Whether adapter `a` runs case `c` at all (`Case.needs`).
+  c.needs == nil or c.needs(a)
 
 proc caseOnTarget*(t: Target; c: Case): string =
   ## Names a case on a target, whatever the adapter.
@@ -419,13 +522,14 @@ proc appliesTo*(c: Case; t: Target): bool =
   if not c.applies(t): return false
   not (getEnv(narrowVar) == c.name and t.label.startsWith("PostgreSQL 16"))
 
-proc byTheirFilters*(targets: seq[Target]): int =
-  ## How many cases the cases' own filters say run on `targets`: what a
-  ## count computed from them expects, which narrowing a filter shrinks
-  ## with the runs (t_conformance.nim prints it beside the pinned count).
+proc byTheirFilters*(a: ConformanceAdapter; targets: seq[Target]): int =
+  ## How many cases the cases' own filters say run on `targets` on adapter
+  ## `a`: what a count computed from them expects, which narrowing a filter
+  ## shrinks with the runs (t_conformance.nim prints it beside the pinned
+  ## count).
   for t in targets:
     for c in cases:
-      if c.appliesTo(t): inc result
+      if a.offers(c) and c.appliesTo(t): inc result
 
 type SuiteRun* = object
   ## What `runSuite` ran on one adapter.
@@ -443,7 +547,7 @@ proc runSuite*(a: ConformanceAdapter; targets: seq[Target];
     suite "test_conformance_suite_on_every_adapter: " & a.name & ", " &
         t.label:
       for c in cases:
-        if not c.appliesTo(t): continue
+        if not a.offers(c) or not c.appliesTo(t): continue
         if caseOnTarget(t, c) == skip: continue
         let name = testName(a, t, c)
         test name:

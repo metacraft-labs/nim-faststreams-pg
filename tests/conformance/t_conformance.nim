@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 ## test_conformance_suite_on_every_adapter: the conformance suite
-## (conformance_suite.nim: batches, both kinds of results, the three profiles, LISTEN
-## and errors) on every adapter of the library: std/asyncdispatch
+## (conformance_suite.nim: batches, both kinds of results, the three profiles, LISTEN,
+## errors, deadlines and cancellation) on every adapter of the library: std/asyncdispatch
 ## (adapter_asyncdispatch.nim), chronos (adapter_chronos.nim) and the
 ## blocking facade (adapter_blocking.nim).
 ## Each later adapter adds a module like them and an entry in `adapters`
@@ -18,11 +18,14 @@
 ##
 ## Vacuity guard: the program prints how many cases each adapter ran, and
 ## fails unless each adapter ran exactly the counts pinned below
-## (`pinnedRuns`): each case on as many targets as its pin says, 75 in all,
-## and every target of the matrix ran something. The pins are written down,
-## not computed from the cases' own filters, so a filter narrowed by mistake
-## fails the guard instead of shrinking what it expects; and neither an
-## empty matrix nor a case that applies nowhere can pass.
+## (`pinnedRuns`): each case on as many targets as its pin says, and none
+## of the cases an adapter does not offer (`onlyOn`), 91 in all on
+## std/asyncdispatch, 99 on chronos and 83 on the blocking facade
+## (`casesPerAdapter`), and every target of the matrix ran something. The
+## pins are written down, not computed from the cases' own filters, so a
+## filter narrowed by mistake fails the guard instead of shrinking what it
+## expects; and neither an empty matrix nor a case that applies nowhere can
+## pass.
 ##
 ## Falsifying mutations, each run by this program in a child process:
 ## - `FASTSTREAMS_PG_TEST_PREPARE=per_use` (a statement prepared again at
@@ -38,6 +41,19 @@
 ##   fails on every target that names statements and passes on
 ##   `txUnnamed`'s, while the failing statement case and the vacuity guard
 ##   pass.
+## - `FASTSTREAMS_PG_TEST_CANCEL=no_drain` (a connection used again as
+##   soon as its cancel has completed, the rest of the abandoned batch
+##   unread): the deadline, `Canceller` and cancelled-future cases fail on
+##   every target of every adapter that runs them, while the batch and
+##   owned-results cases and the vacuity guard pass.
+## - `FASTSTREAMS_PG_TEST_CANCEL=ignore_canceller` (a `Canceller` triggered
+##   without waking its batches): the `Canceller` case fails on every target
+##   of both event loops, while the deadline and cancelled-future cases and
+##   the vacuity guard pass.
+## - `FASTSTREAMS_PG_TEST_CHRONOS=keep_batch` (a cancelled chronos batch
+##   left in flight, neither cancelled on the server nor drained): the
+##   cancelled-future case fails on every target, while the deadline and
+##   `Canceller` cases and the vacuity guard pass.
 ## - `FASTSTREAMS_PG_TEST_CONFORMANCE_NARROW` naming the batch case (its
 ##   filter narrowed, as by mistake, to leave out PostgreSQL 16): the
 ##   vacuity guard fails for every adapter, although each ran every case the
@@ -78,25 +94,42 @@ const
     "errors: a server that cannot be reached": 1,
     "profiles: the self-test passes": 8,
     "profiles: a profile its pooler cannot serve": 2,
-    "LISTEN: notifications arrive": 2, "LISTEN: refused": 6}
+    "LISTEN: notifications arrive": 2, "LISTEN: refused": 6,
+    "deadlines:": 8, "cancellation: a Canceller": 8,
+    "cancellation: a cancelled future": 8}
     ## How many targets of the matrix (`plannedMatrix`) each case runs on,
-    ## by the beginning of its name: the eight servers (four on each of
-    ## PostgreSQL 16 and 17), the two negative controls, the port nothing
-    ## listens on, and for LISTEN the two sessions and the six transaction
-    ## profiles. Written down, so that a case's filter narrowed by mistake
-    ## fails the vacuity guard (module header).
-  casesPerAdapter = 75 ## the sum of `pinnedRuns`
+    ## by the beginning of its name, on an adapter that runs it at all: the
+    ## eight servers (four on each of PostgreSQL 16 and 17), the two
+    ## negative controls, the port nothing listens on, and for LISTEN the
+    ## two sessions and the six transaction profiles. Written down, so that
+    ## a case's filter narrowed by mistake fails the vacuity guard (module
+    ## header).
+  onlyOn = {"cancellation: a Canceller": @["asyncdispatch", "chronos"],
+            "cancellation: a cancelled future": @["chronos"]}
+    ## The cases only some adapters run, by the beginning of their names,
+    ## and those adapters: the blocking facade's batches take no
+    ## `Canceller`, and only chronos's futures can be cancelled.
+  casesPerAdapter = {"asyncdispatch": 91, "chronos": 99, "blocking": 83}
+    ## The sum of `pinnedRuns` over the cases each adapter runs.
 
-static:
-  var sum = 0
-  for (_, n) in pinnedRuns: sum += n
-  doAssert sum == casesPerAdapter
-
-proc pinned(c: Case): int =
-  ## The pinned count of `c`; 0 for a case nothing pins, which fails the
-  ## guard, so that a new case is pinned too.
+proc pinned(a: ConformanceAdapter; c: Case): int =
+  ## The pinned count of `c` on adapter `a`: 0 for a case `onlyOn` keeps
+  ## from `a`, and for a case nothing pins, which fails the guard, so that a
+  ## new case is pinned too.
+  for (prefix, adapters) in onlyOn:
+    if c.name.startsWith(prefix) and a.name notin adapters: return 0
   for (prefix, n) in pinnedRuns:
     if c.name.startsWith(prefix): return n
+
+proc pinnedCases(a: ConformanceAdapter): int =
+  ## The cases adapter `a` must run (`casesPerAdapter`).
+  for (name, n) in casesPerAdapter:
+    if name == a.name: return n
+
+proc keptFrom(a: ConformanceAdapter; c: Case): bool =
+  ## Whether `onlyOn` keeps case `c` from adapter `a`.
+  for (prefix, adapters) in onlyOn:
+    if c.name.startsWith(prefix) and a.name notin adapters: return true
 
 proc adapters(): seq[ConformanceAdapter] =
   ## Every adapter of the library, as the suite drives it.
@@ -154,19 +187,20 @@ try:
     discard setUp.exec(su, schema)
     su.close()
   let targets = targetsOf(plannedMatrix(), h, pickPort())
-  let filtered = byTheirFilters(targets)
   for a in adapters():
+    let filtered = a.byTheirFilters(targets)
     let run = a.runSuite(targets, skip = getEnv(skipVar))
     echo "conformance: adapter ", a.name, " ran ", run.ran, " of the ",
-         casesPerAdapter, " cases pinned for the matrix (", filtered,
+         a.pinnedCases, " cases pinned for the matrix (", filtered,
          " by the cases' own filters)"
     suite "test_conformance_suite_on_every_adapter: vacuity":
       test vacuityTest(a):
-        check run.ran == casesPerAdapter
+        check a.pinnedCases > 0
+        check run.ran == a.pinnedCases
         for c in cases:
           checkpoint "the case " & c.name
-          check c.pinned > 0
-          check run.perCase[c.name] == c.pinned
+          check a.keptFrom(c) or a.pinned(c) > 0
+          check run.perCase[c.name] == a.pinned(c)
         for t in targets:
           checkpoint "the target " & t.label
           check run.perTarget[t.label] > 0
@@ -188,6 +222,7 @@ if not isChild():
 
   proc names(on: seq[Planned]; c: Case): seq[string] =
     for a in adapters():
+      if a.keptFrom(c): continue
       for p in on:
         result.add testName(a, Target(label: p.label), c)
 
@@ -198,6 +233,9 @@ if not isChild():
   let refusedParse = caseNamed("errors: a Parse the server refuses")
   let owned = caseNamed("owned results:")
   let skipped = caseOnTarget(Target(label: servers[0].label), owned)
+  let deadline = caseNamed("deadlines:")
+  let canceller = caseNamed("cancellation: a Canceller")
+  let futureCancelled = caseNamed("cancellation: a cancelled future")
 
   type Fault = object
     env: seq[(string, string)]
@@ -218,7 +256,21 @@ if not isChild():
     Fault(env: @[(narrowVar, batch.name)],
           mustFail: adapters().mapIt(vacuityTest(it)),
           mustPass: names(planned.filterIt(it.kind == tkServer and
-                                           it.major == 17), batch))]
+                                           it.major == 17), batch)),
+    Fault(env: @[(cancelSwitch, "no_drain")],
+          mustFail: names(servers, deadline) & names(servers, canceller) &
+                    names(servers, futureCancelled),
+          mustPass: names(servers, batch) & names(servers, owned) &
+                    adapters().mapIt(vacuityTest(it))),
+    Fault(env: @[(cancelSwitch, "ignore_canceller")],
+          mustFail: names(servers, canceller),
+          mustPass: names(servers, deadline) &
+                    names(servers, futureCancelled) &
+                    adapters().mapIt(vacuityTest(it))),
+    Fault(env: @[(chronosSwitch, "keep_batch")],
+          mustFail: names(servers, futureCancelled),
+          mustPass: names(servers, deadline) & names(servers, canceller) &
+                    adapters().mapIt(vacuityTest(it)))]
 
   for fault in faultRuns:
     var label = ""

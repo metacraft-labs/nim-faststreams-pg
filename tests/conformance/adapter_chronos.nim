@@ -50,10 +50,34 @@ proc acquireFrom(p: PgPool): PgConnection =
 proc releaseTo(p: PgPool; c: PgConnection) =
   p.release(c)
 
+proc batchWithin(c: PgConnection; items: seq[BatchItem];
+                 deadline: Deadline): seq[Outcome] =
+  waitFor c.runBatch(items, deadline)
+
+proc batchCancelled(c: PgConnection; items: seq[BatchItem];
+                    afterMs: int): seq[Outcome] =
+  let canceller = newCanceller()
+  let fut = c.runBatch(items, canceller = canceller)
+  waitFor sleepAsync(milliseconds(afterMs))
+  canceller.cancel()
+  waitFor fut
+
+proc batchFutureCancelled(c: PgConnection; items: seq[BatchItem];
+                          afterMs: int): seq[Outcome] =
+  ## Cancels the batch's future, and waits for it, which then raises
+  ## chronos's `CancelledError`.
+  let fut = c.runBatch(items)
+  waitFor sleepAsync(milliseconds(afterMs))
+  waitFor fut.cancelAndWait()
+  waitFor fut
+
 proc chronosAdapter*(): ConformanceAdapter =
   ConformanceAdapter(name: "chronos", connect: connect, runBatch: batch,
                      query: owned, forEachRow: borrowed, exec: execute,
                      listen: subscribe, waitNotifications: waitNotifications,
                      selfTest: profileSelfTest, newPool: newPool,
                      start: startPool, acquire: acquireFrom,
-                     release: releaseTo)
+                     release: releaseTo,
+                     runBatchWithin: batchWithin,
+                     runBatchCancelled: batchCancelled,
+                     runBatchFutureCancelled: batchFutureCancelled)

@@ -5,6 +5,8 @@
 ## `ConformanceAdapter` (conformance_suite.nim) is the facade's own
 ## procedure, which returns its value or raises its error once its wait in
 ## poll(2) is over.
+## The facade abandons a batch only by its deadline: its batches take no
+## `Canceller`, and a call has no future to cancel.
 ##
 ## Stand-ins: none. The operations are the facade's own, on real servers.
 
@@ -49,10 +51,15 @@ proc acquireFrom(p: PgPool): PgConnection =
 proc releaseTo(p: PgPool; c: PgConnection) =
   p.release(c)
 
+proc batchWithin(c: PgConnection; items: seq[BatchItem];
+                 deadline: Deadline): seq[Outcome] =
+  c.runBatch(items, deadline)
+
 proc blockingAdapter*(): ConformanceAdapter =
   ConformanceAdapter(name: "blocking", connect: connect, runBatch: batch,
                      query: owned, forEachRow: borrowed, exec: execute,
                      listen: subscribe, waitNotifications: waitNotifications,
                      selfTest: profileSelfTest, newPool: newPool,
                      start: startPool, acquire: acquireFrom,
-                     release: releaseTo)
+                     release: releaseTo,
+                     runBatchWithin: batchWithin)

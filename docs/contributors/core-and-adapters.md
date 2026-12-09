@@ -449,14 +449,18 @@ and its waiting callers are `PoolWaiter`s.
 
 `tests/conformance/` holds one suite that every adapter must pass: batches,
 owned and borrowed results, the three profiles and the negative control,
-LISTEN, and errors, on PostgreSQL 16 and 17, directly and through PgBouncer.
+LISTEN, errors, and a batch abandoned while its statement runs, by its
+deadline and, where the adapter offers them, by its `Canceller` and by
+cancelling its future, on PostgreSQL 16 and 17, directly and through
+PgBouncer.
 The suite is written against no event loop (`conformance_suite.nim`): it
 drives an adapter through a `ConformanceAdapter`, one procedure per
 operation, which runs the adapter's operation to its end. An adapter joins
 the suite with a module that builds one (like `adapter_asyncdispatch.nim`)
 and an entry in `adapters` (`t_conformance.nim`). The program prints how
 many cases each adapter ran, and fails unless each ran, case by case, the
-counts pinned for the matrix (`pinnedRuns`): written down rather than
+counts pinned for the matrix (`pinnedRuns`, none of a case the adapter does
+not offer, `onlyOn`): written down rather than
 computed from the cases' own filters, so that a filter narrowed by mistake
 fails the check instead of shrinking what it expects. Beside it, `t_adapter_isolation.nim` shows that a connection or a
 pool reached through another adapter's module is refused, and

@@ -41,7 +41,17 @@
 ##    TCP without TLS: `start` fails the self-test (`PgPoolRefused`, with the
 ##    policy's reason); and an `acquire` that opens a connection, the
 ##    self-test skipped, is refused before connecting (`PgConnectionError`,
-##    08001).
+##    08001);
+## 9. a batch whose statement (`pg_sleep(2)`) still runs at its deadline,
+##    200 ms away: `PgDeadlineExceeded`, without a SQLSTATE, saying that
+##    the batch is cancelled on the server;
+## 10. on the adapters whose batches take a `Canceller` (std/asyncdispatch
+##    and chronos), a batch whose `Canceller` is triggered while its
+##    statement runs: `PgCancelled`, without a SQLSTATE, naming the
+##    `Canceller`;
+## 11. on chronos, a batch whose future is cancelled while its statement
+##    runs: chronos's own `CancelledError`, which is not an error of the
+##    library: it derives from no `PgError` and is of none of its kinds.
 ##
 ## Vacuity guards, on each adapter: the connections of 2 and 3 served a
 ## query before they were dropped or closed, and the server reports the
@@ -49,23 +59,28 @@
 ## under the policy, starts and serves, so that 5 and 8 are refused for
 ## what they set out to show; the connection of 6 was lent before the
 ## second `acquire`; and the row callbacks of 7 ran. A scenario that raised
-## nothing fails its test.
+## nothing fails its test. The tests of 9, 10 and 11 also check that each
+## connection serves its next batch once the abandoned batch has drained,
+## so that the batch was abandoned as the library abandons one, not left
+## in flight.
 ##
 ## Falsifying mutations (`FASTSTREAMS_PG_TEST_ERRORS`,
 ## private/test_switches.nim), each run by this program in a child process
 ## of its own: `outside` (a pool's refusal, an acquire's deadline and the
 ## verified-TLS policy's refusal raised as errors that do not derive from
-## `PgError`) fails 5, 6 and both halves of 8 on every adapter;
+## `PgError`) fails 5, 6, both halves of 8 and 9 on every adapter;
 ## `server_as_connection` (a statement the server rejects raised as a
 ## `PgConnectionError`) fails 4; and `connection_without_sqlstate` (a
 ## `PgConnectionError` without its SQLSTATE) fails 1, 2, 3 and 8's
 ## `acquire`. Each leaves the other scenarios and the vacuity guards
-## passing.
+## passing. And `FASTSTREAMS_PG_TEST_CANCEL=ignore_canceller` (a `Canceller`
+## triggered without waking its batches) fails 10, whose batch then
+## returns, on both adapters that run it, and leaves the others passing.
 ##
 ## Stand-ins: none. Real adapters on a real server; the server that cannot
 ## be reached is a port nothing listens on.
 
-import std/[exitprocs, macros, sequtils, strutils, tables, unittest]
+import std/[exitprocs, macros, sequtils, strutils, tables, times, unittest]
 import faststreams_pg/core/surface
 import faststreams_pg/private/test_switches
 import ../harness, ../harness/ports, ../helpers/faults
@@ -126,7 +141,9 @@ type
     deadline: Seen
     listen, batchInUse, waitInUse, nullAsInt, textAsInt: Seen
     policyAtStart, policyAtAcquire: Seen
+    batchDeadline, cancelled, futureCancelled: Seen
     droppedServed, terminated, closedServed, controlServes, lent: bool
+    abandonedServe: seq[bool] ## the connections of 9 to 11, after each
     callbacks: int
 
 proc kindsOf(e: ref CatchableError): seq[string] =
@@ -196,6 +213,7 @@ proc scenarios(a: ConformanceAdapter; target, nowhere: string;
   ## connection of `observer`, which terminates a backend for scenario 2.
   result.adapter = a.name
   let name = "errors-" & a.name
+  var runAbandonedServe: seq[bool]
 
   # 1. A server that cannot be reached.
   result.unreachable = seen("connect", proc () =
@@ -311,6 +329,35 @@ proc scenarios(a: ConformanceAdapter; target, nowhere: string;
       discard a.acquire(atAcquire))
     atAcquire.close()
 
+  # 9 to 11. Batches abandoned while their statement runs; each connection
+  # then serves its next batch, which waits for the drain.
+  proc abandoned(what: string; abandon: proc (c: PgConnection;
+                 items: seq[BatchItem]): seq[Outcome]): Seen =
+    let c = a.connect(target, session)
+    try:
+      result = seen(what, proc () =
+        discard abandon(c, @[item(statement("SELECT pg_sleep(2)"))]))
+      var serves = false
+      try:
+        serves = a.serves(c)
+      except CatchableError:
+        discard # not served: the vacuity guard fails
+      runAbandonedServe.add serves
+    finally:
+      c.close()
+  result.batchDeadline = abandoned("runBatch with a deadline",
+    proc (c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
+    a.runBatchWithin(c, items, deadlineIn(initDuration(milliseconds = 200))))
+  if a.runBatchCancelled != nil:
+    result.cancelled = abandoned("runBatch with a Canceller",
+      proc (c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
+      a.runBatchCancelled(c, items, 200))
+  if a.runBatchFutureCancelled != nil:
+    result.futureCancelled = abandoned("a cancelled future",
+      proc (c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
+      a.runBatchFutureCancelled(c, items, 200))
+  result.abandonedServe = runAbandonedServe
+
 const
   unreachableTest = "1. a server that cannot be reached: PgConnectionError, 08001"
   droppedTest = "2. a connection the server dropped: PgConnectionError, 08006"
@@ -321,10 +368,20 @@ const
   misuseTest = "7. programming errors: PgUsageError"
   policyStartTest = "8. the verified-TLS policy at start: PgPoolRefused"
   policyAcquireTest = "8. the verified-TLS policy refuses a connection: PgConnectionError, 08001"
+  batchDeadlineTest = "9. a batch whose deadline passes: PgDeadlineExceeded"
+  cancellerTest = "10. a batch whose Canceller is triggered: PgCancelled"
+  futureTest = "11. a cancelled chronos future: CancelledError, not an error of the library"
   vacuityTest = "vacuity: the connections served first, a pool of the target serves, the callbacks ran"
-  scenarioTests = [unreachableTest, droppedTest, closedTest, rejectedTest,
-                   refusedTest, deadlineTest, misuseTest, policyStartTest,
-                   policyAcquireTest, vacuityTest]
+  commonTests = [unreachableTest, droppedTest, closedTest, rejectedTest,
+                 refusedTest, deadlineTest, misuseTest, policyStartTest,
+                 policyAcquireTest, batchDeadlineTest, vacuityTest]
+
+proc scenarioTests(a: ConformanceAdapter): seq[string] =
+  ## The scenarios' tests on adapter `a`: 10 where its batches take a
+  ## `Canceller`, 11 where its futures can be cancelled.
+  result = @commonTests
+  if a.runBatchCancelled != nil: result.add cancellerTest
+  if a.runBatchFutureCancelled != nil: result.add futureTest
 
 proc adapters(): seq[ConformanceAdapter] =
   @[asyncdispatchAdapter(), chronosAdapter(), blockingAdapter()]
@@ -352,7 +409,8 @@ try:
                   r.aborted, r.notStarted, r.withheld, r.failedStart,
                   r.failedAcquire, r.deadline, r.listen, r.batchInUse,
                   r.waitInUse, r.nullAsInt, r.textAsInt, r.policyAtStart,
-                  r.policyAtAcquire]
+                  r.policyAtAcquire, r.batchDeadline, r.cancelled,
+                  r.futureCancelled]
     echo "    ", r.adapter, ": ", raised.mapIt(it.brief).join("; ")
 
   suite "test_errors_are_pg_errors_of_their_kind":
@@ -412,6 +470,25 @@ try:
         checkpoint $run.policyAtAcquire
         check run.policyAtAcquire.isKind("PgConnectionError", "08001")
         check run.policyAtAcquire.says("refused before connecting: ")
+      test testName(run.adapter, batchDeadlineTest):
+        checkpoint $run.batchDeadline
+        check run.batchDeadline.isKind("PgDeadlineExceeded")
+        check run.batchDeadline.says("it is cancelled on the server")
+        check run.abandonedServe.len >= 1 and run.abandonedServe[0]
+      if run.adapter in ["asyncdispatch", "chronos"]:
+        test testName(run.adapter, cancellerTest):
+          checkpoint $run.cancelled
+          check run.cancelled.isKind("PgCancelled")
+          check run.cancelled.says("Canceller")
+          check run.abandonedServe.len >= 2 and run.abandonedServe[1]
+      if run.adapter == "chronos":
+        test testName(run.adapter, futureTest):
+          checkpoint $run.futureCancelled
+          check run.futureCancelled.raised
+          check run.futureCancelled.name == "CancelledError"
+          check not run.futureCancelled.pgError
+          check run.futureCancelled.kinds.len == 0
+          check run.abandonedServe.len >= 3 and run.abandonedServe[2]
       test testName(run.adapter, vacuityTest):
         check run.droppedServed and run.terminated
         check run.closedServed
@@ -426,24 +503,33 @@ if not isChild():
     name: string
     breaks: seq[string] ## the scenarios whose tests it must fail
 
-  let faults: seq[Fault] = @[
-    (name: "outside", breaks: @[refusedTest, deadlineTest, policyStartTest,
-                                policyAcquireTest]),
-    (name: "server_as_connection", breaks: @[rejectedTest]),
-    (name: "connection_without_sqlstate",
-     breaks: @[unreachableTest, droppedTest, closedTest, policyAcquireTest])]
-  let names = adapters().mapIt(it.name)
+  type FaultRun = tuple
+    switch: string ## the variable that sets it
+    fault: Fault
 
-  for fault in faults:
+  let faults: seq[FaultRun] = @[
+    (switch: errorsSwitch, fault: (name: "outside", breaks: @[refusedTest,
+        deadlineTest, policyStartTest, policyAcquireTest, batchDeadlineTest])),
+    (switch: errorsSwitch, fault: (name: "server_as_connection",
+                                   breaks: @[rejectedTest])),
+    (switch: errorsSwitch, fault: (name: "connection_without_sqlstate",
+     breaks: @[unreachableTest, droppedTest, closedTest, policyAcquireTest])),
+    (switch: cancelSwitch, fault: (name: "ignore_canceller",
+                                   breaks: @[cancellerTest]))]
+  var testCount = 0
+  for a in adapters(): testCount += a.scenarioTests.len
+
+  for (switch, fault) in faults:
     suite "test_errors_are_pg_errors_of_their_kind: falsifying mutation " &
         fault.name:
-      let run = runChild({errorsSwitch: fault.name})
-      test "the run with FASTSTREAMS_PG_TEST_ERRORS=" & fault.name &
+      let run = runChild({switch: fault.name})
+      test "the run with " & switch & "=" & fault.name &
           " reported its tests":
         checkpoint run.report
-        check run.results.len == names.len * scenarioTests.len
-      for adapter in names:
-        for scenario in scenarioTests:
+        check run.results.len == testCount
+      for a in adapters():
+        let adapter = a.name
+        for scenario in a.scenarioTests:
           let name = testName(adapter, scenario)
           if scenario in fault.breaks:
             test "killed by " & fault.name & ": " & name:
