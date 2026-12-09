@@ -394,6 +394,17 @@ unregistered; the batch's next step finds the connection closed and fails
 with `PgConnectionError` (08003, `closedInFlight`), and the batch has
 ended. A wait for notifications that the close wakes fails the same way.
 
+A row callback or a notification handler that raises abandons its batch
+too, since the rest of the batch is unread and must not reach the
+connection's next batch. The step raises what that code raised, unchanged,
+with the connection still busy, and says so (`callerRaised`); the adapter
+then abandons the batch (`abandon`), which drains as after a deadline, and
+raises the error on to the batch's caller. On an event loop the drain goes
+on without the caller, and a batch started on the connection meanwhile
+waits for it; the blocking facade drains before the call returns. A
+handler that raises after the batch has read its Sync's result leaves
+nothing to drain.
+
 ## Errors and cancellation
 
 The core raises the library's errors, and what the caller's own code raises

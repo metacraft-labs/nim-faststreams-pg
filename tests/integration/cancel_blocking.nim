@@ -243,9 +243,9 @@ proc offLoopCancel*(target: string; offLoop: bool; tag: string): OffLoopSeen =
 proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   ## The scenario of t_callback_release.nim: on a pool of one connection,
   ## the row callback of a batch in flight releases the batch's connection
-  ## at the first row (`way` "release") or closes it ("close"). The call
-  ## drains a released batch before it returns, so the connection is back
-  ## by then.
+  ## at the first row (`way` "release"), closes it ("close"), or raises
+  ## ("raise"). The call drains a released batch, and one whose callback
+  ## raised, before it returns, so the connection is back by then.
   let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
   p.start()
   let c = p.acquire()
@@ -257,7 +257,11 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
     if calls == 1:
       inFlight = c.busy
       askedAt = getMonoTime()
-      if way == "release": p.release(c) else: c.close()
+      case way
+      of "release": p.release(c)
+      of "raise":
+        raise newException(CallbackFailure, "the callback failed at its first row")
+      else: c.close()
   try:
     discard c.forEachRow(rowsThenSleep(tag), [], onRow)
   except CatchableError as e:
@@ -265,19 +269,31 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   result.endedAfterMs = msSince(askedAt)
   result.inFlight = inFlight
   result.callbacks = calls
-  if way == "release":
-    result.back = p.stats.idle == 1
-  else:
+  if way == "close":
     result.closed = not c.isOpen
     p.release(c)
+  else:
+    if way == "raise":
+      # On the same connection, which the call drained before it raised.
+      try:
+        result.next = c.query("SELECT 'next'").rows[0].values[0].get("NULL")
+      except CatchableError as e:
+        result.next = "raised " & $raisedBy(e)
+      p.release(c)
+    result.back = p.stats.idle == 1
   result.drain = c.lastDrain
   result.statsAfter = p.stats
   try:
     let next = p.acquire(deadlineIn(ms(5000)))
     # After a release the same connection, after a close a new one.
-    let expected = if way == "release": next == c else: next != c
+    let expected = if way == "close": next != c else: next == c
     result.serves = expected and
         next.query("SELECT 'served'").rows[0].values[0] == some("served")
+    let running = next.query(statement("SELECT count(*)::int4 FROM " &
+        "pg_stat_activity WHERE state = 'active' AND " &
+        "pid <> pg_backend_pid() AND position($1 in query) > 0", [TextOid]),
+        [param(tag)])
+    result.runningAfter = parseInt(running.rows[0].values[0].get)
     p.release(next)
   except CatchableError as e:
     echo "    the next acquire failed: ", raisedBy(e)

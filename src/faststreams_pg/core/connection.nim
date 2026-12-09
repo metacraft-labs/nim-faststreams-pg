@@ -253,6 +253,9 @@ type
     # be abandoned (core/cancel.nim, ABANDONING A BATCH): its step runs none
     # of the caller's code from then on.
     abandonAsked: bool
+    # A row callback or a notification handler runs now, or raised: what a
+    # step raises is then that code's (core/batch.nim, `callerRaised`).
+    inCallerCode: bool
 
 method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -519,6 +522,12 @@ proc askAbandon*(c: PgConnection) =
 proc clearAbandon*(c: PgConnection) =
   ## The batch the request was for has been abandoned, or has ended.
   c.abandonAsked = false
+
+proc inCallerCode*(c: PgConnection): bool = c.inCallerCode
+  ## A row callback or a notification handler runs now, or left by raising
+  ## (core/batch.nim, `callerRaised`).
+
+proc `inCallerCode=`*(c: PgConnection; value: bool) = c.inCallerCode = value
 
 proc heldSocket*(c: PgConnection): cint = c.socket
   ## The socket last named to the adapter; -1 for none.
@@ -981,7 +990,9 @@ proc dispatchNotifications*(c: PgConnection) =
     c.followSocket()
     for h in c.subscribers.getOrDefault(channel):
       if c.closeAsked or c.abandonAsked or c.conn.isNil: break
+      c.inCallerCode = true # left set when the handler raises
       h(channel, payload, pid)
+      c.inCallerCode = false
 
 proc consumeInput*(c: PgConnection) =
   ## Reads what the server has sent, once the socket is readable, and keeps

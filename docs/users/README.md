@@ -115,7 +115,12 @@ Every error the library raises derives from `PgError`, a `CatchableError`
 with a `sqlState` field, and is of one of the kinds below. Catch a kind to
 handle one condition, or `PgError` to handle them all. What your own code
 raises inside the library, in a row callback, a notification handler or a
-pool's `reresolve` callback, reaches you unchanged.
+pool's `reresolve` callback, reaches you unchanged. A row callback or a
+notification handler that raises abandons its batch: the rest of the batch
+is cancelled on the server and read to its end, as at a deadline, before
+the connection is used again (on an event loop in the background, in the
+blocking facade before the call raises), and the batch may have run all,
+some or none of its statements.
 
 | Kind                 | Raised when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `sqlState`                                                                             |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |

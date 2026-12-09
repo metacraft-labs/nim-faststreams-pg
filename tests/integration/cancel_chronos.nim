@@ -337,9 +337,9 @@ proc foreignCanceller*(target, tag: string): ForeignCancellerSeen =
 proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   ## The scenario of t_callback_release.nim: on a pool of one connection,
   ## the row callback of a batch in flight releases the batch's connection
-  ## at the first row (`way` "release"), closes it ("close"), or triggers
-  ## the batch's `Canceller` ("cancel"), after which the connection is
-  ## released while it drains.
+  ## at the first row (`way` "release"), closes it ("close"), triggers the
+  ## batch's `Canceller` ("cancel") or raises ("raise"); after the last two,
+  ## the connection is released while it drains.
   let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
   waitFor p.start()
   let c = waitFor p.acquire()
@@ -355,6 +355,8 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
       case way
       of "release": p.release(c)
       of "cancel": canceller.cancel()
+      of "raise":
+        raise newException(CallbackFailure, "the callback failed at its first row")
       else: c.close()
   let fut = c.runBatch(@[item(statement(rowsThenSleep(tag)), [], onRow)],
                        canceller = canceller)
@@ -372,7 +374,16 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
     result.closed = not c.isOpen
     p.release(c)
   else:
-    if way == "cancel": p.release(c) # while it drains: taken back once drained
+    if way == "raise":
+      # On the same connection, while the raising batch drains: it waits for
+      # the drain, then runs.
+      try:
+        result.next = (waitFor c.query("SELECT 'next'")).rows[0].values[0].get(
+            "NULL")
+      except CatchableError as e:
+        result.next = "raised " & $raisedBy(e)
+    if way in ["cancel", "raise"]:
+      p.release(c) # while it drains: taken back once drained
     result.back = eventually(proc (): bool = p.stats.idle == 1, 5.0)
   result.drain = c.lastDrain
   result.statsAfter = p.stats
@@ -383,6 +394,11 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
     result.serves = expected and
         (waitFor next.query("SELECT 'served'")).rows[0].values[0] ==
         some("served")
+    let running = waitFor next.query(statement("SELECT count(*)::int4 FROM " &
+        "pg_stat_activity WHERE state = 'active' AND " &
+        "pid <> pg_backend_pid() AND position($1 in query) > 0", [TextOid]),
+        [param(tag)])
+    result.runningAfter = parseInt(running.rows[0].values[0].get)
     p.release(next)
   except CatchableError as e:
     echo "    the next acquire failed: ", raisedBy(e)

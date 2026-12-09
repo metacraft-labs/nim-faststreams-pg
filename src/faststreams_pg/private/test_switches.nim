@@ -162,6 +162,10 @@
 ##   callbacks and notification handlers, for what libpq has read already,
 ##   after a release or the batch's `Canceller` asked for the batch to be
 ##   abandoned (core/connection.nim, `abandonAsked`);
+##   `raising_callback_frees` frees the connection of a batch whose row
+##   callback or notification handler raised, with the rest of the batch
+##   unread, instead of abandoning and draining the batch (core/batch.nim,
+##   A RAISING CALLBACK);
 ##   and in the core, `ignore_canceller` triggers a `Canceller` without
 ##   waking the batches it was given, `canceller_checked_early` looks
 ##   at a batch's `Canceller` only before the batch waits for an earlier

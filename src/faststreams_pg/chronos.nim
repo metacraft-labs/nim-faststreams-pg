@@ -94,7 +94,10 @@
 ## `runBatch`, once a step has returned, since either can happen inside a
 ## step, from a row callback. A `Canceller` belongs to the thread that
 ## created it, as a connection does: a batch given another thread's is
-## refused with `PgUsageError` before anything is sent.
+## refused with `PgUsageError` before anything is sent. A row callback or a
+## notification handler that raises abandons its batch the same way, and
+## its error reaches the caller unchanged (core/batch.nim, A RAISING
+## CALLBACK).
 ##
 ## ERRORS. Each procedure that returns a future declares what it raises in
 ## chronos's `raises` list
@@ -756,8 +759,15 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
     var readable = false
     while true:
       var need: Need
-      callerCode:
-        need = run.step(readable)
+      try:
+        callerCode:
+          need = run.step(readable)
+      except CatchableError as e:
+        # A row callback or a notification handler raised: the batch is
+        # abandoned, and drained, before its error reaches the caller,
+        # unchanged (core/batch.nim, A RAISING CALLBACK).
+        if run.callerRaised: c.startDrain(b, run)
+        raise e
       if flight.abandoned != nil:
         # Asked for during the step, from a row callback (module header,
         # ABANDONING A BATCH).

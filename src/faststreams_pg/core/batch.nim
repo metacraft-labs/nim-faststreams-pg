@@ -91,6 +91,14 @@
 ## first error among them (`drainResults`, `drainSqlState`): after an
 ## effective cancel, 57014 (query_canceled,
 ## https://www.postgresql.org/docs/17/errcodes-appendix.html).
+##
+## A RAISING CALLBACK. What a row callback or a notification handler raises
+## is the caller's, and reaches the caller unchanged; but it leaves the rest
+## of the batch unread, which must never reach the connection's next batch.
+## So it abandons the batch, as a deadline does: the step raises it with
+## the connection still busy (`callerRaised`), the adapter abandons the
+## batch, which drains as above, and raises the error on. The connection is
+## used again only once the drain has kept it.
 
 import std/[monotimes, options, strutils, tables]
 import ../private/libpq
@@ -141,6 +149,7 @@ type
     draining: bool
     drainResults: int
     drainSqlState: string
+    callerRaised: bool ## a step ended in what the caller's code raised
 
 # Owned results
 
@@ -331,7 +340,9 @@ proc process(r: BatchRun; res: libpq.PGresult) =
         let copy = PQcopyResult(res, PG_COPYRES_TUPLES)
         if not copy.isNil: view = copy
     try:
+      r.c.inCallerCode = true # left set when the callback raises (`step`)
       cmd.onRow(borrowedRow(view, 0))
+      r.c.inCallerCode = false
     finally:
       when defined(faststreamsPgTestSwitches):
         if pointer(view) != pointer(res): PQclear(view)
@@ -526,8 +537,10 @@ proc advance(r: BatchRun; readable: bool): Need =
       if st != PGRES_PIPELINE_SYNC:
         raise c.lost("unexpected result before the sync: " & $st)
       r.undo()
-      if not r.draining: c.dispatchNotifications()
+      # Ended before the handlers run, so that one that raises leaves a
+      # batch with nothing left to read (`callerRaised`).
       r.phase = bpDone
+      if not r.draining: c.dispatchNotifications()
     of bpDone:
       return Need(wait: waitNone, fd: PQsocket(conn))
 
@@ -551,18 +564,26 @@ proc step*(r: BatchRun; readable: bool): Need =
   ## the batch to be abandoned (`abandonAsked`), the step calls no row
   ## callback and no notification handler, reads nothing more, and returns
   ## a need that its adapter does not wait for: it abandons the batch
-  ## (core/cancel.nim, ABANDONING A BATCH). A step that finds the connection closed by other code
+  ## (core/cancel.nim, ABANDONING A BATCH). A row callback or a notification
+  ## handler that raises leaves the rest of the batch unread: the step
+  ## raises what it raised, unchanged, and the connection stays busy, the
+  ## batch in flight (`callerRaised`), for its adapter to abandon it, as at
+  ## a deadline, before it raises the error on; the drain reads the rest
+  ## and frees the connection. A step that finds the connection closed by other code
   ## while the batch waited raises `PgConnectionError` (08003) too, and the
   ## batch has ended.
   let c = r.c
   let callerCode = not r.draining # a draining batch runs none
   var returned = false
   if callerCode: c.stepping = true
+  c.inCallerCode = false
   try:
     result = r.advance(readable)
     returned = true
   finally:
     if callerCode: c.stepping = false
+    let raisedByCaller = not returned and c.inCallerCode
+    c.inCallerCode = false
     if c.closeAsked:
       # `advance` raised once the caller's code that asked had returned, so
       # nothing of libpq's is in use any more.
@@ -574,9 +595,26 @@ proc step*(r: BatchRun; readable: bool): Need =
       # ended, and there is nothing to drain.
       r.phase = bpDone
     c.followSocket()
-    if not r.draining and (not returned or result.wait == waitNone):
+    var abandoning = raisedByCaller and not r.draining and r.phase != bpDone
+    when defined(faststreamsPgTestSwitches):
+      # The fault `raising_callback_frees` (private/test_switches.nim): the
+      # connection is freed with the rest of the batch unread.
+      if switchValue(cancelSwitch) == "raising_callback_frees":
+        abandoning = false
+    if abandoning:
+      # The caller's code raised with the batch still on the connection:
+      # its adapter abandons it before it raises that error on
+      # (`callerRaised`), and the drain frees the connection.
+      r.callerRaised = true
+    elif not r.draining and (not returned or result.wait == waitNone):
       c.busy = false
       c.clearAbandon() # the batch has ended: nothing is left to abandon
+
+proc callerRaised*(r: BatchRun): bool = r.callerRaised
+  ## The last step raised what a row callback or a notification handler
+  ## raised, before the batch ended: its adapter abandons the batch
+  ## (core/cancel.nim, `abandon`), which drains it, and then raises that
+  ## error, unchanged, to the batch's caller.
 
 proc timedOut*(r: BatchRun): ref PgDeadlineExceeded =
   ## The batch's deadline passed before it ended: returns the error its

@@ -122,6 +122,8 @@ type
                              ## back (release) or was released (close)
     serves*: bool ## the pool's next connection serves: the same one after
                     ## a release, a new one after a close
+    next*: string ## raise: the next batch's result, or what it raised
+    runningAfter*: int ## server processes still running the statement then
 
   ClosedSeen* = object
     ## A batch waiting on the server, whose connection another task of the
@@ -163,6 +165,10 @@ const
   SslRequestCode* = 80877103'i64    ## an SSLRequest's code
   CancelRequestCode* = 80877102'i64 ## a CancelRequest's code
   StartupCode* = 196608'i64         ## a StartupMessage's: protocol 3.0
+
+type CallbackFailure* = object of CatchableError
+  ## What a row callback of t_callback_release.nim raises: the caller's own
+  ## error, which no part of the library defines.
 
 proc raisedBy*(e: ref CatchableError): Raised =
   result.kind = $e.name

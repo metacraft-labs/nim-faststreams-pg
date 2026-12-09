@@ -79,7 +79,9 @@
 ##   (core/cancel.nim, ABANDONING A BATCH): it too returns at the latest at
 ##   the release plus the grace period. A close from that code ends the
 ##   batch with `PgConnectionError` (08003; core/connection.nim, CLOSING A
-##   CONNECTION).
+##   CONNECTION). One that raises abandons the batch too: the call drains
+##   it, then raises that error, unchanged (core/batch.nim, A RAISING
+##   CALLBACK).
 ## * Pools. Nothing runs in the background, since nothing but the caller's
 ##   own call runs on its thread. A warm pool (core/pool.nim, ON DEMAND OR
 ##   WARM) is filled by `start`, and a connection it closes is replaced when
@@ -450,7 +452,17 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
   try:
     var readable = false
     while true:
-      let need = run.step(readable)
+      var need: Need
+      try:
+        need = run.step(readable)
+      except CatchableError as e:
+        # A row callback or a notification handler raised: the batch is
+        # abandoned, and drained before the call returns, before its error
+        # reaches the caller, unchanged (core/batch.nim, A RAISING CALLBACK).
+        if run.callerRaised:
+          let d = run.abandon()
+          if d != nil: driveDrain(d)
+        raise e
       if b.pendingRelease != nil:
         # Asked for during the step, by the caller's code it ran: the batch
         # is abandoned now that the step has returned, and drained before
