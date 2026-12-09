@@ -35,22 +35,24 @@ once it is done:
   room for a new one by closing the least recently used at the protocol
   level, which the server allows even inside a transaction that has failed,
   so the new statement runs as it would with room to spare;
-- deadlines, on `std/asyncdispatch` so far: a batch (`runBatch`, and
-  `query`, `forEachRow` and `exec`) given a deadline (`deadlineIn`,
-  `deadlineAt`: an instant of the monotonic clock) fails with
-  `PgDeadlineExceeded` when it passes, in that turn of the loop. The library
-  then cancels the statement running on the server without blocking the
-  loop, over a cancel connection with the connection's own TLS settings,
-  and reads the rest of the batch before the connection is used again; if
-  that has not happened within the cancel grace period (`cancelGraceMs`,
-  2 s unless set on the pool or on `connectPg`), it closes the connection.
-  A batch or a wait for notifications started on the connection meanwhile
-  waits for that first; a connection released meanwhile goes back to its
-  pool once it is done. A batch that failed at its deadline may have run
-  all, some or none of its statements, and a `COMMIT` in it may have
-  committed: treat it as you would a lost connection. `acquire` takes a
-  deadline too, and a pool reports what its deadlines and cancels did
-  (`stats`);
+- deadlines, on `std/asyncdispatch` and in the blocking facade so far: a batch
+  (`runBatch`, and `query`, `forEachRow` and `exec`) given a deadline
+  (`deadlineIn`, `deadlineAt`: an instant of the monotonic clock) fails with
+  `PgDeadlineExceeded` when it passes. The library cancels the statement
+  running on the server, without blocking an event loop, over a cancel
+  connection with the connection's own TLS settings, and reads the rest of the
+  batch before the connection is used again; if that has not happened within
+  the cancel grace period (`cancelGraceMs`, 2 s unless set on the pool or on
+  `connectPg`), it closes the connection. On an event loop the batch fails in
+  the turn of the loop in which its deadline passes, and the rest goes on in
+  the background: a batch or a wait for notifications started on the
+  connection meanwhile waits for it first, and a connection released meanwhile
+  goes back to its pool once it is done. The blocking facade does it all
+  before the call returns, which is therefore at the latest at the deadline
+  plus the grace period. A batch that failed at its deadline may have run all,
+  some or none of its statements, and a `COMMIT` in it may have committed:
+  treat it as you would a lost connection. `acquire` takes a deadline too, and
+  a pool reports what its deadlines and cancels did (`stats`);
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not

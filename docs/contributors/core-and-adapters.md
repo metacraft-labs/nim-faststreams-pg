@@ -213,7 +213,9 @@ the connection.
 The batch's caller does not wait for any of that: at the deadline its batch
 fails with `PgDeadlineExceeded`. The drain goes on without the caller, under
 the adapter: on an event loop as a task of its own, which ends at the latest
-when the grace period does (below).
+when the grace period does (below); in the blocking facade inside the call,
+which therefore returns at the latest at its deadline plus the grace
+period.
 
 ### A connection's states
 
@@ -300,7 +302,8 @@ The adapter then completes a release that waited for it, and lets an
 operation that waits for the drain go on: a batch or a wait for
 notifications started on a draining connection waits until the drain has
 ended, within its own deadline, and then runs, or fails because the drain
-closed the connection.
+closed the connection. (In the blocking facade a connection never drains
+outside a call, so nothing waits for a drain there.)
 
 At the deadline the adapter's wait for the batch ends (every need of the
 batch carries the deadline); it calls `timedOut`, which counts the deadline

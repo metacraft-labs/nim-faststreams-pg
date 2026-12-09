@@ -5,20 +5,23 @@
 ## grace period, counted as closed after a cancel, and replaced
 ## (src/faststreams_pg/core/cancel.nim, WHEN THE CONNECTION IS USED AGAIN).
 ##
-## On each adapter (std/asyncdispatch, through its scenario module,
-## cancel_asyncdispatch.nim), on PostgreSQL 17, through a relay to its TCP
-## port: a pool of one connection with a cancel grace period of 500 ms. Its
-## connection runs `SELECT pg_sleep(30)` with a deadline 200 ms away; once
-## the server runs the statement, the relay stops relaying, as a network
-## partition would, so that neither the cancel request nor the rest of the
-## batch can get through. The batch fails with `PgDeadlineExceeded`; at the
+## On each adapter (std/asyncdispatch and the blocking facade, each through
+## its scenario module, cancel_asyncdispatch.nim and cancel_blocking.nim),
+## on PostgreSQL 17, through a relay to its TCP port: a pool of one
+## connection with a cancel grace period of 500 ms. Its connection runs
+## `SELECT pg_sleep(30)` with a deadline 200 ms away (400 ms on the blocking
+## facade, whose observer runs on a thread of its own); once the server runs
+## the statement, the relay stops relaying, as a network partition would, so
+## that neither the cancel request nor the rest of the batch can get
+## through. (The blocking facade's call returns only once the drain has
+## ended.) The batch fails with `PgDeadlineExceeded`; at the
 ## end of the grace period the drain closes the connection, whose drain
 ## record says it was not kept, that the batch was not read to its end and
 ## the cancel did not complete within the grace period; and the pool counts
 ## it closed after a cancel and no longer draining. Released, it leaves the
 ## pool. Once the relay relays again, the pool's next `acquire` opens a new
 ## connection, which serves. The drain ends no sooner than 500 ms after the
-## batch's error (asserted in every run), and on a quiet host
+## batch's deadline (asserted in every run), and on a quiet host
 ## (tests/helpers/quiet.nim; NOT MEASURED otherwise) less than 250 ms after
 ## that.
 ##
@@ -40,7 +43,7 @@
 import std/[asyncdispatch, exitprocs, strutils, tables, unittest]
 import faststreams_pg/private/test_switches
 import ../harness, ../helpers/[faults, quiet, relay]
-import ./cancel_scenarios, ./cancel_asyncdispatch
+import ./cancel_scenarios, ./cancel_asyncdispatch, ./cancel_blocking
 
 type AdapterRuns = object
   name: string
@@ -48,7 +51,8 @@ type AdapterRuns = object
                tag: string): GraceSeen {.nimcall.}
 
 proc adapters(): seq[AdapterRuns] =
-  @[AdapterRuns(name: "asyncdispatch", grace: cancel_asyncdispatch.grace)]
+  @[AdapterRuns(name: "asyncdispatch", grace: cancel_asyncdispatch.grace),
+    AdapterRuns(name: "blocking", grace: cancel_blocking.grace)]
 
 proc quietWindow(): LagMeter =
   ## The loop's timer over 300 ms of nothing else.

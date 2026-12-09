@@ -93,7 +93,7 @@ proc deadlineAndRelease*(target: string; profile: PoolProfile;
     d.next = "raised " & $raisedBy(e)
   # The next batch waited for the drain; should it not have, the drain is
   # still waited for here, so that its record is read once it has ended.
-  discard eventually(proc (): bool = not c.draining, 5.0)
+  discard eventually(proc (): bool = not c.draining, 3.0)
   d.drain = c.lastDrain
   d.callbacks = callbacks
   if d.pid > 0: d.stateAfter = observer.stateOf(d.pid)
@@ -108,7 +108,7 @@ proc deadlineAndRelease*(target: string; profile: PoolProfile;
   p.release(c2)
   r.idleAtRelease = p.stats.idle
   r.drainingAtRelease = p.stats.draining
-  r.idleLater = eventually(proc (): bool = p.stats.idle == 1, 5.0)
+  r.idleLater = eventually(proc (): bool = p.stats.idle == 1, 3.0)
   try:
     let c3 = waitFor p.acquire(deadlineIn(ms(1000)))
     r.sameConnection = c3 == c2
@@ -150,7 +150,7 @@ proc acquireDeadline*(target, observerTarget, tag: string): AcquireSeen =
   discard settle(f2, ignored)
   p.release(c1)
   p.release(c2)
-  result.recovered = eventually(proc (): bool = p.stats.idle == 2, 5.0)
+  result.recovered = eventually(proc (): bool = p.stats.idle == 2, 3.0)
   p.close()
   observer.close()
 
@@ -170,7 +170,7 @@ proc grace*(relayTarget, observerTarget: string; r: Relay;
   r.stall()
   var failedAt: MonoTime
   result.raised = settle(fut, failedAt)
-  discard eventually(proc (): bool = not c.draining, 5.0)
+  discard eventually(proc (): bool = not c.draining, 3.0)
   result.closedAfterMs = msSince(started) - 200.0
   result.closed = not c.isOpen
   result.drain = c.lastDrain

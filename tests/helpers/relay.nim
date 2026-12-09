@@ -179,6 +179,11 @@ proc stall*(r: Relay) =
   ## Stops relaying, as a partition would (module header).
   r.shared.stalled.store(true)
 
+proc stallFlag*(r: Relay): ptr Atomic[bool] =
+  ## The flag `stall` sets, for a thread of a test's own to set it with
+  ## `store(true)`, while the test's thread is blocked.
+  addr r.shared.stalled
+
 proc resume*(r: Relay) =
   ## Relays the connections opened from now on; those that stalled stay
   ## stalled (module header).

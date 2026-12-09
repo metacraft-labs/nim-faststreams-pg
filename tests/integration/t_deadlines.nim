@@ -7,8 +7,9 @@
 ## and read to its end before its connection is used again
 ## (src/faststreams_pg/core/cancel.nim).
 ##
-## On each adapter (std/asyncdispatch, each through its scenario module,
-## cancel_asyncdispatch.nim), and on each of these targets: PostgreSQL 16
+## On each adapter (std/asyncdispatch and the blocking facade, each through
+## its scenario module, cancel_asyncdispatch.nim and cancel_blocking.nim),
+## and on each of these targets: PostgreSQL 16
 ## and 17 directly (`session`), and PostgreSQL 17 through PgBouncer
 ## (`txPrepared` with `max_prepared_statements` 256 and 2, `txUnnamed` with
 ## 0):
@@ -25,27 +26,35 @@
 ##    drains, waits for the drain and returns its own result. The server
 ##    process that ran the statement is idle afterwards. Released, the
 ##    connection is idle in its pool, and nothing was closed after a cancel.
+##    The blocking facade drains inside the call, which returns only then:
+##    right after its error the connection no longer drains, the pool
+##    counts nothing draining, and the next batch starts after the drain.
 ## R. The same pool's connection runs `pg_sleep(30)` with a deadline 200 ms
 ##    away, and is released as soon as the batch fails, while it drains: it
 ##    stays out of the pool (no idle connection, one draining), comes back
 ##    to the pool idle once its drain has ended, and the next `acquire`
-##    lends that same connection, which serves.
+##    lends that same connection, which serves. On the blocking facade the
+##    release comes after the drain, and the connection is idle at once.
 ## And on PostgreSQL 17 directly:
 ## A. A pool of two whose connections both run `pg_sleep(5)`: an `acquire`
 ##    with a deadline 50 ms away fails with `PgDeadlineExceeded`, never
 ##    before its deadline, and the pool counts it. The long statements carry
 ##    deadlines of their own (1.5 s), so that both connections come back to
-##    the pool after their drains.
+##    the pool after their drains. On the blocking facade, whose calls block
+##    the thread, both connections are lent instead: nothing on its thread
+##    could run a statement meanwhile.
 ## On a quiet host (tests/helpers/quiet.nim; NOT MEASURED otherwise), each
-## batch of D fails within 100 ms of its deadline, and the `acquire` of A
-## within 500 ms of its start.
+## batch of D fails within 100 ms of its deadline on an event loop, and by
+## its deadline plus the cancel grace period (2 s) on the blocking facade;
+## and the `acquire` of A within 500 ms of its start.
 ##
 ## Vacuity guards: in D, an observer connection sees a server process run
 ## the batch's `pg_sleep`, found by the column alias it carries, before the
-## deadline, so the cancel had something to cancel; in A, it sees both
-## connections run theirs when the `acquire` begins. The next batch of D
-## runs while the connection still drains (checked right after the
-## deadline), so its waiting is exercised.
+## deadline, so the cancel had something to cancel (on the blocking facade,
+## from a thread of its own, since the call blocks the test's); in A, it
+## sees both connections run theirs when the `acquire` begins. On an event
+## loop, the next batch of D runs while the connection still drains
+## (checked right after the deadline), so its waiting is exercised.
 ##
 ## Falsifying mutations (`FASTSTREAMS_PG_TEST_CANCEL`,
 ## private/test_switches.nim), each run by this program in a child process
@@ -59,10 +68,10 @@
 ##   fails, on every target;
 ## - `no_wait_for_drain` (a batch started on a draining connection does
 ##   not wait for the drain): the next batch of D is refused as using a
-##   connection already in use, on every target;
+##   connection already in use, on every target, on each event loop;
 ## - `release_at_once` (a draining connection goes back to its pool at
 ##   once): R's connection is closed instead of coming back, on every
-##   target.
+##   target, on each event loop.
 ## Each leaves D's vacuity guard and D's deadline passing.
 ##
 ## Stand-ins: none. Real servers and PgBouncer instances; `pg_sleep` stands
@@ -72,12 +81,13 @@ import std/[asyncdispatch, exitprocs, tables, unittest]
 import faststreams_pg/core/surface
 import faststreams_pg/private/test_switches
 import ../harness, ../helpers/[faults, quiet]
-import ./cancel_scenarios, ./cancel_asyncdispatch
+import ./cancel_scenarios, ./cancel_asyncdispatch, ./cancel_blocking
 
 type
   AdapterRuns = object
     ## The scenarios on one adapter.
     name: string
+    drainsInCall: bool ## the blocking facade: a call returns once drained
     deadlineAndRelease: proc (target: string; profile: PoolProfile;
                               observerTarget, tag: string): (DeadlineSeen,
                                   ReleaseSeen) {.nimcall.}
@@ -93,7 +103,10 @@ type
 proc adapters(): seq[AdapterRuns] =
   @[AdapterRuns(name: "asyncdispatch",
                 deadlineAndRelease: cancel_asyncdispatch.deadlineAndRelease,
-                acquireDeadline: cancel_asyncdispatch.acquireDeadline)]
+                acquireDeadline: cancel_asyncdispatch.acquireDeadline),
+    AdapterRuns(name: "blocking", drainsInCall: true,
+                deadlineAndRelease: cancel_blocking.deadlineAndRelease,
+                acquireDeadline: cancel_blocking.acquireDeadline)]
 
 proc planned(): seq[Planned] =
   @[Planned(label: "PostgreSQL 16, session directly", major: 16,
@@ -171,7 +184,7 @@ try:
           check d.raised.sqlState == ""
           check d.elapsedMs >= 200.0
         test dDrained(a.name, t.label):
-          check d.drainingAfter
+          check d.drainingAfter == not a.drainsInCall
           check d.drain.ended and d.drain.kept
           check d.drain.cancelSent and d.drain.cancelCompleted
           check d.drain.sqlState == "57014"
@@ -184,13 +197,16 @@ try:
         test dCounters(a.name, t.label):
           check d.statsAfter.deadlinesExpired == 1
           check d.statsAfter.cancelsSent == 1
-          check d.statsAfter.draining == 1
+          check d.statsAfter.draining == (if a.drainsInCall: 0 else: 1)
           check d.statsReleased.draining == 0
           check d.statsReleased.closedAfterCancel == 0
           check d.statsReleased.idle == 1
         test rBack(a.name, t.label):
           check r.raised.kind == "PgDeadlineExceeded"
-          check r.idleAtRelease == 0 and r.drainingAtRelease == 1
+          if a.drainsInCall:
+            check r.idleAtRelease == 1 and r.drainingAtRelease == 0
+          else:
+            check r.idleAtRelease == 0 and r.drainingAtRelease == 1
           check r.idleLater
           check r.sameConnection and r.serves
           check r.statsEnd.deadlinesExpired == 2
@@ -202,15 +218,19 @@ try:
                "; ", after.describe, ")"
           skip()
         else:
+          # On an event loop, within 100 ms of the deadline; in the blocking
+          # facade, which drains first, by the deadline plus the grace
+          # period.
+          let bound = if a.drainsInCall: 200.0 + 2000.0 else: 300.0
           for (t, d, r) in seenD:
             checkpoint t.label
-            check d.elapsedMs < 300.0
+            check d.elapsedMs < bound
 
     suite "test_acquire_deadline_does_not_wait_behind_slow_statements: " &
         a.name:
       test aVacuity(a.name):
         check acq.taken == 2
-        check acq.running == 2
+        check acq.running == (if a.drainsInCall: -1 else: 2)
       test aDeadline(a.name):
         check acq.raised.kind == "PgDeadlineExceeded"
         check acq.elapsedMs >= 50.0
@@ -233,8 +253,10 @@ if not isChild():
     mustFail: seq[string] ## the tests the fault must break
     mustPass: seq[string] ## tests that show the faulty run did run its cases
 
-  proc each(f: proc (a, t: string): string): seq[string] =
+  proc each(f: proc (a, t: string): string; onlyEventLoops = false): seq[
+      string] =
     for a in adapters():
+      if onlyEventLoops and a.drainsInCall: continue
       for t in planned(): result.add f(a.name, t.label)
 
   let faultRuns = [
@@ -242,9 +264,9 @@ if not isChild():
           mustPass: each(dVacuity) & each(dDeadline)),
     Fault(name: "no_cancel", mustFail: each(dDrained) & each(dNext),
           mustPass: each(dVacuity) & each(dDeadline)),
-    Fault(name: "no_wait_for_drain", mustFail: each(dNext),
+    Fault(name: "no_wait_for_drain", mustFail: each(dNext, true),
           mustPass: each(dVacuity) & each(dDeadline) & each(dDrained)),
-    Fault(name: "release_at_once", mustFail: each(rBack),
+    Fault(name: "release_at_once", mustFail: each(rBack, true),
           mustPass: each(dVacuity) & each(dDeadline) & each(dNext))]
 
   for fault in faultRuns:

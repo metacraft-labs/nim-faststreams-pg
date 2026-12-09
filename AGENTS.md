@@ -6,8 +6,8 @@ buffering and output, with adapters for `std/asyncdispatch`, chronos, nginx
 worker processes and blocking code. It is in early development: the
 repository holds the first part of the library (connections, batches, pools
 and their profiles on `std/asyncdispatch` and chronos and in a blocking
-facade, and deadlines with cancellation on `std/asyncdispatch`), its build,
-its test harness and its documentation.
+facade, and deadlines with cancellation on `std/asyncdispatch` and in the
+blocking facade), its build, its test harness and its documentation.
 
 ## This repository is public
 
