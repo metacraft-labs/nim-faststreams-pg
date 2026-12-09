@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
-## test_dispatcher_failure_is_a_connection_error: a call of the
-## std/asyncdispatch dispatcher that the system refuses (the thread's
-## dispatcher cannot be created, the process has run out of descriptors,
-## the kernel will not watch one more) reaches the caller as a
-## `PgConnectionError`, not as the dispatcher's own error, and keeps the
-## dispatcher's message (src/faststreams_pg/asyncdispatch.nim, ERRORS):
-## SQLSTATE 08001 while the connection opens, which is then closed, and
-## 08006 once it is open, which is then broken.
+## test_dispatcher_failure_is_a_connection_error: a call of the event
+## loop's dispatcher that the system refuses (the thread's dispatcher cannot
+## be created, the process has run out of descriptors, the kernel will not
+## watch one more) reaches the caller as a `PgConnectionError`, not as the
+## dispatcher's own error nor as a socket that is ready, and keeps the
+## dispatcher's message (src/faststreams_pg/asyncdispatch.nim and
+## src/faststreams_pg/chronos.nim, ERRORS): SQLSTATE 08001 while the
+## connection opens, which is then closed, and 08006 once it is open, which
+## is then broken.
 ##
 ## On PostgreSQL 17, over TCP, each scenario with one call of the adapter
-## failing for the length of one operation (the stand-in below):
+## failing for the length of one operation (the stand-in below). On
+## std/asyncdispatch:
 ## 1. `register`, while a connection opens on the loop, at its first call
 ##    of the dispatcher: `connectPg` raises PgConnectionError, 08001.
 ## 2. `addWrite`, while a connection opens on the loop, once its socket is
@@ -35,53 +37,73 @@
 ##    out (asyncdispatch.nim, `disarm`): `query` raises 08006, the
 ##    connection is broken, and closing it then raises nothing, since the
 ##    adapter knows that the dispatcher no longer holds its socket.
+## On chronos (dispatcher_chronos.nim), the same where chronos has the
+## call, under chronos's names for it:
+## C1. `register2`, while a connection opens on the loop: 08001.
+## C2. `addWriter2`, while a connection opens on the loop, once its socket
+##     is registered: 08001.
+## C3. `addReader2`, while a connection opens on the loop to the stand-in
+##     server that never answers: 08001, and the connection is closed.
+## C4. `register2`, while a connection opens off the loop, once the helper
+##     thread has delivered it: 08001, and the delivered connection is
+##     closed.
+## C5. `addReader2`, while a query waits for its result: 08006, the
+##     connection is closed, and no backend of its is left.
+## C6. `addReader2`, while an open connection waits for notifications:
+##     08006, and the connection is broken.
 ## Each error's message keeps the stand-in's, after the name of the call
 ## that failed; while the connection opens, it also names the target.
 ##
-## Vacuity guards, without the stand-in: a connection opens on the loop,
-## and another off the loop, and each serves a query, while an observer
-## connection counts its backend by its `application_name`; a query serves
-## on an open connection; and a wait for notifications times out, after
-## which a query, whose batch takes off the callback the wait left armed,
-## serves. In 6 the observer counts the connection's backend before the
+## Vacuity guards, without the stand-in, on each adapter: a connection
+## opens on the loop, and another off the loop, and each serves a query,
+## while an observer connection counts its backend by its
+## `application_name`; a query serves on an open connection; and a wait for
+## notifications times out, after which a query serves (on
+## std/asyncdispatch, its batch takes off the callback the wait left armed).
+## In 6 and C5 the observer counts the connection's backend before the
 ## query. The stand-in's message in each error shows that its scenario
 ## reached the call it names, and that the error came from there.
 ##
-## Falsifying mutations (`FASTSTREAMS_PG_TEST_ERRORS`,
-## private/test_switches.nim), each run by this program in a child process
-## of its own: `dispatcher_unwrapped` (the dispatcher's error reaches the
-## caller as the dispatcher raised it, and what the adapter cleans up after
-## it is skipped) fails every scenario; and `connection_without_sqlstate`
-## (a `PgConnectionError` without its SQLSTATE) fails every scenario too.
+## Falsifying mutations (private/test_switches.nim), each run by this
+## program in a child process of its own, under a timeout, since a wait
+## counted ready can spin:
+## * `FASTSTREAMS_PG_TEST_ERRORS=dispatcher_unwrapped` (the
+##   std/asyncdispatch dispatcher's error reaches the caller as the
+##   dispatcher raised it, and what the adapter cleans up after it is
+##   skipped) fails scenarios 1 to 8, and no chronos scenario;
+## * `FASTSTREAMS_PG_TEST_ERRORS=connection_without_sqlstate` (a
+##   `PgConnectionError` without its SQLSTATE) fails every scenario;
+## * `FASTSTREAMS_PG_TEST_CHRONOS=drop_os_message` (the chronos adapter
+##   leaves the OS error's message out) fails C1 to C6, and none of 1 to 8;
+## * `FASTSTREAMS_PG_TEST_CHRONOS=arm_as_ready` (the chronos adapter counts
+##   a refused wait as the socket being ready, and the operation steps and
+##   waits again) fails C2, C3, C5 and C6, the scenarios whose refused call
+##   is a wait, and none of 1 to 8: the handshake of C2 goes on and
+##   succeeds, C3's waits out its timeout, C5's query spins until its
+##   result arrives, and C6's wait reports the socket readable at once.
 ## Each leaves the vacuity guards passing.
 ##
 ## Stand-ins: `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` stands in for a call
 ## of the dispatcher that the system refuses, which a test could otherwise
 ## bring about only by starving the whole process of descriptors or the
 ## kernel of memory: the adapter's call of that name raises an `OSError`
-## (EMFILE) instead of reaching the dispatcher. This program sets it in its
-## own environment for one operation at a time, as each scenario says. In
-## 3, the stand-in server (tests/helpers/standin_server.nim, `silent`)
-## stands in for a server whose side of a connection shows that its client
-## closed it while the handshake waited: a PostgreSQL backend has not yet
-## reported itself in `pg_stat_activity` then, whether or not its client
-## is still there. Everything else runs on a real PostgreSQL.
+## (EMFILE) instead of reaching the dispatcher, or, on chronos, returns that
+## error. This program sets it in its own environment for one operation at
+## a time, as each scenario says. In 3 and C3, the stand-in server
+## (tests/helpers/standin_server.nim, `silent`) stands in for a server whose
+## side of a connection shows that its client closed it while the handshake
+## waited: a PostgreSQL backend has not yet reported itself in
+## `pg_stat_activity` then, whether or not its client is still there.
+## Everything else runs on a real PostgreSQL.
 
 import std/[asyncdispatch, exitprocs, os, sequtils, strutils, tables,
             unittest]
 import faststreams_pg/asyncdispatch
 import faststreams_pg/private/test_switches
 import ../harness, ../helpers/[faults, standin_server]
+import ./dispatcher_chronos
 
 type
-  Seen = object
-    ## What one operation raised under the stand-in.
-    raised: bool     ## it raised; false when it returned
-    name: string     ## the type of what it raised
-    connection: bool ## that is a `PgConnectionError`
-    sqlState: string ## its SQLSTATE, when it is a `PgError`
-    msg: string
-
   Run = object
     ## What scenarios 1 to 8 found (module header), in order, and then what
     ## the vacuity guards found.
@@ -99,29 +121,6 @@ type
     reregisterClose: string ## what closing its connection raised, or ""
     onLoopServed, onLoopCounted, offLoopServed, offLoopCounted: bool
     queryServed, waitTimedOut, servedAfterWait: bool
-
-proc failing(call: string; operation: proc ()): Seen =
-  ## What `operation` raised while the adapter's call `call` of the
-  ## dispatcher fails (module header, Stand-ins).
-  putEnv(dispatcherSwitch, call)
-  try:
-    operation()
-  except CatchableError as e:
-    result = Seen(raised: true, name: $e.name, msg: e.msg,
-                  connection: e of PgConnectionError)
-    if e of PgError: result.sqlState = (ref PgError)(e).sqlState
-  finally:
-    delEnv(dispatcherSwitch)
-
-proc keeps(s: Seen; call: string): bool =
-  ## The error's message keeps the stand-in's, after the call's name.
-  (call & " failed: " & dispatcherStandIn(call).msg) in s.msg
-
-proc brief(s: Seen): string =
-  ## What `s` raised, in a few words, for the log.
-  if not s.raised: "returned"
-  elif s.sqlState.len > 0: s.name & " " & s.sqlState
-  else: s.name
 
 proc serves(c: PgConnection): bool =
   (waitFor c.query("SELECT 'served'")).rows[0].values[0] == some("served")
@@ -242,6 +241,21 @@ const
   scenarioTests = [openRegisterTest, openAddWriteTest, openAddReadTest,
                    offRegisterTest, offAddEventTest, queryTest, notifyTest,
                    reregisterTest]
+  chronosOpenRegisterTest = "C1. chronos: register2 fails while a connection opens on the loop: PgConnectionError, 08001"
+  chronosOpenAddWriterTest = "C2. chronos: addWriter2 fails while a connection opens on the loop: PgConnectionError, 08001"
+  chronosOpenAddReaderTest = "C3. chronos: addReader2 fails while a connection opens on the loop: PgConnectionError, 08001, and the connection is closed"
+  chronosOffRegisterTest = "C4. chronos: register2 fails while a connection opens off the loop: PgConnectionError, 08001, and the connection is closed"
+  chronosQueryTest = "C5. chronos: addReader2 fails while a query waits: PgConnectionError, 08006, and the connection is closed"
+  chronosNotifyTest = "C6. chronos: addReader2 fails while a connection waits for notifications: PgConnectionError, 08006, and the connection is broken"
+  chronosVacuityTest = "vacuity: chronos: without the stand-in each operation succeeds, and an open connection's backend is counted"
+  chronosTests = [chronosOpenRegisterTest, chronosOpenAddWriterTest,
+                  chronosOpenAddReaderTest, chronosOffRegisterTest,
+                  chronosQueryTest, chronosNotifyTest]
+  # The chronos scenarios whose refused call is a wait (module header,
+  # `arm_as_ready`).
+  chronosWaitTests = [chronosOpenAddWriterTest, chronosOpenAddReaderTest,
+                      chronosQueryTest, chronosNotifyTest]
+  vacuityTests = [vacuityTest, chronosVacuityTest]
 
 # Templates, not procedures: std/unittest's `check` fails the test it is
 # expanded in, and only sets the exit code from inside a procedure.
@@ -272,6 +286,11 @@ try:
   echo "    ", [run.openRegister, run.openAddWrite, run.openAddRead,
                 run.offRegister, run.offAddEvent, run.query, run.notify,
                 run.reregister].mapIt(it.brief).join("; ")
+  let onChronos = chronosScenarios(target)
+  echo "    chronos: ", [onChronos.openRegister, onChronos.openAddWriter,
+                         onChronos.openAddReader, onChronos.offRegister,
+                         onChronos.query, onChronos.notify].mapIt(
+                             it.brief).join("; ")
 
   suite "test_dispatcher_failure_is_a_connection_error":
     test openRegisterTest:
@@ -304,21 +323,57 @@ try:
       check run.offLoopServed and run.offLoopCounted
       check run.queryServed
       check run.waitTimedOut and run.servedAfterWait
+    test chronosOpenRegisterTest:
+      checkOpening(onChronos.openRegister, "register2")
+    test chronosOpenAddWriterTest:
+      checkOpening(onChronos.openAddWriter, "addWriter2")
+    test chronosOpenAddReaderTest:
+      checkOpening(onChronos.openAddReader, "addReader2")
+      check onChronos.openAddReaderAccepted
+      check onChronos.openAddReaderClosed
+    test chronosOffRegisterTest:
+      checkOpening(onChronos.offRegister, "register2")
+      check onChronos.offRegisterGone
+    test chronosQueryTest:
+      checkRaised(onChronos.query, "addReader2", "08006")
+      check onChronos.queryCounted
+      check onChronos.queryClosed
+      check onChronos.queryGone
+    test chronosNotifyTest:
+      checkRaised(onChronos.notify, "addReader2", "08006")
+      check onChronos.notifyBroken
+    test chronosVacuityTest:
+      check onChronos.onLoopServed and onChronos.onLoopCounted
+      check onChronos.offLoopServed and onChronos.offLoopCounted
+      check onChronos.queryServed
+      check onChronos.waitTimedOut and onChronos.servedAfterWait
 finally:
   h.stop(printLogs = getProgramResult() != 0)
 
 if not isChild():
-  for fault in ["dispatcher_unwrapped", "connection_without_sqlstate"]:
+  # Each fault, the variable that injects it, and the tests it must fail;
+  # every other test of the program must still pass (module header).
+  let faults = [
+    (errorsSwitch, "dispatcher_unwrapped", @scenarioTests),
+    (errorsSwitch, "connection_without_sqlstate",
+     @scenarioTests & @chronosTests),
+    (chronosSwitch, "drop_os_message", @chronosTests),
+    (chronosSwitch, "arm_as_ready", @chronosWaitTests)]
+  let allTests = @scenarioTests & @chronosTests & @vacuityTests
+  for (variable, fault, killed) in faults:
     suite "test_dispatcher_failure_is_a_connection_error: falsifying " &
         "mutation " & fault:
-      let child = runChild({errorsSwitch: fault})
-      test "the run with FASTSTREAMS_PG_TEST_ERRORS=" & fault &
+      let child = runChild({variable: fault}, timeoutMs = 300_000)
+      test "the run with " & variable & "=" & fault &
           " reported its tests":
         checkpoint child.report
-        check child.results.len == scenarioTests.len + 1
-      for name in scenarioTests:
-        test "killed by " & fault & ": " & name:
-          check child.results.hasKey(name)
-          check not child.results.getOrDefault(name, true)
-      test "still passes under " & fault & ": " & vacuityTest:
-        check child.results.getOrDefault(vacuityTest, false)
+        check not child.timedOut
+        check child.results.len == allTests.len
+      for name in allTests:
+        if name in killed:
+          test "killed by " & fault & ": " & name:
+            check child.results.hasKey(name)
+            check not child.results.getOrDefault(name, true)
+        else:
+          test "still passes under " & fault & ": " & name:
+            check child.results.getOrDefault(name, false)

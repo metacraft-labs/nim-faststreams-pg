@@ -65,12 +65,14 @@
 ##   caller as the dispatcher raised it, not as a `PgConnectionError`, and
 ##   skips what the adapter cleans up after it (asyncdispatch.nim, ERRORS).
 ## - `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` stands in for a call of the
-##   std/asyncdispatch dispatcher that the system refuses, which no test can
+##   event loop's dispatcher that the system refuses, which no test can
 ##   bring about on cue without starving the whole process of descriptors:
 ##   the std/asyncdispatch adapter's call of that name (`register`,
 ##   `addRead`, `addWrite`, `addEvent`, or another it makes through
 ##   `dispatcher`) raises an `OSError` instead of reaching the dispatcher
-##   (`dispatcherStandIn`; asyncdispatch.nim, ERRORS).
+##   (`dispatcherStandIn`; asyncdispatch.nim, ERRORS), and the chronos
+##   adapter's (`register2`, `addReader2`, `addWriter2`) returns the same
+##   error without reaching it (chronos.nim, ERRORS).
 ## - `FASTSTREAMS_PG_TEST_REDACT=password_token` masks a secret of a
 ##   connection string only in a whitespace-separated token that begins with
 ##   `password=`, and shows the rest of the string as written
@@ -99,7 +101,12 @@
 ##   `keep_late` leaves open a connection a helper thread delivers after
 ##   its caller stopped waiting; `no_unwind` drops a procedure where it
 ##   waits instead of unwinding it; and `lose_delivered` drops a connection
-##   a release handed to an `acquire` in the turn it was cancelled.
+##   a release handed to an `acquire` in the turn it was cancelled. Two more
+##   inject faults into what it does when the dispatcher refuses to watch a
+##   socket (chronos.nim, ERRORS): `drop_os_message` leaves the OS error's
+##   message out of the `PgConnectionError` raised in its place, and
+##   `arm_as_ready` counts a refused wait as the socket being ready, so
+##   that the operation steps and waits again instead of failing.
 ## - `-d:faststreamsPgTestSelection=<fault>` is a compile-time switch, read
 ##   when the library is built (core/types.nim), since the rules its faults
 ##   break are decided then; tests/matrix/t_adapter_matrix.nim builds the

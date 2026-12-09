@@ -117,6 +117,24 @@
 ## cancelled, with chronos's `CancelledError`, never with an error of the
 ## library.
 ##
+## The dispatcher's calls that watch a socket (`register2`, `addReader2`,
+## `addWriter2`) return an OS error when the system refuses them: the
+## process has run out of descriptors, or the kernel will not watch one
+## more. The adapter makes each through `dispatcher`, and the operation that
+## made it raises a `PgConnectionError` in its place, which keeps the OS
+## error's message after the call's name, as the std/asyncdispatch adapter
+## does: 08001 while a connection opens, which is then closed; 08006 once
+## it is open, which is then broken and not used again, and a batch in
+## flight is aborted, which closes it (core/batch.nim, `abort`), since the
+## adapter can no longer wait for its socket. A refused wait is never
+## counted as the socket being ready: a refusal that lasts would then make
+## a batch step and wait again without end. A drain the dispatcher refuses
+## closes its connection (core/cancel.nim, `fail`), and the reason it
+## records keeps the message too. Where a call only cleans up
+## (`unregister2`, `removeReader2`, `removeWriter2`), its failure is
+## ignored, so that it never replaces the error already on its way to the
+## caller.
+##
 ## CANCELLATION. Cancelling a future of this module (`cancelSoon`,
 ## `cancelAndWait`) ends it as cancelled at once, in the turn of the loop in
 ## which the cancellation reaches it, and leaves nothing behind:
@@ -148,6 +166,7 @@
 ## before it reaches libpq or the dispatcher (core/ownership.nim).
 
 import std/[monotimes, options]
+from std/oserrors import osErrorMsg
 from std/times import initDuration
 import pkg/chronos
 import pkg/chronos/threadsync
@@ -251,6 +270,44 @@ template callerCode(body: untyped) =
     except Exception as e:
       raise (ref AsyncExceptionError)(msg: e.msg, parent: e)
 
+# Calls of the dispatcher (module header, ERRORS)
+
+template dispatcher(call: static string; body: untyped): string =
+  ## Makes `body`, the dispatcher's call named `call`, which returns
+  ## chronos's `Result[void, OSErrorCode]`: "" when it succeeded, and
+  ## otherwise the call's name and the OS error's message.
+  block:
+    var failure = ""
+    var make = true
+    when defined(faststreamsPgTestSwitches):
+      # The stand-in `FASTSTREAMS_PG_TEST_DISPATCHER=<call>`
+      # (private/test_switches.nim): the call fails, as the system refusing
+      # it would make it, without reaching the dispatcher.
+      if switchValue(dispatcherSwitch) == call:
+        failure = call & " failed: " & dispatcherStandIn(call).msg
+        make = false
+    if make:
+      let r = body
+      if r.isErr: failure = call & " failed: " & osErrorMsg(r.error)
+    when defined(faststreamsPgTestSwitches):
+      # The fault `drop_os_message` (private/test_switches.nim): the OS
+      # error's message is dropped, as before the adapter kept it.
+      if failure.len > 0 and
+          switchValue(chronosSwitch) == "drop_os_message":
+        failure = call & " failed"
+    failure
+
+proc cannotWatch(failure: string): string =
+  ## What the `PgConnectionError` raised for the dispatcher's `failure`
+  ## says.
+  "the event loop cannot watch the socket: " & failure
+
+proc watchLost(c: PgConnection; failure: string): ref PgConnectionError =
+  ## The error of a connection in use whose socket the dispatcher refused
+  ## to watch (08006): it is marked broken, and is not used again.
+  c.broken = true
+  connectionError(cannotWatch(failure), "08006")
+
 # Waiting on the socket
 
 proc disarm(b: ChronosBinding) =
@@ -268,15 +325,16 @@ proc detach(b: ChronosBinding) =
     discard unregister2(b.fd)
     b.registered = false
 
-proc attach(b: ChronosBinding; fd: cint): bool =
+proc attach(b: ChronosBinding; fd: cint): string =
   ## Registers `fd` with the dispatcher, in place of the socket registered
-  ## before; false when the dispatcher refuses it.
-  if b.registered and b.fd == AsyncFD(fd): return true
+  ## before: "" when it did, and the dispatcher's failure when it refused
+  ## (`dispatcher`), the socket then not registered.
+  if b.registered and b.fd == AsyncFD(fd): return ""
   b.detach()
   b.fd = AsyncFD(fd)
-  if register2(b.fd).isErr: return false
-  b.registered = true
-  true
+  result = dispatcher("register2"):
+    register2(b.fd)
+  b.registered = result.len == 0
 
 method unbind(b: ChronosBinding) =
   ## libpq is about to close the socket, or has closed it
@@ -287,11 +345,15 @@ method unbind(b: ChronosBinding) =
   b.detach()
   if waiting != nil and not waiting.finished: waiting.complete(true)
 
-proc arm(b: ChronosBinding; wait: Wait): SocketWait =
+proc arm(b: ChronosBinding; wait: Wait; failure: var string): SocketWait =
   ## Waits until the registered socket is ready for `wait`; completes with
   ## whether it became readable. A wait still armed on the socket is
   ## replaced: its callbacks are removed, and its future is left to its own
   ## deadline or cancellation. Cancelling the wait removes its callbacks.
+  ## When the dispatcher refuses to watch the socket, returns nil, with
+  ## nothing armed, and sets `failure` to what it said (`dispatcher`); the
+  ## caller fails its operation (module header, ERRORS).
+  failure = ""
   let fut = SocketWait.init("faststreams_pg.socket")
   b.disarm()
   b.armed = fut
@@ -303,17 +365,25 @@ proc arm(b: ChronosBinding; wait: Wait): SocketWait =
   proc onWrite(udata: pointer) {.gcsafe, raises: [].} = settle(false)
   proc onCancel(udata: pointer) {.gcsafe, raises: [].} =
     if b.armed == fut: b.disarm()
-  var armed = true
   if wait in {waitRead, waitReadWrite}:
-    armed = armed and addReader2(b.fd, onRead).isOk
-  if wait in {waitWrite, waitReadWrite}:
-    armed = armed and addWriter2(b.fd, onWrite).isOk
-  if not armed:
-    # The dispatcher would not watch the socket: count it ready, and let
-    # the core's next call to libpq report what is wrong with it.
-    settle(true)
-  else:
-    fut.cancelCallback = onCancel
+    failure = dispatcher("addReader2"):
+      addReader2(b.fd, onRead)
+  if failure.len == 0 and wait in {waitWrite, waitReadWrite}:
+    failure = dispatcher("addWriter2"):
+      addWriter2(b.fd, onWrite)
+  if failure.len > 0:
+    when defined(faststreamsPgTestSwitches):
+      # The fault `arm_as_ready` (private/test_switches.nim): the refused
+      # wait counts as the socket being ready, so that a refusal that lasts
+      # makes a batch step and wait again without end.
+      if switchValue(chronosSwitch) == "arm_as_ready":
+        failure = ""
+        settle(true)
+        return fut
+    # Takes off what was armed before the refusal, if anything.
+    b.disarm()
+    return nil
+  fut.cancelCallback = onCancel
   fut
 
 # Opening a connection (core/connection.nim, OPENING A CONNECTION)
@@ -326,12 +396,18 @@ proc openOnLoop(c: PgConnection; b: ChronosBinding; conninfo: string;
     let remaining = millisUntil(need.deadline.get)
     if remaining <= 0:
       raise opening.timedOut()
-    if not b.attach(need.fd):
+    var failure = b.attach(need.fd)
+    var wait: SocketWait = nil
+    if failure.len == 0: wait = b.arm(need.wait, failure)
+    if failure.len > 0:
+      # Closing the half-open connection takes its socket off the
+      # dispatcher, if it holds it (module header, ERRORS).
+      b.detach()
       opening.abandon()
-      raise c.openError("the event loop cannot watch the socket")
+      raise c.openError(cannotWatch(failure))
     var ready = false
     try:
-      ready = await b.arm(need.wait).withTimeout(milliseconds(remaining))
+      ready = await wait.withTimeout(milliseconds(remaining))
     except CancelledError as e:
       b.detach()
       var close = true
@@ -347,9 +423,10 @@ proc openOnLoop(c: PgConnection; b: ChronosBinding; conninfo: string;
     if not ready:
       raise opening.timedOut()
     need = opening.resume()
-  if not b.attach(need.fd):
+  let failure = b.attach(need.fd)
+  if failure.len > 0:
     c.closeConnection()
-    raise c.openError("the event loop cannot watch the socket")
+    raise c.openError(cannotWatch(failure))
 
 proc wakeThroughSignal(ctx: pointer) {.nimcall, gcsafe.} =
   ## Runs on the helper thread, once its result is in the channel: wakes the
@@ -419,9 +496,10 @@ proc openOffLoop(c: PgConnection; b: ChronosBinding; conninfo: string;
     # A connection that has arrived already is closed here (`timedOut`),
     # and one that arrives later by `collect`.
     raise opening.timedOut()
-  if not b.attach(opening.adopt()):
+  let failure = b.attach(opening.adopt())
+  if failure.len > 0:
     c.closeConnection()
-    raise c.openError("the event loop cannot watch the socket")
+    raise c.openError(cannotWatch(failure))
 
 proc connectPg*(conninfo: string; profile: PoolProfile;
                 timeoutMs = 10_000; offLoop = false;
@@ -543,25 +621,36 @@ proc driveDrain(c: PgConnection; b: ChronosBinding; d: Drain) {.async: (
       break
     var main: SocketWait = nil
     if needs.batch.wait != waitNone:
-      main = b.arm(needs.batch.wait)
+      var failure = ""
+      main = b.arm(needs.batch.wait, failure)
+      if failure.len > 0:
+        d.fail(cannotWatch(failure))
+        break
     let cancelFd = AsyncFD(needs.cancel.fd)
     var cancelReady: Future[void].Raising([CancelledError]) = nil
     if needs.cancel.wait != waitNone:
-      if register2(cancelFd).isErr:
+      var failure = dispatcher("register2"):
+        register2(cancelFd)
+      if failure.len > 0:
         b.disarm()
-        d.fail("the event loop cannot watch the cancel connection's socket")
+        d.fail("the event loop cannot watch the cancel connection's " &
+               "socket: " & failure)
         break
       let ready = Future[void].Raising([CancelledError]).init(
           "faststreams_pg.cancel")
       proc onReady(udata: pointer) {.gcsafe, raises: [].} =
         if not ready.finished: ready.complete()
-      let armed =
-        if needs.cancel.wait == waitRead: addReader2(cancelFd, onReady).isOk
-        else: addWriter2(cancelFd, onReady).isOk
-      if not armed:
+      if needs.cancel.wait == waitRead:
+        failure = dispatcher("addReader2"):
+          addReader2(cancelFd, onReady)
+      else:
+        failure = dispatcher("addWriter2"):
+          addWriter2(cancelFd, onReady)
+      if failure.len > 0:
         discard unregister2(cancelFd)
         b.disarm()
-        d.fail("the event loop cannot watch the cancel connection's socket")
+        d.fail("the event loop cannot watch the cancel connection's " &
+               "socket: " & failure)
         break
       cancelReady = ready
     let timer = sleepAsync(remaining.milliseconds)
@@ -776,8 +865,14 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
       if need.wait == waitNone:
         return run.outcomes()
       var inTime = true
+      var failure = ""
+      let wait = b.arm(need.wait, failure)
+      if failure.len > 0:
+        # The adapter cannot wait for the batch, nor drain it, so it closes
+        # the connection (module header, ERRORS).
+        run.abort()
+        raise c.watchLost(failure)
       try:
-        let wait = b.arm(need.wait)
         var timer: Future[void].Raising([CancelledError]) = nil
         if need.deadline.isSome:
           let remaining = millisUntil(need.deadline.get)
@@ -918,8 +1013,10 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): Future[
     need = c.beginNotificationWait(timeoutMs)
   let remaining = millisUntil(need.deadline.get)
   if remaining <= 0: return false
-  if await chronosBinding(c).arm(waitRead).withTimeout(milliseconds(
-      remaining)):
+  var failure = ""
+  let wait = chronosBinding(c).arm(waitRead, failure)
+  if failure.len > 0: raise c.watchLost(failure)
+  if await wait.withTimeout(milliseconds(remaining)):
     callerCode:
       c.consume()
     return true
