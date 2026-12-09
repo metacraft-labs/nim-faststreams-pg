@@ -10,10 +10,11 @@
 ## Stand-ins: none here; the relay a scenario is given is one
 ## (tests/helpers/relay.nim), and the test program that uses it says why.
 
-import std/[monotimes, strutils]
+import std/[monotimes, os, strutils]
 import pkg/chronos
 import faststreams_pg/chronos
 import faststreams_pg/core/connection
+import faststreams_pg/private/test_switches
 import ./cancel_scenarios, ../helpers/relay
 
 proc eventually(cond: proc (): bool; seconds: float): bool =
@@ -251,6 +252,30 @@ proc byCancelledFuture*(target, observerTarget, tag: string): AbandonSeen =
   abandoned(target, observerTarget, tag, false, proc (p: PgPool;
       c: PgConnection; fut: Future[seq[Outcome]].Raising([CatchableError]);
       canceller: Canceller) = fut.cancelSoon())
+
+proc offLoopCancel*(target: string; offLoop: bool; tag: string): OffLoopSeen =
+  ## The scenario of t_cancel_offloop.nim, without the loop's timer.
+  let p = newPgPool("offloop-" & tag, target, session, maxSize = 1,
+                    offLoopConnect = offLoop)
+  waitFor p.start()
+  let c = waitFor p.acquire()
+  result.openedOffLoop = c.openedOffLoop
+  result.maxLateMs = -1.0
+  putEnv(cancelDelaySwitch, "600")
+  try:
+    result.raised = settle(c.runBatch(@[item(statement(sleepTag(tag)))],
+                                      deadlineIn(200.milliseconds)))
+    discard eventually(proc (): bool = not c.draining, 5.0)
+  finally:
+    delEnv(cancelDelaySwitch)
+  result.drain = c.lastDrain
+  try:
+    result.next = (waitFor c.query("SELECT 'next'")).rows[0].values[0].get(
+        "NULL")
+  except CatchableError as e:
+    result.next = "raised " & $raisedBy(e)
+  p.release(c)
+  p.close()
 
 proc cancelledWhileDraining*(target, tag: string): LateCancelSeen =
   ## The batch of t_abandonment.nim whose `Canceller` is triggered while it

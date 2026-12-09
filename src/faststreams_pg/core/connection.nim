@@ -195,6 +195,7 @@ type
     kept*: bool ## it kept the connection; otherwise it closed it
     cancelSent*: bool ## a cancel request was sent
     cancelCompleted*: bool ## libpq reported the cancel request complete
+    cancelOffLoop*: bool ## it was sent from a helper thread (core/cancel.nim)
     results*: int ## the results the drain read
     sqlState*: string ## the SQLSTATE of the first error among them; "" for none
     reason*: string ## why it closed the connection; "" when it kept it
@@ -571,6 +572,17 @@ proc withConnectTimeout*(conninfo: string; timeoutMs: int): string =
     "connect_timeout=" & $seconds
   else:
     conninfo & " connect_timeout=" & $seconds
+
+proc testCancelDelayMs*(): int =
+  ## Test builds only: the delay `FASTSTREAMS_PG_TEST_CANCEL_MS` asks for
+  ## before a cancel request is sent (private/test_switches.nim), spent on
+  ## the loop for a cancel sent on the loop and on the helper thread for one
+  ## sent off it (core/cancel.nim). Always 0 in other builds.
+  when defined(faststreamsPgTestSwitches):
+    try: max(0, parseInt(switchValue(cancelDelaySwitch)))
+    except ValueError: 0
+  else:
+    0
 
 proc testHandshakeDelayMs(): int =
   ## Test builds only: the delay `FASTSTREAMS_PG_TEST_HANDSHAKE_MS` asks for

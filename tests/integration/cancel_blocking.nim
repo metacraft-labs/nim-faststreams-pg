@@ -15,6 +15,7 @@
 import std/[atomics, monotimes, os, strutils, times]
 import faststreams_pg/blocking
 import faststreams_pg/core/connection
+import faststreams_pg/private/test_switches
 import ./cancel_scenarios, ../helpers/relay
 
 type ObserverArgs = object
@@ -213,4 +214,28 @@ proc grace*(relayTarget, observerTarget: string; r: Relay;
     p.release(fresh)
   except CatchableError as e:
     echo "    the replacement failed: ", raisedBy(e)
+  p.close()
+
+proc offLoopCancel*(target: string; offLoop: bool; tag: string): OffLoopSeen =
+  ## The scenario of t_cancel_offloop.nim, without the loop's timer: the
+  ## facade has no loop to keep free, and its call drains before it returns.
+  let p = newPgPool("offloop-" & tag, target, session, maxSize = 1,
+                    offLoopConnect = offLoop)
+  p.start()
+  let c = p.acquire()
+  result.openedOffLoop = c.openedOffLoop
+  result.maxLateMs = -1.0
+  putEnv(cancelDelaySwitch, "600")
+  try:
+    discard c.runBatch(@[item(statement(sleepTag(tag)))], deadlineIn(ms(200)))
+  except CatchableError as e:
+    result.raised = raisedBy(e)
+  finally:
+    delEnv(cancelDelaySwitch)
+  result.drain = c.lastDrain
+  try:
+    result.next = c.query("SELECT 'next'").rows[0].values[0].get("NULL")
+  except CatchableError as e:
+    result.next = "raised " & $raisedBy(e)
+  p.release(c)
   p.close()

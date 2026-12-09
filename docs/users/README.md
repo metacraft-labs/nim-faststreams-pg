@@ -39,21 +39,22 @@ once it is done:
   a deadline (`deadlineIn`, `deadlineAt`: an instant of the monotonic clock)
   fails with `PgDeadlineExceeded` when it passes. The library cancels the
   statement running on the server, without blocking an event loop, over a
-  cancel connection with the connection's own TLS settings, and reads the rest
-  of the batch before the connection is used again; if that has not happened
-  within the cancel grace period (`cancelGraceMs`, 2 s unless set on the pool
-  or on `connectPg`), it closes the connection. On an event loop the batch
-  fails in the turn of the loop in which its deadline passes, and the rest
-  goes on in the background: a batch or a wait for notifications started on
-  the connection meanwhile waits for it first, and a connection released
-  meanwhile goes back to its pool once it is done. The blocking facade does it
-  all before the call returns, which is therefore at the latest at the
-  deadline plus the grace period. A batch that failed at its deadline may have
-  run all, some or none of its statements, and a `COMMIT` in it may have
-  committed: treat it as you would a lost connection. On chronos a deadline
-  can also be given as a chronos `Duration` (`deadlineIn(200.milliseconds)`).
-  `acquire` takes a deadline too, and a pool reports what its deadlines and
-  cancels did (`stats`);
+  cancel connection with the connection's own TLS settings (from a helper
+  thread, for a connection opened on one, so that the cancel's TLS handshake
+  stays off the loop too), and reads the rest of the batch before the
+  connection is used again; if that has not happened within the cancel grace
+  period (`cancelGraceMs`, 2 s unless set on the pool or on `connectPg`), it
+  closes the connection. On an event loop the batch fails in the turn of the
+  loop in which its deadline passes, and the rest goes on in the background: a
+  batch or a wait for notifications started on the connection meanwhile waits
+  for it first, and a connection released meanwhile goes back to its pool once
+  it is done. The blocking facade does it all before the call returns, which
+  is therefore at the latest at the deadline plus the grace period. A batch
+  that failed at its deadline may have run all, some or none of its
+  statements, and a `COMMIT` in it may have committed: treat it as you would a
+  lost connection. On chronos a deadline can also be given as a chronos
+  `Duration` (`deadlineIn(200.milliseconds)`). `acquire` takes a deadline too,
+  and a pool reports what its deadlines and cancels did (`stats`);
 - abandoning a batch, on `std/asyncdispatch` and chronos: a batch given a
   `Canceller` (`newCanceller`) fails with `PgCancelled` when the canceller is
   triggered (`cancel`), for instance because the request it serves has

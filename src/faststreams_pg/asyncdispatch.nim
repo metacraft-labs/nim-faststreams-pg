@@ -63,7 +63,9 @@
 ## to its end without its caller (core/cancel.nim), by a task of this
 ## module's (`driveDrain`), which waits on the connection's socket and on
 ## the cancel connection's, registered for each wait only, until the drain
-## ends or its grace period does. Meanwhile the connection drains:
+## ends or its grace period does. A connection opened off the loop sends
+## its cancel from a helper thread, which hands its result back through an
+## `AsyncEvent`, as an off-loop handshake does. Meanwhile the connection drains:
 ## * a batch or a wait for notifications started on it waits until the
 ##   drain has ended, within its own deadline or timeout, and then runs, or
 ##   finds the connection closed (`PgConnectionError`, 08003, saying why);
@@ -529,6 +531,50 @@ proc unwatchCancel(fd: AsyncFD) =
   except CatchableError:
     discard
 
+proc joinCancelWhenEnded(oc: OffLoopCancel) {.gcsafe.} =
+  ## Joins a cancel's helper thread once it has finished, polling rather
+  ## than blocking the loop.
+  if oc.threadRunning():
+    sleepAsync(1).addCallback(proc () {.gcsafe.} = joinCancelWhenEnded(oc))
+  else:
+    oc.joinThread()
+
+proc startCancelThread(d: Drain): Future[void] =
+  ## Starts the helper thread of the drain's off-loop cancel (core/cancel.nim,
+  ## THE CANCEL), whose result completes the returned future once taken; nil
+  ## when the drain ended instead, having closed the connection. An event's
+  ## callback takes the result whenever it comes, frees the cancel
+  ## connection when the drain has ended meanwhile (`finishLate`), and joins
+  ## the thread once it has ended.
+  let oc = d.offLoopCancel
+  var ev: AsyncEvent
+  try:
+    dispatcher("newAsyncEvent"):
+      ev = newAsyncEvent()
+  except DispatcherError as e:
+    d.fail("cannot start the cancel request's thread: " & e.msg)
+    return nil
+  let arrived = newFuture[void]("pg.cancelArrived")
+  try:
+    dispatcher("addEvent"):
+      addEvent(ev, proc (fd: AsyncFD): bool {.gcsafe.} =
+        if not oc.receive():
+          return false # woken without a result: keep listening
+        releaseEvent(ev)
+        if oc.abandoned: oc.finishLate()
+        elif not arrived.finished: arrived.complete()
+        joinCancelWhenEnded(oc)
+        true)
+  except DispatcherError as e:
+    # The event stays open, as in `openOffLoop` (module header, ERRORS).
+    d.fail("cannot start the cancel request's thread: " & e.msg)
+    return nil
+  d.startCancelThread(wakeLoop, cast[pointer](ev))
+  if d.ended:
+    releaseEvent(ev)
+    return nil
+  arrived
+
 proc driveDrain(c: PgConnection; b: AsyncBinding; d: Drain) {.async.} =
   ## Drives the drain of `c` to its end (core/cancel.nim, THE ADAPTER'S
   ## PART): waits on the connection's socket and on the cancel connection's,
@@ -545,6 +591,9 @@ proc driveDrain(c: PgConnection; b: AsyncBinding; d: Drain) {.async.} =
     except DispatcherError as e:
       d.fail(cannotWatch(e))
     var needs = if d.ended: DrainNeeds() else: d.begin()
+    var cancelArrived: Future[void] = nil # the off-loop cancel's result
+    if not d.ended and d.offLoopCancel != nil:
+      cancelArrived = startCancelThread(d)
     while not d.ended:
       var main, mainReadable, cancelReady: Future[void] = nil
       var cancelFd = AsyncFD(-1)
@@ -579,10 +628,14 @@ proc driveDrain(c: PgConnection; b: AsyncBinding; d: Drain) {.async.} =
         if int(cancelFd) >= 0: unwatchCancel(cancelFd)
         d.fail(cannotWatch(e))
         break
-      let any =
-        if main != nil and cancelReady != nil: main or cancelReady
-        elif main != nil: main
-        else: cancelReady
+      var any: Future[void] = nil
+      for f in [main, cancelReady, cancelArrived]:
+        if f != nil: any = if any == nil: f else: either(any, f)
+      if any == nil:
+        # Nothing to wait for but the grace period, which a drain that has
+        # not ended always has something besides (core/cancel.nim): a wait
+        # that never completes leaves the drain to `expire`.
+        any = newFuture[void]("pg.nothing")
       if timer == nil:
         let remaining = millisUntil(needs.deadline)
         if remaining > 0: timer = sleepAsync(remaining)
@@ -601,6 +654,9 @@ proc driveDrain(c: PgConnection; b: AsyncBinding; d: Drain) {.async.} =
         needs = d.batchReady(mainReadable != nil and mainReadable.finished)
       if cancelReady != nil and cancelReady.finished and not d.ended:
         needs = d.cancelReady()
+      if cancelArrived != nil and cancelArrived.finished and not d.ended:
+        needs = d.cancelArrived()
+        cancelArrived = nil
   except CatchableError as e:
     # Nothing above raises but the dispatcher's calls, handled where they
     # are made; a defect of this module is no reason to keep a connection.

@@ -10,10 +10,11 @@
 ## Stand-ins: none here; the relay a scenario is given is one
 ## (tests/helpers/relay.nim), and the test program that uses it says why.
 
-import std/[asyncdispatch, monotimes, strutils, times]
+import std/[asyncdispatch, monotimes, os, strutils, times]
 import faststreams_pg/asyncdispatch
 import faststreams_pg/core/connection
-import ./cancel_scenarios, ../helpers/relay
+import faststreams_pg/private/test_switches
+import ./cancel_scenarios, ../helpers/[quiet, relay]
 
 proc ms(n: int): Duration = initDuration(milliseconds = n)
 
@@ -280,6 +281,35 @@ proc droppedFuture*(target, observerTarget, tag: string): ControlSeen =
   discard eventually(proc (): bool = fut.finished, 3.0) # it ends by itself
   c.close()
   observer.close()
+
+proc offLoopCancel*(target: string; offLoop: bool; tag: string): OffLoopSeen =
+  ## The scenario of t_cancel_offloop.nim on a pool that opens its
+  ## connections off the loop, or on it, with the stand-in delay of 600 ms
+  ## before the cancel is sent, and the loop's timer measured meanwhile.
+  let p = newPgPool("offloop-" & tag, target, session, maxSize = 1,
+                    offLoopConnect = offLoop)
+  waitFor p.start()
+  let c = waitFor p.acquire()
+  result.openedOffLoop = c.openedOffLoop
+  putEnv(cancelDelaySwitch, "600")
+  let meter = startLagMeter()
+  try:
+    var ignored: MonoTime
+    result.raised = settle(c.runBatch(@[item(statement(sleepTag(tag)))],
+                                      deadlineIn(ms(200))), ignored)
+    discard eventually(proc (): bool = not c.draining, 5.0)
+  finally:
+    meter.stop()
+    delEnv(cancelDelaySwitch)
+  result.maxLateMs = meter.maxLateMs
+  result.drain = c.lastDrain
+  try:
+    result.next = (waitFor c.query("SELECT 'next'")).rows[0].values[0].get(
+        "NULL")
+  except CatchableError as e:
+    result.next = "raised " & $raisedBy(e)
+  p.release(c)
+  p.close()
 
 proc cancelledWhileDraining*(target, tag: string): LateCancelSeen =
   ## The batch of t_abandonment.nim whose `Canceller` is triggered while it

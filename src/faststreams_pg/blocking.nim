@@ -60,7 +60,11 @@
 ##   (core/cancel.nim) before it returns: it waits in poll(2) on the
 ##   connection's socket and on the cancel connection's at once, until the
 ##   drain has ended, keeping the connection, or the cancel grace period has,
-##   closing it; then it raises `PgDeadlineExceeded`. So a call returns at
+##   closing it; then it raises `PgDeadlineExceeded`. A connection opened
+##   off the loop sends its cancel from a helper thread, which wakes the
+##   call through a pipe, as an off-loop handshake does; when the call ends
+##   first, the thread's cancel connection is freed, and the thread joined,
+##   at a later call (`reapLateCancels`). So a call returns at
 ##   the latest at its deadline plus the grace period, and a connection of
 ##   this facade never drains outside a call: the next call finds it free,
 ##   or closed. `acquire` takes a deadline too.
@@ -110,6 +114,12 @@ type
     readFd, writeFd: cint ## the pipe its thread wakes the caller through
     arrived: bool ## its result is in, and its connection was closed
 
+  LateCancel = ref object
+    ## An off-loop cancel whose drain ended first, kept until its thread has
+    ## delivered, when its cancel connection is freed, and has ended.
+    cancel: OffLoopCancel
+    readFd, writeFd: cint ## the pipe its thread wakes the caller through
+
   Woke = enum
     ## How a wait in poll(2) ended.
     wokeWritable ## the socket is writable, and not readable
@@ -117,6 +127,10 @@ type
                  ## which only the core's next read can tell apart
     wokeLate     ## the deadline passed first
     wokeFailed   ## poll(2) itself failed (`osLastError`)
+
+var lateCancels {.threadvar.}: seq[LateCancel]
+  ## The off-loop cancels whose drains this thread's calls ended before
+  ## their helper threads delivered (module header, Deadlines).
 
 var lateHandshakes {.threadvar.}: seq[LateHandshake]
   ## The off-loop handshakes this thread's calls gave up on (module header,
@@ -213,6 +227,22 @@ proc reapLateHandshakes() =
     else:
       inc i
 
+proc reapLateCancels() =
+  ## Frees the cancel connection of each off-loop cancel whose drain ended
+  ## first, once its thread delivers, and joins each thread once it has
+  ## ended (module header, Deadlines). Never blocks.
+  var i = 0
+  while i < lateCancels.len:
+    let l = lateCancels[i]
+    if l.cancel.receive(): l.cancel.finishLate()
+    if l.cancel.receive() and not l.cancel.threadRunning():
+      l.cancel.joinThread()
+      discard posix.close(l.readFd)
+      discard posix.close(l.writeFd)
+      lateCancels.del(i)
+    else:
+      inc i
+
 proc openOffLoop(c: PgConnection; conninfo: string; timeoutMs: int) =
   let opening = c.prepareOffLoop(conninfo, timeoutMs)
   var fds: array[0..1, cint]
@@ -264,6 +294,7 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
   ## bounds the cancel and the drain of a batch whose deadline passes
   ## (module header, Deadlines).
   reapLateHandshakes()
+  reapLateCancels()
   let c = newConnection(conninfo, profile,
                         BlockingBinding(adapter: adapterName))
   c.cancelGraceMs = cancelGraceMs
@@ -283,14 +314,36 @@ proc pollEvents(wait: Wait): cshort =
 proc driveDrain(d: Drain) =
   ## Drives the drain of an abandoned batch to its end on the calling thread
   ## (core/cancel.nim, THE ADAPTER'S PART): waits in poll(2) on the
-  ## connection's socket and on the cancel connection's at once, until the
+  ## connection's socket and on the cancel connection's at once, or on the
+  ## pipe an off-loop cancel's helper thread wakes it through, until the
   ## drain has ended or its grace period has, counted again whenever
   ## poll(2) returns early, a signal included.
+  reapLateCancels()
   var needs = d.begin()
-  var pfds: array[2, TPollfd]
+  let oc = d.offLoopCancel
+  var pipeFds: array[0..1, cint] = [cint(-1), cint(-1)]
+  if not d.ended and oc != nil:
+    if posix.pipe(pipeFds) != 0:
+      d.fail("cannot start the cancel request's thread: " &
+             osErrorMsg(osLastError()))
+    else:
+      for fd in pipeFds:
+        discard fcntl(fd, F_SETFD, FD_CLOEXEC) # no child process inherits it
+      d.startCancelThread(wakeThroughPipe, cast[pointer](pipeFds[1]))
+      if d.ended and not oc.threadRunning() and not oc.receive():
+        # The thread did not start: nothing will write to the pipe.
+        discard posix.close(pipeFds[0])
+        discard posix.close(pipeFds[1])
+        pipeFds = [cint(-1), cint(-1)]
+  var pfds: array[3, TPollfd]
+  var cancelIn = false # the helper thread's result was handed to the drain
   while not d.ended:
+    if pipeFds[0] >= 0 and not cancelIn and oc.receive():
+      cancelIn = true
+      needs = d.cancelArrived()
+      continue
     var n = 0
-    var batchAt, cancelAt = -1
+    var batchAt, cancelAt, pipeAt = -1
     if needs.batch.wait != waitNone:
       pfds[n] = TPollfd(fd: needs.batch.fd,
                         events: pollEvents(needs.batch.wait))
@@ -300,6 +353,10 @@ proc driveDrain(d: Drain) =
       pfds[n] = TPollfd(fd: needs.cancel.fd,
                         events: pollEvents(needs.cancel.wait))
       cancelAt = n
+      inc n
+    if pipeFds[0] >= 0 and not cancelIn:
+      pfds[n] = TPollfd(fd: pipeFds[0], events: POLLIN)
+      pipeAt = n
       inc n
     let ms = millisUntil(needs.deadline)
     if ms <= 0:
@@ -317,6 +374,22 @@ proc driveDrain(d: Drain) =
           (POLLIN or POLLERR or POLLHUP or POLLNVAL)) != 0)
     if cancelAt >= 0 and pfds[cancelAt].revents != 0 and not d.ended:
       needs = d.cancelReady()
+    if pipeAt >= 0 and pfds[pipeAt].revents != 0:
+      # The thread wrote its byte after sending its result, which the next
+      # turn takes (above); reading the byte keeps a spurious wake-up from
+      # spinning.
+      var b: uint8
+      discard posix.read(pipeFds[0], addr b, 1)
+  if pipeFds[0] >= 0:
+    if oc.receive() and not oc.threadRunning():
+      oc.joinThread()
+      discard posix.close(pipeFds[0])
+      discard posix.close(pipeFds[1])
+    else:
+      # The drain ended before the thread delivered, or ended: it is freed
+      # and joined at a later call (`reapLateCancels`).
+      lateCancels.add LateCancel(cancel: oc, readFd: pipeFds[0],
+                                 writeFd: pipeFds[1])
 
 # Batches (core/batch.nim)
 

@@ -24,7 +24,20 @@
 ## The socket can change between two polls (libpq says so of
 ## `PQcancelSocket`), so the adapter takes it from every need, registers it
 ## for that wait only, and takes it off its loop before it calls the core
-## again. The library never calls `PQcancel` or `PQrequestCancel`, which
+## again. A connection whose handshake ran on a helper thread
+## (core/connection.nim, OPENING A CONNECTION) sends its cancels from a
+## helper thread too, for the same reason: the CPU work of a TLS handshake
+## stays off the loop. That thread runs `PQcancelBlocking`, which libpq
+## bounds with the connection's own `connect_timeout` (an off-loop
+## connection always carries one), and hands its result back as an
+## off-loop handshake does (`OffLoopCancel`): the adapter starts it with a
+## `WakeProc` of its own (`startCancelThread`), waits for the wake-up, and
+## takes the result (`receiveCancel`). The cancel connection is created on
+## the loop's thread, which owns the connection it copies, and belongs to
+## the helper thread until the result is in. A drain that ends first leaves
+## the thread to finish: the cancel connection is freed when its result
+## arrives (`finishLate`), and the thread joined once it has ended. The
+## library never calls `PQcancel` or `PQrequestCancel`, which
 ## block, and never encrypt the request. No cancel is sent for a batch that
 ## has read every statement's results and waits only for its Sync's: the
 ## server has nothing of it left to stop.
@@ -85,14 +98,17 @@
 ## cancel, and only reads the rest of the batch; `keep_after_grace` keeps a
 ## connection whose drain did not end within the grace period; and
 ## `ignore_canceller` triggers a `Canceller` without waking the batches it
-## was given; and `canceller_checked_early` looks at a batch's `Canceller`
-## only before the batch waits for an earlier drain, and lets a batch
-## subscribe to a canceller triggered already without waking it.
+## was given; `cancel_on_loop` sends the cancel of a connection opened off
+## the loop on the loop, as for any other; and `canceller_checked_early`
+## looks at a batch's `Canceller` only before the batch waits for an
+## earlier drain, and lets a batch subscribe to a canceller triggered
+## already without waking it.
 
 import std/[monotimes, options, strutils, times]
 import ../private/libpq
 import ./[connection, batch, ownership]
 when defined(faststreamsPgTestSwitches):
+  import std/os
   import ../private/test_switches
 
 type
@@ -104,11 +120,38 @@ type
                         ## there is no cancel to wait for
     deadline*: MonoTime ## the end of the grace period: `expire` then
 
+  CancelOutcome = object
+    ## What a helper thread's `PQcancelBlocking` reported.
+    ok: bool
+    error: string
+
+  CancelThreadArgs = object
+    cc: PGcancelConn
+    ch: ptr Channel[CancelOutcome]
+    wake: WakeProc
+    wakeCtx: pointer
+    testDelayMs: int ## test builds only: how long to block first
+
+  OffLoopCancel* = ref object
+    ## A cancel request sent from a helper thread with `PQcancelBlocking`
+    ## (module header, THE CANCEL), from its preparation until the thread's
+    ## result has been taken and the thread joined.
+    cc: PGcancelConn ## the helper thread's until the result is in
+    ch: ptr Channel[CancelOutcome]
+    thread: Thread[CancelThreadArgs]
+    started: bool
+    received: bool
+    outcome: CancelOutcome
+    abandoned*: bool ## the drain ended first: the cancel connection is freed
+                       ## when the result arrives (`finishLate`)
+
   Drain* = ref object
     ## An abandoned batch being cancelled and read to its end (module
     ## header), from `abandon` until it has ended.
     c: PgConnection
     run: BatchRun
+    offLoop: OffLoopCancel ## the cancel sent from a helper thread; nil for
+                             ## one polled on the loop
     cc: PGcancelConn ## the cancel connection; nil before it is created and
                        ## once it is finished
     polled: PostgresPollingStatusType ## libpq's last polling status for it
@@ -182,11 +225,36 @@ proc unlisten*(c: Canceller; l: CancelListener) =
 
 proc noNeed(): Need = Need(wait: waitNone, fd: -1)
 
+proc freeChannel(oc: OffLoopCancel) =
+  if oc.ch != nil:
+    oc.ch[].close()
+    deallocShared(oc.ch)
+    oc.ch = nil
+
+proc finishLate*(oc: OffLoopCancel) =
+  ## Frees the cancel connection of a cancel whose drain ended before its
+  ## result arrived, once that result has been taken (`receive`); does
+  ## nothing before.
+  if oc.received and not oc.cc.isNil:
+    PQcancelFinish(oc.cc)
+    oc.cc = PGcancelConn(nil)
+
 proc finishCancelConnection(d: Drain) =
-  ## Closes the cancel connection, if it is open.
+  ## Closes the cancel connection, if it is open; a helper thread's is
+  ## closed when the thread's result has arrived (`finishLate`).
   if not d.cc.isNil:
     PQcancelFinish(d.cc)
     d.cc = PGcancelConn(nil)
+  let oc = d.offLoop
+  if oc != nil:
+    if not oc.started:
+      # The thread never ran: the cancel connection is still the loop's.
+      if not oc.cc.isNil:
+        PQcancelFinish(oc.cc)
+        oc.cc = PGcancelConn(nil)
+      oc.freeChannel()
+    elif oc.received: oc.finishLate()
+    else: oc.abandoned = true
 
 proc endDrain(d: Drain; kept: bool; reason: string) =
   ## Ends the drain: frees the connection for its next operation when
@@ -208,6 +276,7 @@ proc endDrain(d: Drain; kept: bool; reason: string) =
   # finds it closed can say why (core/connection.nim, `closedError`).
   c.lastDrain = DrainRecord(ended: true, kept: kept, cancelSent: d.cancelSent,
                             cancelCompleted: d.cancelSent and d.cancelDone,
+                            cancelOffLoop: d.offLoop != nil,
                             results: d.run.drainResults,
                             sqlState: d.run.drainSqlState, reason: reason)
   if not kept: c.closeConnection()
@@ -221,19 +290,43 @@ proc settle(d: Drain) =
   if not d.ended and batchDone and d.cancelDone:
     d.endDrain(true, "")
 
-proc startCancel(d: Drain) =
-  ## Creates the cancel connection and starts the cancel request without
-  ## blocking (module header, THE CANCEL); a failure closes the connection.
+proc createCancelConnection(d: Drain): PGcancelConn =
+  ## The cancel connection for the drain's connection, created on the
+  ## loop's thread; nil, having closed the connection, when it cannot be.
   let c = d.c
   if c.libpqConn.isNil or c.broken:
     d.endDrain(false, "the connection failed before its cancel request " &
                "could be sent")
-    return
-  d.cc = PQcancelCreate(c.libpqConn)
-  if d.cc.isNil:
+    return PGcancelConn(nil)
+  result = PQcancelCreate(c.libpqConn)
+  if result.isNil:
     d.endDrain(false, "libpq could not allocate a cancel connection")
-    return
-  if PQcancelStatus(d.cc) == CONNECTION_BAD or PQcancelStart(d.cc) != 1:
+  elif PQcancelStatus(result) == CONNECTION_BAD:
+    let msg = ($PQcancelErrorMessage(result)).strip
+    PQcancelFinish(result)
+    result = PGcancelConn(nil)
+    d.endDrain(false, "the cancel request could not be prepared: " & msg)
+
+proc prepareOffLoopCancel(d: Drain) =
+  ## A cancel for a helper thread (module header, THE CANCEL), which the
+  ## adapter starts (`startCancelThread`); a failure closes the connection.
+  let cc = d.createCancelConnection()
+  if cc.isNil: return
+  let oc = OffLoopCancel(cc: cc)
+  oc.ch = createShared(Channel[CancelOutcome])
+  oc.ch[].open()
+  d.offLoop = oc
+
+proc startCancel(d: Drain) =
+  ## Creates the cancel connection and starts the cancel request without
+  ## blocking (module header, THE CANCEL); a failure closes the connection.
+  let c = d.c
+  when defined(faststreamsPgTestSwitches):
+    let delay = testCancelDelayMs()
+    if delay > 0: sleep(delay) # on the loop, where this cancel does its work
+  d.cc = d.createCancelConnection()
+  if d.cc.isNil: return
+  if PQcancelStart(d.cc) != 1:
     let msg = ($PQcancelErrorMessage(d.cc)).strip
     d.endDrain(false, "the cancel request could not be started: " & msg)
     return
@@ -246,7 +339,10 @@ proc startCancel(d: Drain) =
 proc followCancel(d: Drain) =
   ## What the cancel waits for after libpq's last polling status: its
   ## socket, readable or writable; nothing once it has completed; and a
-  ## failure closes the connection.
+  ## failure closes the connection. Only a cancel polled on the loop has a
+  ## status to follow: an off-loop cancel's result comes from its thread
+  ## (`cancelArrived`).
+  if d.cc.isNil: return
   while not d.ended and not d.cancelDone:
     case d.polled
     of PGRES_POLLING_OK:
@@ -309,11 +405,15 @@ proc abandon*(r: BatchRun): Drain =
                  deadline: getMonoTime() + initDuration(
                      milliseconds = c.cancelGraceMs))
   var cancel = not r.awaitsOnlySync
+  var offLoop = c.openedOffLoop
   when defined(faststreamsPgTestSwitches):
-    # The fault `no_cancel` (module header, TEST BUILDS).
+    # The faults `no_cancel` and `cancel_on_loop` (module header, TEST
+    # BUILDS).
     if switchValue(cancelSwitch) == "no_cancel": cancel = false
-  if cancel: result.startCancel()
-  else: result.cancelDone = true
+    if switchValue(cancelSwitch) == "cancel_on_loop": offLoop = false
+  if not cancel: result.cancelDone = true
+  elif offLoop: result.prepareOffLoopCancel()
+  else: result.startCancel()
 
 proc begin*(d: Drain): DrainNeeds =
   ## The drain's first needs: the batch is stepped once, with nothing armed
@@ -335,6 +435,77 @@ proc cancelReady*(d: Drain): DrainNeeds =
   if not d.ended and not d.cancelDone and not d.cc.isNil:
     d.polled = PQcancelPoll(d.cc)
     d.followCancel()
+  d.settle()
+  d.needs()
+
+proc cancelThread(a: CancelThreadArgs) {.thread.} =
+  ## Runs on the helper thread: a blocking cancel request, whose result is
+  ## sent to the loop before the loop is woken. It raises nothing.
+  var o: CancelOutcome
+  when defined(faststreamsPgTestSwitches):
+    if a.testDelayMs > 0: sleep(a.testDelayMs)
+  o.ok = PQcancelBlocking(a.cc) == 1
+  if not o.ok: o.error = ($PQcancelErrorMessage(a.cc)).strip
+  a.ch[].send(o)
+  a.wake(a.wakeCtx)
+
+proc offLoopCancel*(d: Drain): OffLoopCancel = d.offLoop
+  ## The cancel to send from a helper thread (module header, THE CANCEL);
+  ## nil when the cancel is polled on the loop, or there is none.
+
+proc startCancelThread*(d: Drain; wake: WakeProc; wakeCtx: pointer) =
+  ## Starts the helper thread of the drain's off-loop cancel, which calls
+  ## `wake(wakeCtx)` once its result is in (module header, THE CANCEL);
+  ## counted in its pool's `cancelsSent`. When the thread cannot be
+  ## created, the drain closes the connection.
+  let oc = d.offLoop
+  if d.ended or oc == nil or oc.started: return
+  try:
+    createThread(oc.thread, cancelThread, CancelThreadArgs(cc: oc.cc,
+        ch: oc.ch, wake: wake, wakeCtx: wakeCtx,
+        testDelayMs: testCancelDelayMs()))
+  except CatchableError as e:
+    d.endDrain(false, "cannot start the cancel request's thread: " & e.msg)
+    return
+  oc.started = true
+  d.cancelSent = true
+  inc d.c.counters.cancelsSent
+
+proc receive*(oc: OffLoopCancel): bool =
+  ## Takes the helper thread's result from the channel, once the loop was
+  ## woken, and frees the channel; false when there is no result yet.
+  if oc.received: return true
+  if oc.ch == nil: return false
+  let (ok, outcome) =
+    try:
+      oc.ch[].tryRecv()
+    except ValueError as e:
+      # Raised only for a message of another type than the channel's; this
+      # channel carries a single type.
+      raiseAssert e.msg
+  if not ok: return false
+  oc.outcome = outcome
+  oc.received = true
+  oc.freeChannel()
+  true
+
+proc threadRunning*(oc: OffLoopCancel): bool = oc.started and running(oc.thread)
+
+proc joinThread*(oc: OffLoopCancel) =
+  ## Joins the helper thread; call it once `threadRunning` is false.
+  if oc.started: joinThread(oc.thread)
+
+proc cancelArrived*(d: Drain): DrainNeeds =
+  ## The helper thread's result has been taken (`receive`): the cancel
+  ## completed, or failed, which closes the connection. The cancel
+  ## connection is freed here.
+  let oc = d.offLoop
+  if oc != nil and oc.received and not d.ended and not d.cancelDone:
+    if not oc.cc.isNil:
+      PQcancelFinish(oc.cc)
+      oc.cc = PGcancelConn(nil)
+    if oc.outcome.ok: d.cancelDone = true
+    else: d.endDrain(false, "the cancel request failed: " & oc.outcome.error)
   d.settle()
   d.needs()
 

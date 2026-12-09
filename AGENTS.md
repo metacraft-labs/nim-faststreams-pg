@@ -53,9 +53,9 @@ They run `just lint` and check commit messages for private references.
 
 ## Tests
 
-- The complete suite (`just test`) took about thirteen minutes on a clean
-  checkout when last measured: three and a half minutes compiling, and
-  nine and a quarter running the twenty-eight test programs, which include
+- The complete suite (`just test`) took about fourteen minutes on a clean
+  checkout of a busy host when last measured: four minutes compiling, and
+  nine and a half running the twenty-nine test programs, which include
   the deadline scenarios on every adapter with their fault runs
   (`t_deadlines`, about three and a half minutes), the build matrix's own
   compiles (`t_adapter_matrix`, about 80 seconds) and 11 seconds of real

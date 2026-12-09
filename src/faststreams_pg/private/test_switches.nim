@@ -18,6 +18,11 @@
 ##   an on-loop connect, the helper thread for an off-loop one. It stands in
 ##   for the CPU work libpq does there (SCRAM, TLS) at a size no host's noise
 ##   can hide.
+## - `FASTSTREAMS_PG_TEST_CANCEL_MS=<milliseconds>` blocks the thread that
+##   sends a cancel request for that long before it sends it: the event
+##   loop's thread for a cancel sent on the loop, the helper thread for one
+##   sent off it (core/cancel.nim). It stands in for the CPU work of the
+##   cancel connection's TLS handshake at a size no host's noise can hide.
 ## - `FASTSTREAMS_PG_TEST_PREPARE` injects faults into how a batch prepares
 ##   named statements (core/batch.nim): `per_use` prepares a statement again at
 ##   each use in its batch; `evict_early` forgets a statement the session's
@@ -133,7 +138,9 @@
 ##   unread;
 ##   `no_cancel` sends no cancel, and only reads the rest of the batch;
 ##   `keep_after_grace` keeps a connection whose drain did not end within
-##   the grace period; and in the event-loop adapters, `no_wait_for_drain`
+##   the grace period; `cancel_on_loop` sends the cancel of a connection
+##   opened off the loop on the loop, as for any other; and in the
+##   event-loop adapters, `no_wait_for_drain`
 ##   starts a batch on a draining connection without waiting for the drain
 ##   to end, and `release_at_once` gives a draining connection back to its
 ##   pool at once instead of when its drain ends (asyncdispatch.nim and
@@ -165,6 +172,7 @@ const
   errorsSwitch* = "FASTSTREAMS_PG_TEST_ERRORS"
   dispatcherSwitch* = "FASTSTREAMS_PG_TEST_DISPATCHER"
   cancelSwitch* = "FASTSTREAMS_PG_TEST_CANCEL"
+  cancelDelaySwitch* = "FASTSTREAMS_PG_TEST_CANCEL_MS"
 
 when defined(faststreamsPgTestSwitches):
   import std/[os, posix]

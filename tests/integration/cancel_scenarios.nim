@@ -102,6 +102,16 @@ type
     pid*: int
     runningLater*: bool ## its statement still ran 300 ms later
 
+  OffLoopSeen* = object
+    ## A batch whose deadline passes on a connection of a pool that opens its
+    ## connections off the loop, or on it, while the thread sending the cancel
+    ## is held up (t_cancel_offloop.nim).
+    openedOffLoop*: bool ## the connection was opened on a helper thread
+    raised*: Raised
+    drain*: DrainRecord
+    next*: string ## the next batch on the connection
+    maxLateMs*: float ## the loop's timer meanwhile; -1 where not measured
+
 const
   SslRequestCode* = 80877103'i64    ## an SSLRequest's code
   CancelRequestCode* = 80877102'i64 ## a CancelRequest's code

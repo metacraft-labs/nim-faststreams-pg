@@ -66,7 +66,10 @@
 ## batch is cancelled on the server and read to its end without its caller
 ## (core/cancel.nim), by a task of this module's (`driveDrain`), which waits
 ## on the connection's socket and on the cancel connection's, registered for
-## each wait only, until the drain ends or its grace period does. Meanwhile
+## each wait only, until the drain ends or its grace period does. A
+## connection opened off the loop sends its cancel from a helper thread,
+## which wakes the dispatcher through a `ThreadSignalPtr`, as an off-loop
+## handshake does. Meanwhile
 ## the connection drains:
 ## * a batch or a wait for notifications started on it waits until the
 ##   drain has ended, within its own deadline or timeout, and then runs, or
@@ -458,6 +461,51 @@ template guarded(d: Drain; body: untyped) =
     except Exception as e:
       d.fail("the drain failed: " & e.msg)
 
+proc collectCancel(oc: OffLoopCancel; signal: ThreadSignalPtr;
+                   arrived: Future[void].Raising([CancelledError])) {.async: (
+                       raises: []).} =
+  ## Takes the result of an off-loop cancel's helper thread whenever it
+  ## comes (core/cancel.nim, THE CANCEL): completes `arrived` while the drain
+  ## waits for it, and otherwise frees the cancel connection (`finishLate`).
+  ## Then joins the thread once it has ended, polling rather than blocking
+  ## the loop, and closes the signal, which the thread no longer uses.
+  while not oc.receive():
+    try:
+      await signal.wait()
+    except AsyncError:
+      # The signal cannot be waited on: look for the result again shortly.
+      try:
+        await sleepAsync(1.milliseconds)
+      except CancelledError:
+        discard # nothing cancels this task, which must run to its end
+    except CancelledError:
+      discard # as above
+  if oc.abandoned: oc.finishLate()
+  elif not arrived.finished: arrived.complete()
+  while oc.threadRunning():
+    try:
+      await sleepAsync(1.milliseconds)
+    except CancelledError:
+      discard # as above
+  oc.joinThread()
+  discard signal.close()
+
+proc startCancelThread(d: Drain): Future[void].Raising([CancelledError]) =
+  ## Starts the helper thread of the drain's off-loop cancel, whose result
+  ## completes the returned future once taken (`collectCancel`); nil when
+  ## the drain ended instead, having closed the connection.
+  let signal = ThreadSignalPtr.new().valueOr:
+    d.fail("cannot start the cancel request's thread: " & error)
+    return nil
+  d.startCancelThread(wakeThroughSignal, cast[pointer](signal))
+  if d.ended:
+    discard signal.close()
+    return nil
+  let arrived = Future[void].Raising([CancelledError]).init(
+      "faststreams_pg.cancelArrived")
+  asyncSpawn collectCancel(d.offLoopCancel, signal, arrived)
+  arrived
+
 proc driveDrain(c: PgConnection; b: ChronosBinding; d: Drain) {.async: (
     raises: []).} =
   ## Drives the drain of `c` to its end (core/cancel.nim, THE ADAPTER'S
@@ -470,6 +518,9 @@ proc driveDrain(c: PgConnection; b: ChronosBinding; d: Drain) {.async: (
   var needs: DrainNeeds
   if not d.ended:
     guarded(d): needs = d.begin()
+  var cancelArrived: Future[void].Raising([CancelledError]) = nil
+  if not d.ended and d.offLoopCancel != nil:
+    cancelArrived = startCancelThread(d)
   while not d.ended:
     let remaining = millisUntil(needs.deadline)
     if remaining <= 0:
@@ -502,6 +553,7 @@ proc driveDrain(c: PgConnection; b: ChronosBinding; d: Drain) {.async: (
     var waits = @[FutureBase(timer)]
     if main != nil: waits.add FutureBase(main)
     if cancelReady != nil: waits.add FutureBase(cancelReady)
+    if cancelArrived != nil: waits.add FutureBase(cancelArrived)
     try:
       discard await race(waits)
     except CancelledError, ValueError:
@@ -516,7 +568,8 @@ proc driveDrain(c: PgConnection; b: ChronosBinding; d: Drain) {.async: (
     let mainReady = main != nil and main.finished
     if main != nil and not mainReady: b.disarm()
     let cancelDone = cancelReady != nil and cancelReady.finished
-    if not mainReady and not cancelDone:
+    let cancelIn = cancelArrived != nil and cancelArrived.finished
+    if not mainReady and not cancelDone and not cancelIn:
       d.expire() # the grace period ended first
       break
     if mainReady:
@@ -528,6 +581,9 @@ proc driveDrain(c: PgConnection; b: ChronosBinding; d: Drain) {.async: (
       guarded(d): needs = d.batchReady(readable)
     if cancelDone and not d.ended:
       guarded(d): needs = d.cancelReady()
+    if cancelIn and not d.ended:
+      guarded(d): needs = d.cancelArrived()
+      cancelArrived = nil
   let drained = b.drained
   b.drained = nil
   if drained != nil and not drained.finished: drained.complete()

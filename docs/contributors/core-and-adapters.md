@@ -280,26 +280,43 @@ which keeps the connection's `sslmode` and `gssencmode`, so a cancel to a
 server reached over TLS is sent over TLS
 ([libpq-cancel](https://www.postgresql.org/docs/17/libpq-cancel.html)). The
 library never calls `PQcancel` or `PQrequestCancel`, which block and never
-encrypt. The cancel is sent on the loop: `PQcancelStart`, then a
-`PQcancelPoll` each time the cancel connection's socket is ready, as a
-handshake on the loop does (libpq applies no `connect_timeout` to it: the
-grace period bounds it). The socket can change between two polls, so the
-adapter takes it from every need, registers it for that wait only, and
-takes it off its loop before it calls the core again.
+encrypt. A cancel is sent in one of two ways:
+
+- **on the loop**: `PQcancelStart`, then a `PQcancelPoll` each time the
+  cancel connection's socket is ready, as a handshake on the loop does
+  (libpq applies no `connect_timeout` to it: the grace period bounds it).
+  The socket can change between two polls, so the adapter takes it from
+  every need, registers it for that wait only, and takes it off its loop
+  before it calls the core again;
+- **off the loop**, for a connection whose handshake ran on a helper thread
+  (`openedOffLoop`), for the reason its handshake did (the CPU work of TLS
+  stays off the loop): a helper thread runs `PQcancelBlocking`, which libpq
+  bounds with the connection's own `connect_timeout`, and hands its result
+  back as an off-loop handshake does (`OffLoopCancel`). The cancel
+  connection is created on the loop's thread, which owns the connection it
+  copies. A drain that ends before the result arrives leaves the thread to
+  finish; the cancel connection is freed when the result arrives
+  (`finishLate`), and the thread joined once it has ended. The blocking
+  facade, which has no loop to keep free, does the same, so that its pools
+  behave as on every adapter.
 
 ### The adapter's contract for a drain
 
 A drain is driven like the other machines, except that it waits on two
-things at once: the connection's socket for the batch, and the cancel
-connection's socket. Each call returns `DrainNeeds`: the batch's need, the
-cancel's need (`waitNone` when there is nothing to wait for), and the end
-of the grace period.
+things at once: the connection's socket for the batch, and the cancel (its
+socket on the loop, or the helper thread's wake-up off it). Each call
+returns `DrainNeeds`: the batch's need, the on-loop cancel's need
+(`waitNone` when there is nothing to wait for), and the end of the grace
+period.
 
 | Call                   | When                                                       |
 | ---------------------- | ---------------------------------------------------------- |
 | `begin`                | first, with nothing armed on the connection's socket       |
 | `batchReady(readable)` | the connection's socket is ready                           |
 | `cancelReady`          | the cancel connection's socket is ready                    |
+| `offLoopCancel`        | after `begin`: the cancel to send from a helper thread     |
+| `startCancelThread`    | starts that thread, with the adapter's `WakeProc`          |
+| `cancelArrived`        | the thread's result has been taken (`receive`)             |
 | `expire`               | the grace period has ended first                           |
 | `fail(why)`            | the adapter cannot wait any more (its loop refused a call) |
 
