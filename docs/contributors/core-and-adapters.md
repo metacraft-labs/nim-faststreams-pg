@@ -380,6 +380,16 @@ raises `PgConnectionError` (08003, `closedInStep`), whichever adapter called
 it, so no adapter takes part. No drain follows, since the connection is
 closed; its pool replaces it on release.
 
+Other code of the thread, such as another task on an event loop, may close
+the connection while its batch waits for the socket. `close` then closes it
+at once, which takes the socket off the adapter's loop (`unbind`). An
+adapter's `unbind` ends a wait still armed on the socket as though the
+socket were ready (the chronos adapter and the std/asyncdispatch adapter
+alike), since the loop would never complete it once the socket is
+unregistered; the batch's next step finds the connection closed and fails
+with `PgConnectionError` (08003, `closedInFlight`), and the batch has
+ended. A wait for notifications that the close wakes fails the same way.
+
 ## Errors and cancellation
 
 The core raises the library's errors, and what the caller's own code raises

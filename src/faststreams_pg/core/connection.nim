@@ -149,6 +149,13 @@
 ## every adapter alike, since none of them is involved: nothing touches the
 ## libpq connection once it is freed. No drain follows: the connection is
 ## closed, and its pool replaces it on release.
+## Called by other code of the thread while the batch waits for its socket
+## (another task on an event loop), `close` closes the connection at once:
+## it takes the socket off the adapter's loop (`unbind`), which wakes the
+## batch's wait, and the batch's next step finds the connection closed and
+## fails with `PgConnectionError` (08003, `closedInFlight`), promptly and on
+## every adapter alike. A wait for notifications that the close wakes fails
+## the same way.
 ##
 ## LISTEN/NOTIFY. `subscribe` adds a channel to the session's
 ## subscriptions. libpq collects notifications whenever it reads from the
@@ -326,6 +333,25 @@ proc closedInStep*(c: PgConnection): ref PgConnectionError =
                   "ran, from a row callback or a notification handler of " &
                   "that batch, which may have run all, some or none of its " &
                   "statements", "08003")
+
+proc closedInFlight*(c: PgConnection): ref PgConnectionError =
+  ## The error of a batch or a wait for notifications whose connection was
+  ## closed while it waited for the socket (08003; module header, CLOSING A
+  ## CONNECTION).
+  connectionError("the connection is closed: it was closed while an " &
+                  "operation on it waited for the server; a batch may " &
+                  "have run all, some or none of its statements", "08003")
+
+proc closeStrands*(): bool =
+  ## Test builds only: the fault `close_strands_batch`
+  ## (private/test_switches.nim), under which a close leaves an operation
+  ## that waits on the connection as it is: it finds the connection closed
+  ## only by failing to read from it (08006), or never wakes. Always false
+  ## in other builds.
+  when defined(faststreamsPgTestSwitches):
+    switchValue(cancelSwitch) == "close_strands_batch"
+  else:
+    false
 
 proc deadlinePassed*(c: PgConnection; what: string): ref PgDeadlineExceeded =
   ## The error of a deadline that passed while the caller waited for `what`
@@ -910,8 +936,9 @@ proc adopt*(o: OffLoopOpen): cint =
 proc dispatchNotifications*(c: PgConnection) =
   ## Hands every notification libpq has collected to the handlers of its
   ## channel; inside a batch's step, none after a handler asked for the
-  ## connection to be closed (module header, CLOSING A CONNECTION).
-  while not c.closeAsked:
+  ## connection to be closed, and none once a handler closed it (module
+  ## header, CLOSING A CONNECTION).
+  while not c.closeAsked and not c.conn.isNil:
     let n = PQnotifies(c.conn)
     if n.isNil: break
     let channel = $n.relname
@@ -924,13 +951,18 @@ proc dispatchNotifications*(c: PgConnection) =
     # THE SOCKET).
     c.followSocket()
     for h in c.subscribers.getOrDefault(channel):
-      if c.closeAsked: break
+      if c.closeAsked or c.conn.isNil: break
       h(channel, payload, pid)
 
 proc consumeInput*(c: PgConnection) =
   ## Reads what the server has sent, once the socket is readable, and keeps
   ## the notifications among it in libpq's queue: what a drain reads, which
-  ## runs none of the caller's code (core/cancel.nim).
+  ## runs none of the caller's code (core/cancel.nim). Raises
+  ## `PgConnectionError`, 08003 when the connection was closed while the
+  ## caller waited (module header, CLOSING A CONNECTION) and 08006 when
+  ## reading fails.
+  if c.conn.isNil and not closeStrands():
+    raise c.closedInFlight()
   if PQconsumeInput(c.conn) == 0:
     raise c.lost("reading from the server failed")
 

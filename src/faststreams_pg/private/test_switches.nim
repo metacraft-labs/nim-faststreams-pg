@@ -153,7 +153,11 @@
 ##   `close_at_once` closes a connection from a row callback or a
 ##   notification handler of its batch at once, inside the batch's step,
 ##   which goes on with the libpq connection that frees (core/connection.nim,
-##   CLOSING A CONNECTION);
+##   CLOSING A CONNECTION); `close_strands_batch` leaves an operation that
+##   waits on a connection's socket as it is when other code closes the
+##   connection: the std/asyncdispatch adapter does not wake its wait, and
+##   the core reads the closed connection as a lost one (08006) instead of
+##   failing with 08003 (core/connection.nim, `closeStrands`);
 ##   and in the core, `ignore_canceller` triggers a `Canceller` without
 ##   waking the batches it was given, `canceller_checked_early` looks
 ##   at a batch's `Canceller` only before the batch waits for an earlier

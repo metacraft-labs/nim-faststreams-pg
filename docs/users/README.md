@@ -73,7 +73,9 @@ once it is done:
   raises `PgCancelled`. A row callback or a notification handler may also
   close its batch's connection: the batch then stops reading and fails with
   `PgConnectionError` (`08003`), and the pool replaces the connection when
-  it is released;
+  it is released. On an event loop, a connection closed by another task
+  while a batch waits on it fails that batch at once, also with
+  `PgConnectionError` (`08003`);
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not

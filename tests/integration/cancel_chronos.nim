@@ -15,7 +15,8 @@ import pkg/chronos
 import faststreams_pg/chronos
 import faststreams_pg/core/connection
 import faststreams_pg/private/test_switches
-import ./cancel_scenarios, ../helpers/relay
+from faststreams_pg/private/libpq import PQsocket
+import ./cancel_scenarios, ./descriptors, ../helpers/relay
 
 proc eventually(cond: proc (): bool; seconds: float): bool =
   ## Runs the loop until `cond` holds, for at most `seconds`.
@@ -378,3 +379,55 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   except CatchableError as e:
     echo "    the next acquire failed: ", raisedBy(e)
   p.close()
+
+proc closedFromAnotherTask*(target, tag: string): ClosedSeen =
+  ## The scenario of t_close_in_flight.nim: a batch without a deadline runs
+  ## `pg_sleep(30)`, and once the server runs it another task of the loop,
+  ## here the scenario's own code between two turns of the loop, closes the
+  ## connection. The batch's future is waited for with a bound, so that a
+  ## batch that never wakes is reported rather than awaited forever.
+  let observer = waitFor connectPg(target, session)
+  let c = waitFor connectPg(target, session)
+  let fut = c.runBatch(@[item(statement(sleepTag(tag)))])
+  var endedAt: MonoTime
+  fut.addCallback(proc (udata: pointer) {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      endedAt = getMonoTime())
+  discard eventually(proc (): bool = observer.runningPid(tag) > 0, 2.0)
+  result.pid = observer.runningPid(tag)
+  result.waiting = not fut.finished and c.busy
+  let n = PQsocket(c.libpqConn)
+  let closedAt = getMonoTime()
+  c.close()
+  result.endedAfterMs = -1.0
+  if eventually(proc (): bool = fut.finished, 5.0):
+    try:
+      discard waitFor fut
+    except CatchableError as e:
+      result.raised = raisedBy(e)
+    result.endedAfterMs = msBetween(closedAt, endedAt)
+  else:
+    result.raised = Raised(kind: "nothing: the batch's future did not end")
+  result.closed = not c.isOpen
+  # The closed socket's number goes to the next connection, which the same
+  # loop registers: a registration of the old socket left behind would make
+  # the loop refuse it (t_dropped_connection.nim).
+  let placeholders = occupyBelow(n)
+  var next: PgConnection = nil
+  try:
+    next = waitFor connectPg(target, session)
+  except CatchableError as e:
+    echo "    the next connection failed: ", raisedBy(e)
+  except Defect as e:
+    echo "    the next connection failed: ", e.name, ": ", e.msg
+  finally:
+    release(placeholders)
+  if next != nil:
+    result.reused = PQsocket(next.libpqConn) == n
+    try:
+      result.serves = (waitFor next.query("SELECT 'served'")).rows[0].values[
+          0] == some("served")
+    except CatchableError as e:
+      echo "    the next connection did not serve: ", raisedBy(e)
+    next.close()
+  observer.close()

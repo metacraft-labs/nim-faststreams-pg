@@ -123,6 +123,27 @@ type
     serves*: bool ## the pool's next connection serves: the same one after
                     ## a release, a new one after a close
 
+  ClosedSeen* = object
+    ## A batch waiting on the server, whose connection another task of the
+    ## loop closes (t_close_in_flight.nim).
+    pid*: int ## the server process that ran its statement
+    waiting*: bool ## the batch was in flight, its future pending, at the close
+    raised*: Raised ## what the batch's future ended with
+    endedAfterMs*: float ## from the close until its future ended; -1 if never
+    closed*: bool ## the connection is closed afterwards
+    reused*: bool ## the next connection's socket got the closed one's number
+    serves*: bool ## that connection, on the same loop, serves
+
+  HandlerCloseSeen* = object
+    ## A wait for notifications on the blocking facade whose first handler
+    ## closes the connection (t_close_in_flight.nim).
+    pumped*: Raised ## what the wait raised; "" when it returned
+    returned*: bool ## it returned true: the socket became readable
+    firstCalls*: int ## the runs of the handler that closes
+    laterCalls*: int ## the runs of the handler subscribed after it
+    closed*: bool ## the connection is closed afterwards
+    nextWait*: Raised ## what a later wait for notifications raised
+
   ControlSeen* = object
     ## A batch whose future is dropped without any of the ways to abandon it.
     pid*: int

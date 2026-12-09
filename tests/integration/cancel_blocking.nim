@@ -282,3 +282,29 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   except CatchableError as e:
     echo "    the next acquire failed: ", raisedBy(e)
   p.close()
+
+proc closedFromHandler*(target, tag: string): HandlerCloseSeen =
+  ## The blocking part of t_close_in_flight.nim: two notifications reach a
+  ## connection waiting for them, whose first handler closes it.
+  let c = connectPg(target, session)
+  let notifier = connectPg(target, session)
+  let channel = "chan_" & tag
+  var first, later = 0
+  c.listen(channel, proc (ch, payload: string; pid: int) =
+    inc first
+    c.close())
+  c.listen(channel, proc (ch, payload: string; pid: int) = inc later)
+  discard notifier.exec("NOTIFY " & channel & ", 'a'")
+  discard notifier.exec("NOTIFY " & channel & ", 'b'")
+  try:
+    result.returned = c.pumpNotifications(2000)
+  except CatchableError as e:
+    result.pumped = raisedBy(e)
+  result.firstCalls = first
+  result.laterCalls = later
+  result.closed = not c.isOpen
+  try:
+    discard c.pumpNotifications(50)
+  except CatchableError as e:
+    result.nextWait = raisedBy(e)
+  notifier.close()

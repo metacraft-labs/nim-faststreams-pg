@@ -45,7 +45,10 @@
 ##   the number registered. A socket libpq opens in place of another while a
 ##   connection opens can get the old one's number; the registration then
 ##   stands for the new socket, since std/selectors hands a socket to the
-##   kernel's set only while a callback is armed on it.
+##   kernel's set only while a callback is armed on it. When the connection
+##   is closed while a wait is armed on its socket (by another task), the
+##   wait ends as though the socket were ready, and the core then fails the
+##   operation with `PgConnectionError` (08003).
 ## * Time. A need with a deadline is waited for with `withTimeout`, for the
 ##   milliseconds left until it; a pool's refill sleeps with `sleepAsync`,
 ##   unless a test replaced it (`sleeper`); and the refill is scheduled with
@@ -210,8 +213,15 @@ proc watchLost(c: PgConnection; e: ref DispatcherError): ref PgConnectionError =
   connectionError(cannotWatch(e), "08006")
 
 method unbind(b: AsyncBinding) =
+  ## Takes the socket off the dispatcher. A wait still armed on it ends as
+  ## though the socket were ready, so that its caller asks the core again,
+  ## which finds the connection closed (core/connection.nim, CLOSING A
+  ## CONNECTION): the dispatcher would never complete it once the socket is
+  ## unregistered, and a batch waiting without a deadline would wait
+  ## forever.
   if b.registered:
     b.registered = false
+    let waits = [b.pendingRead, b.pendingWrite]
     b.pendingRead = nil
     b.pendingWrite = nil
     try:
@@ -226,6 +236,14 @@ method unbind(b: AsyncBinding) =
       # it, nothing is armed on it (`disarm`), and the dispatcher only
       # forgets it.
       discard
+    if not closeStrands():
+      for w in waits:
+        # `complete` queues the future's callbacks through the dispatcher's
+        # callSoon hook, a procedure variable, which Nim assumes can raise
+        # anything; the dispatcher's own hook only appends to its queue. So
+        # the waiting caller runs later, never inside this call.
+        {.cast(raises: []).}:
+          if w != nil and not w.finished: w.complete()
 
 proc abandonWith(f: Flight; e: ref PgCancelled) =
   ## Asks for the batch to be abandoned with `e` (module header, ABANDONING

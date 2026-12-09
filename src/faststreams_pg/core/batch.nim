@@ -459,6 +459,10 @@ proc waitDeadline(r: BatchRun): Option[MonoTime] =
 proc advance(r: BatchRun; readable: bool): Need =
   let c = r.c
   let conn = c.libpqConn
+  # Other code of the thread may have closed the connection while the batch
+  # waited for its socket, which woke the wait (core/connection.nim, CLOSING
+  # A CONNECTION): nothing of libpq's is left to read.
+  if conn.isNil and not closeStrands(): raise c.closedInFlight()
   # What arrived while the batch waited: read before anything else. A
   # draining batch runs no notification handler (module header, DEADLINES
   # AND DRAINS).
@@ -534,7 +538,9 @@ proc step*(r: BatchRun; readable: bool): Need =
   ## once that code has returned, closes the connection on its way out, and
   ## raises `PgConnectionError` (08003), or what that code raised after it
   ## asked; the batch has then ended (core/connection.nim, CLOSING A
-  ## CONNECTION).
+  ## CONNECTION). A step that finds the connection closed by other code
+  ## while the batch waited raises `PgConnectionError` (08003) too, and the
+  ## batch has ended.
   let c = r.c
   let callerCode = not r.draining # a draining batch runs none
   var returned = false
@@ -550,6 +556,10 @@ proc step*(r: BatchRun; readable: bool): Need =
       c.closeAsked = false
       r.phase = bpDone
       c.closeConnection()
+    elif c.libpqConn.isNil:
+      # Closed while the batch waited (`closedInFlight`): the batch has
+      # ended, and there is nothing to drain.
+      r.phase = bpDone
     c.followSocket()
     if not r.draining and (not returned or result.wait == waitNone):
       c.busy = false
