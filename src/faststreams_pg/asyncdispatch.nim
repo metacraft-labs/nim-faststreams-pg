@@ -825,8 +825,19 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
                          "started: nothing was sent")
   # Nothing may be armed on the socket while libpq writes the batch, or
   # reads, which it can do then too (`disarm`); a busy connection's batch
-  # keeps what it armed, and `beginBatch` refuses this one.
-  if not c.busy and not c.draining:
+  # keeps what it armed, and `beginBatch` refuses this one. No test shows
+  # the stale registration this prevents, which needs libpq to close the
+  # socket before the batch first waits: with libpq 17, a connection the
+  # server ended, or reset, while a timed-out wait for notifications left
+  # its callback armed is found dropped only at the step after that wait,
+  # whose own `disarm` has taken the callback off by then.
+  # t_dispatcher_failures.nim shows that the callback is taken off here.
+  var take = not c.busy and not c.draining
+  when defined(faststreamsPgTestSwitches):
+    # The fault `keep_armed_at_batch` (private/test_switches.nim): only this
+    # call's callback is left armed.
+    if switchValue(socketSwitch) == "keep_armed_at_batch": take = false
+  if take:
     try:
       b.disarm()
     except DispatcherError as e:

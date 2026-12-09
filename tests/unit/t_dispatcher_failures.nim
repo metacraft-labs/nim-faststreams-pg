@@ -92,7 +92,9 @@
 ##   result arrives, and C6's wait reports the socket readable at once;
 ## * `FASTSTREAMS_PG_TEST_SOCKET=keep_armed` (the std/asyncdispatch adapter
 ##   calls the core with a callback still armed, `disarm`) fails 8 and 9,
-##   whose operations then never register the socket again, and no other.
+##   whose operations then never register the socket again, and no other;
+## * `FASTSTREAMS_PG_TEST_SOCKET=keep_armed_at_batch` (the same, only before
+##   a batch's first call into the core) fails 8, and no other.
 ## Each leaves the vacuity guards passing.
 ##
 ## Stand-ins: `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` stands in for a call
@@ -392,7 +394,8 @@ if not isChild():
      @scenarioTests & @chronosTests),
     (chronosSwitch, "drop_os_message", @chronosTests),
     (chronosSwitch, "arm_as_ready", @chronosWaitTests),
-    (socketSwitch, "keep_armed", @[reregisterTest, rewaitTest])]
+    (socketSwitch, "keep_armed", @[reregisterTest, rewaitTest]),
+    (socketSwitch, "keep_armed_at_batch", @[reregisterTest])]
   let allTests = @scenarioTests & @chronosTests & @vacuityTests
   for (variable, fault, killed) in faults:
     suite "test_dispatcher_failure_is_a_connection_error: falsifying " &

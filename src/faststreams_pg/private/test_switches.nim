@@ -138,7 +138,8 @@
 ##   registration of it in place until the connection is closed
 ##   (core/connection.nim, `followSocket`); and `keep_armed` lets the
 ##   std/asyncdispatch adapter call the core with a callback still armed
-##   on the socket (asyncdispatch.nim, `disarm`).
+##   on the socket (asyncdispatch.nim, `disarm`); `keep_armed_at_batch` does
+##   so only before a batch's first call into the core (`runBatch`).
 ## - `FASTSTREAMS_PG_TEST_CANCEL` injects faults into what follows a batch's
 ##   deadline (core/cancel.nim): `no_drain` lets the connection be used
 ##   again as soon as its cancel has completed, with the rest of the batch
