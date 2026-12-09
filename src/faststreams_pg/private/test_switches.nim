@@ -162,6 +162,11 @@
 ##   callbacks and notification handlers, for what libpq has read already,
 ##   after a release or the batch's `Canceller` asked for the batch to be
 ##   abandoned (core/connection.nim, `abandonAsked`);
+##   `cancel_other_connection` sends a batch's cancel request with the
+##   cancel key of another connection of the same thread, the one created
+##   most recently that is still open, instead of its own, so that the
+##   request reaches whatever that connection runs
+##   (core/cancel.nim, `createCancelConnection`);
 ##   `raising_callback_frees` frees the connection of a batch whose row
 ##   callback or notification handler raised, with the rest of the batch
 ##   unread, instead of abandoning and draining the batch (core/batch.nim,

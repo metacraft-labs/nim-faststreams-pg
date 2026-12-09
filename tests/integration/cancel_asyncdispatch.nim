@@ -487,3 +487,97 @@ proc closedFromAnotherTask*(target, tag: string): ClosedSeen =
       echo "    the next connection did not serve: ", raisedBy(e)
     next.close()
   observer.close()
+
+proc otherClientsStatement(tag: string; i: int): string =
+  ## Another client's statement for t_cancel_pgbouncer.nim: 1.5 s of sleep,
+  ## then its own name, under a column alias that names it in
+  ## `pg_stat_activity`.
+  "SELECT 'other " & $i & "' AS other_" & $i & "_" & tag &
+    " FROM pg_sleep(1.5)"
+
+proc firstValue(fut: Future[PgResult]): string =
+  ## The first value the statement returned, or what it raised.
+  try:
+    (waitFor fut).rows[0].values[0].get("NULL")
+  except CatchableError as e:
+    "raised " & $raisedBy(e)
+
+proc cancelThroughBouncer*(target: string; profile: PoolProfile;
+                           observerTarget, tag: string): BouncerCancelSeen =
+  ## The scenario of t_cancel_pgbouncer.nim: two other clients of the
+  ## PgBouncer that `target` names run 1.5 s statements on server
+  ## connections of their own, while a pooled connection's batch of
+  ## `pg_sleep(30)` has a deadline 400 ms away. The connections are
+  ## created in that order, the observer's first and the other clients'
+  ## last, which is what the fault `cancel_other_connection` reads.
+  let observer = waitFor connectPg(observerTarget, session)
+  let p = newPgPool("bouncer-" & tag, target, profile, maxSize = 1)
+  waitFor p.start()
+  let c = waitFor p.acquire()
+  var others: seq[PgConnection]
+  var otherFuts: seq[Future[PgResult]]
+  for i in 1 .. 2:
+    others.add waitFor connectPg(target, profile)
+  for i in 1 .. 2:
+    otherFuts.add others[i - 1].query(otherClientsStatement(tag, i))
+  discard eventually(proc (): bool =
+    observer.runningCount("_" & tag & " FROM") == 2, 1.0)
+  var ignored: MonoTime
+  let fut = c.runBatch(@[item(statement(sleepTag(tag)))], deadlineIn(ms(400)))
+  discard eventually(proc (): bool =
+    observer.runningPid(sleepTag(tag)) > 0, 0.3)
+  result.pid = observer.runningPid(sleepTag(tag))
+  for i in 1 .. 2:
+    result.otherPids.add observer.runningPid("other_" & $i & "_" & tag)
+  result.raised = settle(fut, ignored)
+  result.otherRunningAtDeadline = observer.runningCount("_" & tag & " FROM")
+  discard eventually(proc (): bool = not c.draining, 5.0)
+  result.drain = c.lastDrain
+  if result.pid > 0: result.stateAfter = observer.stateOf(result.pid)
+  for f in otherFuts:
+    result.others.add firstValue(f)
+  try:
+    result.next = (waitFor c.query("SELECT 'next'")).rows[0].values[0].get(
+        "NULL")
+  except CatchableError as e:
+    result.next = "raised " & $raisedBy(e)
+  p.release(c)
+  p.close()
+  for o in others: o.close()
+  observer.close()
+
+proc bouncerControls*(target: string; profile: PoolProfile;
+                      observerTarget, tag: string): BouncerControlSeen =
+  ## The negative controls of t_cancel_pgbouncer.nim: `pg_cancel_backend`
+  ## of the process id a client sees through PgBouncer, while its statement
+  ## runs; then `pg_cancel_backend` of the server process that runs another
+  ## client's statement.
+  let observer = waitFor connectPg(observerTarget, session)
+  let a = waitFor connectPg(target, profile)
+  let b = waitFor connectPg(target, profile)
+  proc cancelBackend(pid: int): string =
+    let r = waitFor observer.query(statement(
+        "SELECT pg_cancel_backend($1)::text", [Int4Oid]), [param(pid)])
+    r.rows[0].values[0].get("NULL")
+  result.clientPid = a.backendPid
+  let aTag = "a_" & tag
+  let aFut = a.query("SELECT 'done' AS " & aTag & " FROM pg_sleep(1)")
+  discard eventually(proc (): bool = observer.runningPid(aTag) > 0, 1.0)
+  result.serverPid = observer.runningPid(aTag)
+  let seen = waitFor observer.query(statement("SELECT count(*)::text FROM " &
+      "pg_stat_activity WHERE pid = $1", [Int4Oid]), [param(result.clientPid)])
+  result.clientPidIsAServer = seen.rows[0].values[0].get != "0"
+  result.byClientPid = cancelBackend(result.clientPid)
+  result.afterClientPid = firstValue(aFut)
+  let bTag = "b_" & tag
+  let bFut = b.query("SELECT 'done' AS " & bTag & " FROM pg_sleep(1)")
+  discard eventually(proc (): bool = observer.runningPid(bTag) > 0, 1.0)
+  result.otherPid = observer.runningPid(bTag)
+  result.byOtherPid = cancelBackend(result.otherPid)
+  try:
+    discard waitFor bFut
+  except CatchableError as e:
+    result.otherRaised = raisedBy(e)
+  a.close()
+  b.close()
+  observer.close()

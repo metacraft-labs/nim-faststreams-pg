@@ -417,6 +417,24 @@ proc requireLibpqFloor*() =
 
 # The connection as the core and its adapter see it
 
+when defined(faststreamsPgTestSwitches):
+  var testConnections {.threadvar.}: seq[PgConnection]
+    ## Under the fault `cancel_other_connection` of `FASTSTREAMS_PG_TEST_CANCEL`
+    ## only: every connection this thread created, oldest first.
+
+  proc otherConnectionForCancel*(c: PgConnection): PgConnection =
+    ## Under the fault `cancel_other_connection` (private/test_switches.nim):
+    ## the connection this thread created most recently, other than `c`,
+    ## that is still open, whose cancel key a cancel of `c` then carries
+    ## (core/cancel.nim); `c` itself when there is none, and always outside
+    ## that fault.
+    result = c
+    if switchValue(cancelSwitch) != "cancel_other_connection": return
+    for i in countdown(testConnections.high, 0):
+      let other = testConnections[i]
+      if other != c and not other.conn.isNil and not other.broken:
+        return other
+
 proc newConnection*(conninfo: string; profile: PoolProfile;
                     binding: ConnBinding): PgConnection =
   ## A connection to `conninfo`, not yet opened, whose socket the adapter
@@ -433,12 +451,17 @@ proc newConnection*(conninfo: string; profile: PoolProfile;
                           "the connection string (its message is not " &
                           "shown, since it can quote the string, the " &
                           "password included)", "08001")
-  PgConnection(profile: profile, target: shown.get, binding: binding,
-               socket: -1,
-               preparedLimit: (if profile ==
-                   session: SessionStatementCache else: high(int)),
-               owner: currentOwner(), cancelGraceMs: DefaultCancelGraceMs,
-               counters: CancelCounters())
+  result = PgConnection(profile: profile, target: shown.get,
+                        binding: binding, socket: -1,
+                        preparedLimit: (if profile ==
+                            session: SessionStatementCache else: high(int)),
+                        owner: currentOwner(),
+                        cancelGraceMs: DefaultCancelGraceMs,
+                        counters: CancelCounters())
+  when defined(faststreamsPgTestSwitches):
+    # The fault `cancel_other_connection` (`otherConnectionForCancel`).
+    if switchValue(cancelSwitch) == "cancel_other_connection":
+      testConnections.add result
 
 proc checkOwner*(c: PgConnection) =
   ## Raises `PgUsageError` unless the caller is the thread, in the process,

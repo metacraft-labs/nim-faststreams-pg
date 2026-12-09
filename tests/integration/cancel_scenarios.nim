@@ -161,6 +161,31 @@ type
     next*: string ## the next batch on the connection
     maxLateMs*: float ## the loop's timer meanwhile; -1 where not measured
 
+  BouncerCancelSeen* = object
+    ## A batch whose deadline passes on a connection through PgBouncer,
+    ## while other clients of the same PgBouncer run long statements on
+    ## server connections of their own (t_cancel_pgbouncer.nim).
+    pid*: int ## the server process that ran the batch's statement
+    otherPids*: seq[int] ## the server processes running the other clients'
+    otherRunningAtDeadline*: int ## the others' statements still running
+                                   ## right after the batch's deadline
+    raised*: Raised ## what the batch raised
+    drain*: DrainRecord ## its drain's record, once the drain had ended
+    stateAfter*: string ## its server process's state afterwards
+    others*: seq[string] ## what each other client's statement returned
+    next*: string ## the next batch on the connection
+
+  BouncerControlSeen* = object
+    ## The negative controls of t_cancel_pgbouncer.nim.
+    clientPid*: int           ## the process id a client sees through PgBouncer
+    serverPid*: int           ## the server process that ran its statement
+    clientPidIsAServer*: bool ## a server process has the id the client sees
+    byClientPid*: string      ## what `pg_cancel_backend` of that id returned
+    afterClientPid*: string   ## what the client's statement returned then
+    otherPid*: int            ## the server process another client's statement ran on
+    byOtherPid*: string       ## what `pg_cancel_backend` of that process returned
+    otherRaised*: Raised      ## what that client's statement raised then
+
 const
   SslRequestCode* = 80877103'i64    ## an SSLRequest's code
   CancelRequestCode* = 80877102'i64 ## a CancelRequest's code

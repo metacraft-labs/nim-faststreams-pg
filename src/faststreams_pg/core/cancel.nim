@@ -120,7 +120,10 @@
 ## triggered meanwhile; and in the core, `callbacks_after_abandon` lets a
 ## batch's step go on calling its row callbacks and notification handlers
 ## after a release or its `Canceller` asked for it to be abandoned
-## (core/connection.nim, `abandonAsked`).
+## (core/connection.nim, `abandonAsked`); and `cancel_other_connection`
+## sends a batch's cancel with the cancel key of another connection, the
+## one this thread created most recently that is still open
+## (`createCancelConnection`).
 
 import std/[monotimes, options, strutils, times]
 import ../private/libpq
@@ -327,7 +330,12 @@ proc createCancelConnection(d: Drain): PGcancelConn =
     d.endDrain(false, "the connection failed before its cancel request " &
                "could be sent")
     return PGcancelConn(nil)
-  result = PQcancelCreate(c.libpqConn)
+  var keyed = c
+  when defined(faststreamsPgTestSwitches):
+    # The fault `cancel_other_connection` (module header, TEST BUILDS): the
+    # cancel carries another connection's cancel key.
+    keyed = otherConnectionForCancel(c)
+  result = PQcancelCreate(keyed.libpqConn)
   if result.isNil:
     d.endDrain(false, "libpq could not allocate a cancel connection")
   elif PQcancelStatus(result) == CONNECTION_BAD:

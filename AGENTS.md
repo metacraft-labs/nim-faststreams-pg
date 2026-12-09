@@ -55,7 +55,7 @@ They run `just lint` and check commit messages for private references.
 
 - The complete suite (`just test`) took about fourteen minutes on a clean
   checkout when last measured: three and a half minutes compiling, and
-  eleven running the thirty-one test programs, which include the deadline
+  eleven running the thirty-two test programs, which include the deadline
   scenarios on every adapter with their fault runs (`t_deadlines`, about
   three and a half minutes), the scenarios of a row callback that releases
   or closes its connection, whose fault runs each wait out three 10-second
