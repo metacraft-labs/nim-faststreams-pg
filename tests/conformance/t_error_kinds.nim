@@ -30,7 +30,10 @@
 ## 5. pools that refuse to serve: `acquire` on a pool never started and on
 ##    a withheld one, and `start`, then `acquire`, on a pool whose self-test
 ##    fails (its target cannot be reached): `PgPoolRefused`, without a
-##    SQLSTATE, the reason in the message;
+##    SQLSTATE, the reason in the message; the reason the pool records is
+##    the connection error's message, without the async traceback
+##    std/asyncdispatch appends to it in these builds, and the refusal of
+##    `acquire` carries it whole;
 ## 6. a pool of one connection, lent, whose `acquire` waits out its acquire
 ##    timeout of 100 ms: `PgDeadlineExceeded`, without a SQLSTATE;
 ## 7. programming errors: `LISTEN` on a `txUnnamed` connection; inside a row
@@ -72,8 +75,10 @@
 ## `server_as_connection` (a statement the server rejects raised as a
 ## `PgConnectionError`) fails 4; and `connection_without_sqlstate` (a
 ## `PgConnectionError` without its SQLSTATE) fails 1, 2, 3 and 8's
-## `acquire`. Each leaves the other scenarios and the vacuity guards
-## passing. And `FASTSTREAMS_PG_TEST_CANCEL=ignore_canceller` (a `Canceller`
+## `acquire`; and `keep_traceback` (the self-test's reason keeps that
+## traceback) fails 5 on std/asyncdispatch only, the adapter that appends
+## one. Each leaves the other scenarios and the vacuity guards passing.
+## And `FASTSTREAMS_PG_TEST_CANCEL=ignore_canceller` (a `Canceller`
 ## triggered without waking its batches) fails 10, whose batch then
 ## returns, on both adapters that run it, and leaves the others passing.
 ##
@@ -138,6 +143,7 @@ type
     unreachable, dropped, closed: Seen
     query, rejected, aborted: Seen
     notStarted, withheld, failedStart, failedAcquire: Seen
+    failedReason: string ## the reason the pool of 5 whose self-test failed records
     deadline: Seen
     listen, batchInUse, waitInUse, nullAsInt, textAsInt: Seen
     policyAtStart, policyAtAcquire: Seen
@@ -271,6 +277,7 @@ proc scenarios(a: ConformanceAdapter; target, nowhere: string;
     held.close()
     let failing = a.newPool(name & "-self-test", nowhere, session, 1)
     result.failedStart = seen("start", proc () = a.start(failing))
+    result.failedReason = failing.refused
     result.failedAcquire = seen("acquire", proc () =
       discard a.acquire(failing))
     failing.close()
@@ -444,6 +451,11 @@ try:
         check run.failedStart.says("failed its self-test: cannot connect")
         check run.failedAcquire.isKind("PgPoolRefused")
         check run.failedAcquire.says("refuses to serve: cannot connect")
+        checkpoint "the recorded reason: " & run.failedReason
+        check run.failedReason.startsWith(
+            "cannot connect: cannot connect to PostgreSQL (")
+        check "Async traceback" notin run.failedReason
+        check run.failedAcquire.says("refuses to serve: " & run.failedReason)
       test testName(run.adapter, deadlineTest):
         checkpoint $run.deadline
         check run.deadline.isKind("PgDeadlineExceeded")
@@ -502,6 +514,7 @@ if not isChild():
   type Fault = tuple
     name: string
     breaks: seq[string] ## the scenarios whose tests it must fail
+    only: string ## the one adapter on which it fails them; "" for every one
 
   type FaultRun = tuple
     switch: string ## the variable that sets it
@@ -509,13 +522,18 @@ if not isChild():
 
   let faults: seq[FaultRun] = @[
     (switch: errorsSwitch, fault: (name: "outside", breaks: @[refusedTest,
-        deadlineTest, policyStartTest, policyAcquireTest, batchDeadlineTest])),
+        deadlineTest, policyStartTest, policyAcquireTest, batchDeadlineTest],
+        only: "")),
     (switch: errorsSwitch, fault: (name: "server_as_connection",
-                                   breaks: @[rejectedTest])),
+                                   breaks: @[rejectedTest], only: "")),
     (switch: errorsSwitch, fault: (name: "connection_without_sqlstate",
-     breaks: @[unreachableTest, droppedTest, closedTest, policyAcquireTest])),
+     breaks: @[unreachableTest, droppedTest, closedTest, policyAcquireTest],
+     only: "")),
+    (switch: errorsSwitch, fault: (name: "keep_traceback",
+                                   breaks: @[refusedTest],
+                                   only: "asyncdispatch")),
     (switch: cancelSwitch, fault: (name: "ignore_canceller",
-                                   breaks: @[cancellerTest]))]
+                                   breaks: @[cancellerTest], only: ""))]
   var testCount = 0
   for a in adapters(): testCount += a.scenarioTests.len
 
@@ -531,7 +549,8 @@ if not isChild():
         let adapter = a.name
         for scenario in a.scenarioTests:
           let name = testName(adapter, scenario)
-          if scenario in fault.breaks:
+          if scenario in fault.breaks and
+              (fault.only.len == 0 or fault.only == adapter):
             test "killed by " & fault.name & ": " & name:
               check run.results.hasKey(name)
               check not run.results.getOrDefault(name, true)

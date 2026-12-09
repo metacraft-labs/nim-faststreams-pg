@@ -63,7 +63,10 @@
 ##   `PgConnectionError` without its SQLSTATE; and `dispatcher_unwrapped`
 ##   lets a failed call of the std/asyncdispatch dispatcher reach the
 ##   caller as the dispatcher raised it, not as a `PgConnectionError`, and
-##   skips what the adapter cleans up after it (asyncdispatch.nim, ERRORS).
+##   skips what the adapter cleans up after it (asyncdispatch.nim, ERRORS);
+##   and `keep_traceback` keeps the async traceback std/asyncdispatch
+##   appends to an error's message in the reason a pool's self-test records
+##   (core/selftest.nim, `reasonOf`).
 ## - `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` stands in for a call of the
 ##   event loop's dispatcher that the system refuses, which no test can
 ##   bring about on cue without starving the whole process of descriptors:

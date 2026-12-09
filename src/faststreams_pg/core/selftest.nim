@@ -38,11 +38,14 @@
 ## raises as `PgPoolRefused` (core/pool.nim, `finishStart`). A programming
 ## error (`PgUsageError`), and what the caller's own code raises, say
 ## nothing about the profile: they leave the self-test as they are, and
-## reach the caller of `start`.
+## reach the caller of `start`. The reason is the error's own message: in a
+## build without `-d:release`, std/asyncdispatch appends an async traceback
+## to the message of an error read from a future, which the reason leaves
+## out (`reasonOf`), so that a refusal of `acquire` does not repeat it.
 
+import std/strutils
 import ./[types, connection, procedures, rotating_target]
 when defined(faststreamsPgTestSwitches):
-  import std/strutils
   import ./verified_tls
   import ../private/test_switches
 
@@ -50,6 +53,26 @@ type
   SelfTestContext* = ref object of StepContext
     ## The context of a self-test, which ends with its verdict.
     reason*: string ## "" when the self-test passed, otherwise why it failed
+
+const AsyncTracebackHeader = "\nAsync traceback:\n"
+  ## What std/asyncdispatch writes between an error's message and the async
+  ## traceback it appends in builds without `-d:release` (`injectStacktrace`,
+  ## https://github.com/nim-lang/Nim/blob/v2.2.4/lib/pure/asyncfutures.nim).
+
+proc reasonOf(e: ref CatchableError): string =
+  ## `e`'s message, without the async traceback std/asyncdispatch may have
+  ## appended to it (module header): a pool repeats the reason in every
+  ## refusal of `acquire`, and std/asyncdispatch, appending its traceback to
+  ## that refusal in turn, takes the first such header in the message for
+  ## its own and cuts the message there.
+  result = e.msg
+  var strip = true
+  when defined(faststreamsPgTestSwitches):
+    # The fault `keep_traceback` of `FASTSTREAMS_PG_TEST_ERRORS`
+    # (private/test_switches.nim): the traceback is kept in the reason.
+    strip = switchValue(errorsSwitch) != "keep_traceback"
+  let at = result.find(AsyncTracebackHeader)
+  if strip and at >= 0: result.setLen(at)
 
 const SelfTestConnectTimeoutMs = 10_000
   ## How long each of the self-test's connections may take to open.
@@ -134,7 +157,7 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
       # which matters here because a pool repeats the reason in every
       # refusal of `acquire`.
       letPolicyRefusalEscape(e)
-      ctx.reason = "cannot connect: " & e.msg
+      ctx.reason = "cannot connect: " & reasonOf(e)
       return
     var holders: seq[PgConnection] = @[]
     var reason = ""
@@ -161,7 +184,7 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
           if notMoved != nil:
             reason = "a named statement does not survive a move to another server connection " &
                      "(is prepared-statement support off, max_prepared_statements = 0?): " &
-                     notMoved.msg
+                     reasonOf(notMoved)
             break
           if second != first:
             reason = ""
@@ -176,13 +199,13 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
                    first & ", " & second & "): this is a transaction pool, not a session"
     except PgServerError as e:
       # A statement of the self-test failed (`serverPid`, `holdServer`).
-      reason = e.msg
+      reason = reasonOf(e)
     except PgConnectionError as e:
       # A holder that cannot connect, which a re-resolution in the middle of
       # the self-test can point at a string the verified-TLS policy refuses,
       # or a connection lost meanwhile.
       letPolicyRefusalEscape(e)
-      reason = e.sqlState & " " & e.msg
+      reason = e.sqlState & " " & reasonOf(e)
     finally:
       a.closeConnection()
       for h in holders: h.closeConnection()
