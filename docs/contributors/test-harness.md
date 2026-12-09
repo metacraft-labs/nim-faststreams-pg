@@ -45,7 +45,12 @@ needs (`bouncers`), standard or not. A `BouncerSpec` with
 `poolMode = sessionPooling` starts an instance in session pooling, where a
 client keeps one server connection for as long as it stays connected; the
 profile tests use one to show that a profile meant for transaction pooling
-fails its self-test there.
+fails its self-test there. A `BouncerSpec` with a `poolSize` gives each of
+its pools that many server connections (`default_pool_size`; 10 unless
+given); with 1, every client's transactions take the one server connection
+in turn, which the test of a cancel racing the end of a batch needs, so
+that the next client's statement runs on the server connection the cancel
+was meant for.
 
 ## Requiring a password
 

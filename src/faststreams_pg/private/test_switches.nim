@@ -167,6 +167,12 @@
 ##   most recently that is still open, instead of its own, so that the
 ##   request reaches whatever that connection runs
 ##   (core/cancel.nim, `createCancelConnection`);
+##   `cancel_unawaited` sends every cancel from a helper thread, and
+##   counts it completed as soon as that thread has started, so that a
+##   drain keeps its connection once the batch has been read to its end
+##   while the cancel request may still be on its way to the server, where
+##   it can cancel the connection's next statement (core/cancel.nim,
+##   `startCancelThread`);
 ##   `raising_callback_frees` frees the connection of a batch whose row
 ##   callback or notification handler raised, with the rest of the batch
 ##   unread, instead of abandoning and draining the batch (core/batch.nim,

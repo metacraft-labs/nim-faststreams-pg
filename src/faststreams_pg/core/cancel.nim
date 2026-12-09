@@ -123,7 +123,10 @@
 ## (core/connection.nim, `abandonAsked`); and `cancel_other_connection`
 ## sends a batch's cancel with the cancel key of another connection, the
 ## one this thread created most recently that is still open
-## (`createCancelConnection`).
+## (`createCancelConnection`); and `cancel_unawaited` sends every cancel
+## from a helper thread and keeps the connection once the batch is read to
+## its end, without waiting for the cancel to complete
+## (`startCancelThread`).
 
 import std/[monotimes, options, strutils, times]
 import ../private/libpq
@@ -450,6 +453,7 @@ proc abandon*(r: BatchRun): Drain =
     # BUILDS).
     if switchValue(cancelSwitch) == "no_cancel": cancel = false
     if switchValue(cancelSwitch) == "cancel_on_loop": offLoop = false
+    if switchValue(cancelSwitch) == "cancel_unawaited": offLoop = true
   if not cancel: result.cancelDone = true
   elif offLoop: result.prepareOffLoopCancel()
   else: result.startCancel()
@@ -509,6 +513,12 @@ proc startCancelThread*(d: Drain; wake: WakeProc; wakeCtx: pointer) =
   oc.started = true
   d.cancelSent = true
   inc d.c.counters.cancelsSent
+  when defined(faststreamsPgTestSwitches):
+    # The fault `cancel_unawaited` (module header, TEST BUILDS): the cancel
+    # counts as completed once its thread has started, so the drain keeps
+    # the connection as soon as the batch has read its Sync's result, and
+    # the thread's request may reach the server after that.
+    if switchValue(cancelSwitch) == "cancel_unawaited": d.cancelDone = true
 
 proc receive*(oc: OffLoopCancel): bool =
   ## Takes the helper thread's result from the channel, once the loop was

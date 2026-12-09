@@ -21,8 +21,12 @@
 ## Those three are the standard instances every run starts. A test that needs
 ## another kind passes a spec of its own in its `HarnessConfig`: one in
 ## session pooling (`poolMode = sessionPooling`), where a client keeps one
-## server connection for as long as it stays connected, or one that requires
-## passwords (`auth = scramAuth`, below).
+## server connection for as long as it stays connected; one that requires
+## passwords (`auth = scramAuth`, below); or one whose pools hold fewer
+## server connections than the standard 10 (`poolSize`, PgBouncer's
+## `default_pool_size`), such as a single one, which every client's
+## transactions then take in turn while the other clients wait in
+## PgBouncer's queue.
 ##
 ## PgBouncer connects to the clusters over their Unix sockets, where the
 ## clusters trust every connection, so it never needs a password of its own
@@ -57,6 +61,8 @@ type
     maxPreparedStatements*: int
     poolMode*: PoolMode ## Transaction pooling unless a spec says otherwise.
     auth*: BouncerAuth  ## No client authentication unless a spec says otherwise.
+    poolSize*: int      ## Server connections per pool (`default_pool_size`);
+                        ## 0 for the standard 10.
 
   Bouncer* = object
     spec*: BouncerSpec
@@ -76,6 +82,8 @@ const
     BouncerSpec(name: "tx2", maxPreparedStatements: 2),
     BouncerSpec(name: "tx0", maxPreparedStatements: 0)]
     ## The instances every run starts (see the module comment).
+  standardPoolSize = 10
+    ## The server connections per pool of an instance whose spec gives none.
   adminDatabase* = "pgbouncer"
     ## PgBouncer's console.
   minimumVersion = (1, 23)
@@ -152,7 +160,8 @@ proc writeConfig(b: var Bouncer; clusters: openArray[PgCluster];
     "pool_mode = " & $b.spec.poolMode,
     "max_prepared_statements = " & $b.spec.maxPreparedStatements,
     "max_client_conn = 200",
-    "default_pool_size = 10",
+    "default_pool_size = " & $(if b.spec.poolSize > 0: b.spec.poolSize
+    else: standardPoolSize),
     "client_tls_sslmode = allow",
     "client_tls_key_file = " & tls.serverKey,
     "client_tls_cert_file = " & tls.serverCert]

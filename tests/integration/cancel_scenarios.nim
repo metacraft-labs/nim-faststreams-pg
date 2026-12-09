@@ -186,6 +186,31 @@ type
     byOtherPid*: string       ## what `pg_cancel_backend` of that process returned
     otherRaised*: Raised      ## what that client's statement raised then
 
+  RaceIteration* = object
+    ## One iteration of t_cancel_race.nim: client A's batch, whose deadline
+    ## races the batch's end, then the next statement on the same server
+    ## connection.
+    deadlineMs*: float ## A's deadline, from the start of its batch
+    aValue*: string ## what A's batch returned, or what it raised
+    aPid*: int ## the server process A's batch ran on, when it returned
+    cancelSent*: bool ## a cancel was sent for A's batch
+    drain*: DrainRecord ## A's drain, after a deadline
+    next*: string ## what the next statement returned, or what it raised
+    nextPid*: int ## the server process it ran on, when it returned
+    after*: string ## A's next batch: what it returned, or what it raised
+
+  RaceSeen* = object
+    ## The iterations of t_cancel_race.nim on one target.
+    calibratedMs*: float ## how long A's batch takes, with no deadline
+    iterations*: seq[RaceIteration]
+
+  RaceControlSeen* = object
+    ## The negative control of t_cancel_race.nim.
+    pid*: int           ## the server process A's batch reported
+    nextPid*: int       ## the server process the next client's statement ran on
+    cancelled*: string  ## what `pg_cancel_backend` of A's process returned
+    nextRaised*: Raised ## what the next client's statement raised then
+
 const
   SslRequestCode* = 80877103'i64    ## an SSLRequest's code
   CancelRequestCode* = 80877102'i64 ## a CancelRequest's code

@@ -10,7 +10,7 @@
 ## Stand-ins: none here; the relay a scenario is given is one
 ## (tests/helpers/relay.nim), and the test program that uses it says why.
 
-import std/[asyncdispatch, monotimes, os, strutils, times]
+import std/[algorithm, asyncdispatch, monotimes, os, random, strutils, times]
 import faststreams_pg/asyncdispatch
 import faststreams_pg/core/connection
 import faststreams_pg/private/test_switches
@@ -578,6 +578,113 @@ proc bouncerControls*(target: string; profile: PoolProfile;
     discard waitFor bFut
   except CatchableError as e:
     result.otherRaised = raisedBy(e)
+  a.close()
+  b.close()
+  observer.close()
+
+proc pidAndName(value: string; name: string): int =
+  ## The server process id of a value "<pid> <name>" a race statement
+  ## returned; 0 when the value is not of that form.
+  let parts = value.split(' ')
+  if parts.len == 2 and parts[1] == name:
+    try:
+      result = parseInt(parts[0])
+    except ValueError:
+      discard
+
+proc raceStatement(name: string; sleepSeconds: float): string =
+  ## A statement of t_cancel_race.nim: it sleeps, then returns its server
+  ## process's id and `name`.
+  "SELECT pg_backend_pid()::text || ' " & name & "' FROM pg_sleep(" &
+    $sleepSeconds & ")"
+
+proc cancelRace*(aTarget: string; profile: PoolProfile; nextTarget: string;
+                 iterations: int; seed: int64): RaceSeen =
+  ## The race of t_cancel_race.nim. Client A, a pool of one connection to
+  ## `aTarget`, runs a batch that sleeps 20 ms with a deadline drawn
+  ## around the batch's own duration (calibrated first, with no deadline).
+  ## The next statement on the same server connection is another client's,
+  ## connected to `nextTarget` and started at once, which PgBouncer runs
+  ## once A's transaction has ended; or, with `nextTarget` empty, A's own
+  ## next statement, started right after A's batch ended, which waits for
+  ## its drain. Either sleeps, so that a cancel that reaches it finds it
+  ## running. Then A runs one more batch, with a deadline of 5 s.
+  var rng = initRand(seed)
+  let p = newPgPool("race-" & $seed, aTarget, profile, maxSize = 1)
+  waitFor p.start()
+  let other =
+    if nextTarget.len > 0: waitFor connectPg(nextTarget, profile)
+    else: nil
+  let nextSleep = if other != nil: 0.2 else: 0.05
+  var durations: seq[float]
+  block calibrate:
+    let c = waitFor p.acquire(deadlineIn(ms(5000)))
+    for i in 0 ..< 10:
+      let started = getMonoTime()
+      discard waitFor c.query(raceStatement("calibration", 0.02))
+      durations.add msSince(started)
+    p.release(c)
+  durations.sort()
+  result.calibratedMs = durations[durations.len div 2]
+  for i in 0 ..< iterations:
+    var it: RaceIteration
+    let aName = "a" & $i
+    let nextName = "next" & $i
+    it.deadlineMs = result.calibratedMs * rng.rand(0.4 .. 1.2)
+    try:
+      let c = waitFor p.acquire(deadlineIn(ms(5000)))
+      let sentBefore = p.stats.cancelsSent
+      let fut = c.query(raceStatement(aName, 0.02),
+          deadline = deadlineIn(initDuration(
+              microseconds = int64(it.deadlineMs * 1000))))
+      var nextFut: Future[PgResult] = nil
+      if other != nil:
+        # A moment after A's batch was sent, so that PgBouncer has linked
+        # A to the server connection and queues the other client behind it.
+        waitFor sleepAsync(3)
+        nextFut = other.query(raceStatement(nextName, nextSleep))
+      it.aValue = firstValue(fut)
+      it.aPid = pidAndName(it.aValue, aName)
+      it.cancelSent = p.stats.cancelsSent > sentBefore
+      if nextFut == nil:
+        nextFut = c.query(raceStatement(nextName, nextSleep))
+      it.next = firstValue(nextFut)
+      it.nextPid = pidAndName(it.next, nextName)
+      discard eventually(proc (): bool = not c.draining, 5.0)
+      if it.aPid == 0: it.drain = c.lastDrain
+      try:
+        let after = waitFor c.query("SELECT 'after " & $i & "'",
+                                    deadline = deadlineIn(ms(5000)))
+        it.after = after.rows[0].values[0].get("NULL")
+      except CatchableError as e:
+        it.after = "raised " & $raisedBy(e)
+      p.release(c)
+    except CatchableError as e:
+      it.after = "raised " & $raisedBy(e)
+    result.iterations.add it
+  if other != nil: other.close()
+  p.close()
+
+proc raceControl*(aTarget: string; profile: PoolProfile; nextTarget,
+                  observerTarget, tag: string): RaceControlSeen =
+  ## The negative control of t_cancel_race.nim: A's batch returns the
+  ## server process it ran on; then another client's statement, which
+  ## sleeps 1 s, runs on the same server connection, and the observer sends
+  ## `pg_cancel_backend` of A's process once it runs.
+  let observer = waitFor connectPg(observerTarget, session)
+  let a = waitFor connectPg(aTarget, profile)
+  let b = waitFor connectPg(nextTarget, profile)
+  result.pid = pidAndName(firstValue(a.query(raceStatement("a", 0.0))), "a")
+  let bFut = b.query("SELECT pg_backend_pid() AS " & tag & " FROM pg_sleep(1)")
+  discard eventually(proc (): bool = observer.runningPid(tag) > 0, 1.0)
+  result.nextPid = observer.runningPid(tag)
+  let r = waitFor observer.query(statement(
+      "SELECT pg_cancel_backend($1)::text", [Int4Oid]), [param(result.pid)])
+  result.cancelled = r.rows[0].values[0].get("NULL")
+  try:
+    discard waitFor bFut
+  except CatchableError as e:
+    result.nextRaised = raisedBy(e)
   a.close()
   b.close()
   observer.close()
