@@ -78,6 +78,30 @@ type
     connectionFirst*: int64 ## the first message's code of the connection
     cancelFirst*: int64 ## and of the cancel connection
 
+  AbandonSeen* = object
+    ## A batch running `pg_sleep(3)` that its caller abandons, without a
+    ## deadline, on a pool of one connection.
+    pid*: int ## the server process that ran its statement
+    raised*: Raised ## what the batch's future ended with
+    endedAfterMs*: float ## from abandoning it until its future ended
+    idleInGrace*: bool ## that server process was idle within the
+                         ## cancel grace period
+    drain*: DrainRecord
+    back*: bool ## the same connection came back to the pool
+    serves*: bool ## and served the next batch
+
+  LateCancelSeen* = object
+    ## A batch given a `Canceller` that is triggered while the batch waits
+    ## for an earlier batch's drain (t_abandonment.nim).
+    drainingBefore*: bool ## the connection drained when the batch started
+    raised*: Raised ## what the batch raised
+    created*: bool ## its statement ran: the temporary table exists
+
+  ControlSeen* = object
+    ## A batch whose future is dropped without any of the ways to abandon it.
+    pid*: int
+    runningLater*: bool ## its statement still ran 300 ms later
+
 const
   SslRequestCode* = 80877103'i64    ## an SSLRequest's code
   CancelRequestCode* = 80877102'i64 ## a CancelRequest's code

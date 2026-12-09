@@ -157,10 +157,14 @@ type
     ## `sqlState` is empty.
 
   PgCancelled* = object of PgError
-    ## The caller abandoned a batch. Nothing raises it yet: the library
-    ## cannot yet abandon a batch on the caller's word. A cancelled chronos
-    ## future ends as cancelled, with chronos's own `CancelledError`, which
-    ## is not a library error. `sqlState` is empty.
+    ## The caller abandoned a batch: through the `Canceller` it gave the
+    ## batch (core/cancel.nim), or by releasing its connection while the
+    ## batch was in flight. The batch is cancelled on the server and read to
+    ## its end before the connection is used again, as after a deadline
+    ## (module header, DEADLINES), and may have run all, some or none of its
+    ## statements. A cancelled chronos future ends as cancelled, with
+    ## chronos's own `CancelledError`, which is not a library error.
+    ## `sqlState` is empty.
 
   PgResultTooLarge* = object of PgError
     ## An owned result grew past the pool's limit on its size. Nothing
@@ -324,6 +328,11 @@ proc deadlineExceeded*(msg: string): ref PgDeadlineExceeded =
     # The fault `outside`, as in `poolRefused`.
     raiseOutsideOnFault(msg)
   newException(PgDeadlineExceeded, msg)
+
+proc cancelledError*(msg: string): ref PgCancelled =
+  ## A `PgCancelled`, whose message says how the caller abandoned the
+  ## batch.
+  newException(PgCancelled, msg)
 
 proc usageError*(msg: string): ref PgUsageError =
   ## A `PgUsageError`, whose message says what was misused.

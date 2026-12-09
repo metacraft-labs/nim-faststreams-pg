@@ -137,7 +137,14 @@
 ##   starts a batch on a draining connection without waiting for the drain
 ##   to end, and `release_at_once` gives a draining connection back to its
 ##   pool at once instead of when its drain ends (asyncdispatch.nim and
-##   chronos.nim, DEADLINES).
+##   chronos.nim, DEADLINES), and `release_ignores_flight` gives a
+##   connection whose batch is in flight back to its pool at once, its batch
+##   left as it is, instead of abandoning the batch (ABANDONING A BATCH);
+##   and in the core, `ignore_canceller` triggers a `Canceller` without
+##   waking the batches it was given, and `canceller_checked_early` looks
+##   at a batch's `Canceller` only before the batch waits for an earlier
+##   drain, as the adapters once did, so that one triggered meanwhile is
+##   missed (core/cancel.nim, asyncdispatch.nim, chronos.nim).
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"

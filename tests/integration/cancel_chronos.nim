@@ -182,3 +182,92 @@ proc grace*(relayTarget, observerTarget: string; r: Relay;
     echo "    the replacement failed: ", raisedBy(e)
   p.close()
   observer.close()
+
+proc abandoned(target, observerTarget, tag: string; releases: bool;
+               abandon: proc (p: PgPool; c: PgConnection;
+                              fut: Future[seq[Outcome]].Raising(
+                                  [CatchableError]);
+                              canceller: Canceller)): AbandonSeen =
+  ## A batch running `pg_sleep(3)` on a pool of one connection, which
+  ## `abandon` abandons once the server runs it (t_abandonment.nim); the
+  ## connection is then released, unless `abandon` `releases` it.
+  let observer = waitFor connectPg(observerTarget, session)
+  let p = newPgPool("abandon-" & tag, target, session, maxSize = 1)
+  waitFor p.start()
+  let c = waitFor p.acquire()
+  let canceller = newCanceller()
+  let fut = c.runBatch(@[item(statement("SELECT pg_sleep(3) AS " & tag))],
+                       canceller = canceller)
+  var endedAt: MonoTime
+  fut.addCallback(proc (udata: pointer) {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      endedAt = getMonoTime())
+  discard eventually(proc (): bool = observer.runningPid(tag) > 0, 2.0)
+  result.pid = observer.runningPid(tag)
+  let abandonedAt = getMonoTime()
+  abandon(p, c, fut, canceller)
+  if eventually(proc (): bool = fut.finished, 5.0):
+    if fut.cancelled:
+      result.raised = Raised(kind: "CancelledError")
+    else:
+      try:
+        discard waitFor fut
+      except CatchableError as e:
+        result.raised = raisedBy(e)
+    result.endedAfterMs = msBetween(abandonedAt, endedAt)
+  else:
+    result.raised = Raised(kind: "nothing: the batch's future did not end")
+  let pid = result.pid
+  result.idleInGrace = pid > 0 and eventually(proc (): bool =
+    observer.stateOf(pid) == "idle", DefaultCancelGraceMs / 1000)
+  if not releases: p.release(c) # while it drains: taken back once drained
+  result.back = eventually(proc (): bool = p.stats.idle == 1, 5.0)
+  result.drain = c.lastDrain
+  try:
+    let again = waitFor p.acquire(deadlineIn(1000.milliseconds))
+    result.serves = again == c and
+        (waitFor again.query("SELECT 'served'")).rows[0].values[0] ==
+        some("served")
+    p.release(again)
+  except CatchableError as e:
+    echo "    the next acquire failed: ", raisedBy(e)
+  p.close()
+  observer.close()
+
+proc byCanceller*(target, observerTarget, tag: string): AbandonSeen =
+  ## The batch's `Canceller` is triggered (t_abandonment.nim).
+  abandoned(target, observerTarget, tag, false, proc (p: PgPool;
+      c: PgConnection; fut: Future[seq[Outcome]].Raising([CatchableError]);
+      canceller: Canceller) = canceller.cancel())
+
+proc byRelease*(target, observerTarget, tag: string): AbandonSeen =
+  ## The batch's connection is released while it runs (t_abandonment.nim).
+  abandoned(target, observerTarget, tag, true, proc (p: PgPool;
+      c: PgConnection; fut: Future[seq[Outcome]].Raising([CatchableError]);
+      canceller: Canceller) = p.release(c))
+
+proc byCancelledFuture*(target, observerTarget, tag: string): AbandonSeen =
+  ## The batch's chronos future is cancelled (t_abandonment.nim).
+  abandoned(target, observerTarget, tag, false, proc (p: PgPool;
+      c: PgConnection; fut: Future[seq[Outcome]].Raising([CatchableError]);
+      canceller: Canceller) = fut.cancelSoon())
+
+proc cancelledWhileDraining*(target, tag: string): LateCancelSeen =
+  ## The batch of t_abandonment.nim whose `Canceller` is triggered while it
+  ## waits for the drain of an earlier batch, whose deadline passed; its
+  ## statement would create a temporary table.
+  let c = waitFor connectPg(target, session)
+  discard settle(c.runBatch(@[item(statement(sleepTag(tag)))],
+                            deadlineIn(200.milliseconds)))
+  result.drainingBefore = c.draining
+  let canceller = newCanceller()
+  let probe = "probe_" & tag
+  let fut = c.runBatch(@[item(Statement(sql: "CREATE TEMP TABLE " & probe &
+                                        " ()"))], canceller = canceller)
+  canceller.cancel() # while the batch waits for the drain
+  result.raised = settle(fut)
+  discard eventually(proc (): bool = not c.draining, 3.0)
+  let r = waitFor c.query("SELECT (to_regclass('pg_temp." & probe &
+                          "') IS NOT NULL)::text")
+  result.created = r.rows[0].values[0].get == "true"
+  c.close()

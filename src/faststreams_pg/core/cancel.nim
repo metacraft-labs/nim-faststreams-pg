@@ -59,6 +59,21 @@
 ## when the grace period ends first. The drain has `ended` once it kept the
 ## connection (`kept`) or closed it.
 ##
+## ABANDONING A BATCH. Besides its deadline, a caller abandons a batch in
+## one of two ways, each of which takes the batch to the same drain: it
+## triggers the `Canceller` it gave the batch (`cancel`), for instance when
+## its own client has gone; or it releases the batch's connection while the
+## batch is in flight, for instance while it unwinds an exception. Either
+## fails the batch with `PgCancelled`. (On chronos, cancelling the batch's
+## future abandons it too, and the future ends as cancelled.) A `Canceller`
+## can be given to any number of batches, at once or one after another;
+## once triggered it stays so, and a batch given it afterwards fails at once,
+## before anything is sent. It reaches each batch in flight through the
+## batch's adapter (`CancelListener`, `wake`), which abandons the batch once
+## its own step has returned: `cancel` may be called from a row callback,
+## inside that step. A `Canceller` belongs to the thread that created it, as
+## connections do (core/ownership.nim).
+##
 ## COUNTERS (core/pool.nim, COUNTERS): a drain counts its connection in
 ## `draining` while it lasts, a cancel it sends in `cancelsSent`, and a
 ## connection it closes in `closedAfterCancel`; what it read is kept on the
@@ -68,11 +83,15 @@
 ## `no_drain` lets the connection be used again as soon as its cancel has
 ## completed, with the rest of the batch unread; `no_cancel` sends no
 ## cancel, and only reads the rest of the batch; `keep_after_grace` keeps a
-## connection whose drain did not end within the grace period.
+## connection whose drain did not end within the grace period; and
+## `ignore_canceller` triggers a `Canceller` without waking the batches it
+## was given; and `canceller_checked_early` looks at a batch's `Canceller`
+## only before the batch waits for an earlier drain, and lets a batch
+## subscribe to a canceller triggered already without waking it.
 
 import std/[monotimes, options, strutils, times]
 import ../private/libpq
-import ./[connection, batch]
+import ./[connection, batch, ownership]
 when defined(faststreamsPgTestSwitches):
   import ../private/test_switches
 
@@ -102,6 +121,64 @@ type
     ended: bool
     kept: bool ## it ended with the connection kept
     reason: string ## why it closed the connection
+
+type
+  CancelListener* = ref object of RootObj
+    ## A batch in flight that a `Canceller` abandons, as its adapter holds it
+    ## (module header, ABANDONING A BATCH).
+
+  Canceller* = ref object
+    ## Abandons the batches it was given, once it is triggered (`cancel`):
+    ## each fails with `PgCancelled`, and is cancelled on the server and read
+    ## to its end before its connection is used again (module header,
+    ## ABANDONING A BATCH).
+    cancelled: bool
+    listeners: seq[CancelListener]
+    owner: Owner
+
+method wake*(l: CancelListener) {.base, gcsafe, raises: [].} =
+  ## The `Canceller` the batch was given was triggered: the adapter abandons
+  ## the batch once its step has returned. It raises nothing, so that
+  ## `cancel` reaches every batch.
+  discard
+
+proc newCanceller*(): Canceller =
+  ## A `Canceller`, not triggered, for the calling thread (module header,
+  ## ABANDONING A BATCH).
+  Canceller(owner: currentOwner())
+
+proc cancel*(c: Canceller) =
+  ## Triggers the canceller: every batch in flight that was given it fails
+  ## with `PgCancelled`, and a batch given it later fails at once, before
+  ## anything is sent. Does nothing more the second time. Raises
+  ## `PgUsageError` on another thread than the one that created it.
+  checkOwner(c.owner, "the canceller")
+  if c.cancelled: return
+  c.cancelled = true
+  when defined(faststreamsPgTestSwitches):
+    # The fault `ignore_canceller` (module header, TEST BUILDS).
+    if switchValue(cancelSwitch) == "ignore_canceller": return
+  let listeners = move(c.listeners)
+  for l in listeners: l.wake()
+
+proc cancelled*(c: Canceller): bool = c.cancelled
+  ## The canceller was triggered.
+
+proc listen*(c: Canceller; l: CancelListener) =
+  ## Has `cancel` wake `l`, a batch in flight that was given the canceller;
+  ## wakes it at once when the canceller was triggered already, so that no
+  ## batch misses it.
+  var late = c.cancelled
+  when defined(faststreamsPgTestSwitches):
+    # The fault `canceller_checked_early` (module header, TEST BUILDS).
+    if switchValue(cancelSwitch) == "canceller_checked_early": late = false
+  if late: l.wake()
+  else: c.listeners.add l
+
+proc unlisten*(c: Canceller; l: CancelListener) =
+  ## The batch `l` stands for has ended: `cancel` no longer wakes it.
+  for i in countdown(c.listeners.high, 0):
+    if c.listeners[i] == l: c.listeners.del(i)
 
 proc noNeed(): Need = Need(wait: waitNone, fd: -1)
 

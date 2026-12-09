@@ -72,6 +72,17 @@
 ## `acquire` takes a deadline too, and waits for a connection until then, or
 ## for the pool's acquire timeout when it is given none.
 ##
+## ABANDONING A BATCH (core/cancel.nim, ABANDONING A BATCH). A caller also
+## abandons a batch by triggering the `Canceller` it gave it, or by
+## releasing its connection while the batch is in flight; std/asyncdispatch
+## futures cannot be cancelled. Either fails the batch's future with
+## `PgCancelled`, in the turn of the loop in which it happens, and the batch
+## is cancelled and drained as after a deadline; a release is finished once
+## the drain has ended. The batch in flight is kept on its connection's
+## binding (`Flight`) for both to reach it, and is abandoned by its own
+## `runBatch`, once a step has returned, since either can happen inside a
+## step, from a row callback.
+##
 ## ERRORS. Every error its procedures raise derives from `PgError`
 ## (core/types.nim, ERRORS), besides what the caller's own code raises
 ## inside them. The dispatcher's calls raise std/asyncdispatch's and
@@ -131,10 +142,20 @@ type
     registered: bool
     pendingRead: Future[void]
     pendingWrite: Future[void]
-    drained: Future[void]  ## completed when the connection's drain ends; nil
-                           ## when it does not drain (module header, DEADLINES)
-    pendingRelease: PgPool ## the pool a release while it drained gives it
-                           ## back to, once the drain has ended
+    # Its drain and its batch in flight (module header, DEADLINES and
+    # ABANDONING A BATCH): completed when its drain ends, nil when it does
+    # not drain; the pool a release while it drained, or while its batch was
+    # in flight, gives it back to once the drain has ended; and the batch in
+    # flight on it, nil when none.
+    drained: Future[void]
+    pendingRelease: PgPool
+    flight: Flight
+
+  Flight = ref object of CancelListener
+    ## A batch in flight, which its caller can abandon (module header,
+    ## ABANDONING A BATCH).
+    abandoned: ref PgCancelled ## set once it is to be abandoned
+    woken: Future[void] ## completed then, to end the batch's wait
 
   AsyncPool = ref object of PoolBinding
     ## What a pool keeps for this adapter.
@@ -198,6 +219,23 @@ method unbind(b: AsyncBinding) =
       # it, nothing is armed on it (`disarm`), and the dispatcher only
       # forgets it.
       discard
+
+proc abandonWith(f: Flight; e: ref PgCancelled) =
+  ## Asks for the batch to be abandoned with `e` (module header, ABANDONING
+  ## A BATCH): its `runBatch` does so once its step has returned.
+  if f.abandoned != nil: return
+  f.abandoned = e
+  # `complete` queues the future's callbacks through the dispatcher's
+  # callSoon hook, a procedure variable, which Nim assumes can raise
+  # anything; the dispatcher's own hook only appends to its queue.
+  {.cast(raises: []).}:
+    if not f.woken.finished: f.woken.complete()
+
+method wake(f: Flight) =
+  f.abandonWith(cancelledError("the batch was abandoned through its " &
+                               "Canceller: it is cancelled on the server, " &
+                               "and the rest of it is read before the " &
+                               "connection is used again"))
 
 method deliver(w: AsyncWaiter; c: PgConnection) =
   # `complete` queues the future's callbacks through the dispatcher's
@@ -287,6 +325,19 @@ proc disarm(b: AsyncBinding) =
     dispatcher("register"):
       register(b.fd)
     b.registered = true
+
+proc either(a, b: Future[void]): Future[void] =
+  ## Completes once `a` or `b` completes. It adds a callback to each rather
+  ## than replacing the ones they have, which std `or` would do.
+  var ret = newFuture[void]("pg.either")
+  if a.finished or b.finished:
+    ret.complete()
+    return ret
+  a.addCallback(proc () {.gcsafe.} =
+    if not ret.finished: ret.complete())
+  b.addCallback(proc () {.gcsafe.} =
+    if not ret.finished: ret.complete())
+  ret
 
 proc readyBefore(ready, timer: Future[void]): Future[bool] =
   ## Completes with true once `ready` completes, or with false once `timer`
@@ -565,9 +616,14 @@ proc driveDrain(c: PgConnection; b: AsyncBinding; d: Drain) {.async.} =
 
 proc startDrain(c: PgConnection; b: AsyncBinding; run: BatchRun) =
   ## Abandons the batch, which sends its cancel, and starts the task that
-  ## drains it (`driveDrain`); nothing when the batch has ended.
+  ## drains it (`driveDrain`). When the batch has ended there is nothing to
+  ## drain, and a release that waited for it is finished at once.
   let d = run.abandon()
-  if d == nil: return
+  if d == nil:
+    let pool = b.pendingRelease
+    b.pendingRelease = nil
+    if pool != nil: pool.finishRelease(c)
+    return
   b.drained = newFuture[void]("pg.drained")
   asyncCheck c.driveDrain(b, d)
 
@@ -593,7 +649,8 @@ proc waitForDrain(c: PgConnection; b: AsyncBinding;
 # Batches (core/batch.nim)
 
 proc runBatch*(c: PgConnection; items: seq[BatchItem];
-               deadline = noDeadline()): Future[seq[Outcome]] {.async.} =
+               deadline = noDeadline(); canceller: Canceller = nil): Future[
+                   seq[Outcome]] {.async.} =
   ## Writes the batch's statements and a single Sync at once, then reads
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
@@ -612,11 +669,31 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
   ## or the connection is closed (module header, DEADLINES): such a batch
   ## may have run all, some or none of its statements. On a connection that
   ## is draining an earlier batch, the batch waits for the drain first.
+  ##
+  ## `canceller`, once triggered, abandons the batch the same way, and its
+  ## future fails with `PgCancelled`; so does releasing the connection while
+  ## the batch is in flight (module header, ABANDONING A BATCH). A batch
+  ## given a canceller triggered already fails at once, nothing sent.
   c.checkUse(adapterName)
+  when defined(faststreamsPgTestSwitches):
+    if switchValue(cancelSwitch) == "canceller_checked_early" and
+        canceller != nil and canceller.cancelled:
+      raise cancelledError("the batch's Canceller was triggered before it " &
+                           "started: nothing was sent")
   let b = asyncBinding(c)
   if c.draining: await c.waitForDrain(b, deadline.at)
   if deadline.at.isSome and millisUntil(deadline.at.get) <= 0:
     raise c.deadlinePassed("before the batch was sent")
+  # Checked here, after any wait for a drain, during which the canceller
+  # may have been triggered: from here to `listen`, nothing waits.
+  var early = false
+  when defined(faststreamsPgTestSwitches):
+    # The fault `canceller_checked_early` (private/test_switches.nim): the
+    # canceller is looked at only before the wait for a drain.
+    early = switchValue(cancelSwitch) == "canceller_checked_early"
+  if canceller != nil and canceller.cancelled and not early:
+    raise cancelledError("the batch's Canceller was triggered before it " &
+                         "started: nothing was sent")
   # Nothing may be armed on the socket while libpq writes the batch, or
   # reads, which it can do then too (`disarm`); a busy connection's batch
   # keeps what it armed, and `beginBatch` refuses this one.
@@ -626,11 +703,19 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
     except DispatcherError as e:
       raise c.watchLost(e)
   let run = c.beginBatch(items, deadline.at)
+  let flight = Flight(woken: newFuture[void]("pg.abandoned"))
+  b.flight = flight
+  if canceller != nil: canceller.listen(flight)
   var timer: Future[void] = nil # the deadline, one timer for the whole batch
   try:
     var readable = false
     while true:
       let need = run.step(readable)
+      if flight.abandoned != nil:
+        # Asked for during the step, from a row callback (module header,
+        # ABANDONING A BATCH).
+        c.startDrain(b, run)
+        raise flight.abandoned
       var ready, rd: Future[void] = nil
       try:
         case need.wait
@@ -650,6 +735,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
         # header, ERRORS).
         run.abort()
         raise c.watchLost(e)
+      ready = either(ready, flight.woken)
       var inTime = true
       if need.deadline.isNone:
         await ready
@@ -659,6 +745,10 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
           if remaining > 0: timer = sleepAsync(remaining)
         if timer != nil: inTime = await ready.readyBefore(timer)
         else: inTime = false
+      flight.woken.clearCallbacks() # this wait's; only this module puts any
+      if flight.abandoned != nil:
+        c.startDrain(b, run)
+        raise flight.abandoned
       if not inTime:
         # The deadline: the caller gets its error now, in this turn, and the
         # batch is cancelled and drained without it (module header,
@@ -674,6 +764,15 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
         raise c.watchLost(e)
   finally:
     if timer != nil: timer.clearCallbacks()
+    if b.flight == flight: b.flight = nil
+    if canceller != nil: canceller.unlisten(flight)
+    if b.pendingRelease != nil and not c.draining:
+      # A release asked for the batch to be abandoned, and the batch ended
+      # otherwise (its connection failed): nothing drains to finish the
+      # release, which is finished now.
+      let pool = b.pendingRelease
+      b.pendingRelease = nil
+      pool.finishRelease(c)
 
 proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam];
                deadline: Deadline): Future[PgResult] {.async.} =
@@ -942,15 +1041,29 @@ proc release*(p: PgPool; c: PgConnection) =
   ## refills in the background, and an on-demand pool opens a replacement for
   ## the first caller waiting. A connection that is draining an abandoned
   ## batch goes back to the pool once its drain has ended, and stays out of
-  ## it until then (module header, DEADLINES).
+  ## it until then (module header, DEADLINES). A connection whose batch is
+  ## still in flight is released the same way, once that batch, abandoned
+  ## by the release, has been cancelled and drained; its future fails with
+  ## `PgCancelled` (module header, ABANDONING A BATCH).
   p.checkUse(adapterName)
   c.checkUse(adapterName)
-  var later = c.draining and asyncBinding(c).drained != nil
+  let b = asyncBinding(c)
+  var inFlight = b.flight != nil
+  when defined(faststreamsPgTestSwitches):
+    # The fault `release_ignores_flight` (private/test_switches.nim).
+    if switchValue(cancelSwitch) == "release_ignores_flight": inFlight = false
+  if inFlight:
+    b.flight.abandonWith(cancelledError("the batch was abandoned by the " &
+        "release of its connection: it is cancelled on the server, and " &
+        "the rest of it is read before the connection is used again"))
+    b.pendingRelease = p # finished once the drain has ended
+    return
+  var later = c.draining and b.drained != nil
   when defined(faststreamsPgTestSwitches):
     # The fault `release_at_once` (private/test_switches.nim).
     if switchValue(cancelSwitch) == "release_at_once": later = false
   if later:
-    asyncBinding(c).pendingRelease = p # finished by `driveDrain`
+    b.pendingRelease = p # finished by `driveDrain`
     return
   p.finishRelease(c)
 

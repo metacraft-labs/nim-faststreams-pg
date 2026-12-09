@@ -22,19 +22,19 @@ which an application never calls.
 
 ## The core's modules
 
-| Module                     | Holds                                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------- |
-| `core/types.nim`           | Profiles, statements, parameters, batch items and outcomes, owned results, borrowed rows.    |
-| `core/ownership.nim`       | The thread and process an object belongs to, and the check that refuses its use elsewhere.   |
-| `core/connection.nim`      | `PgConnection`; opening one on the loop or on a helper thread; closing; notifications.       |
-| `core/batch.nim`           | The batch state machine: queueing, flushing, reading results, the record of prepared names.  |
-| `core/cancel.nim`          | Cancelling a batch on the server and reading the rest of it before its connection is reused. |
-| `core/procedures.nim`      | Procedures: what takes several connections and batches in a row, written once (below).       |
-| `core/rotating_target.nim` | Credential re-resolution, as a procedure.                                                    |
-| `core/selftest.nim`        | A pool's self-test, as a procedure.                                                          |
-| `core/pool.nim`            | `PgPool`: its bookkeeping, the decisions of acquire and release, its handshake and refill.   |
-| `core/verified_tls.nim`    | The verified-TLS policy for connection strings.                                              |
-| `core/surface.nim`         | The public interface every adapter re-exports.                                               |
+| Module                     | Holds                                                                                                         |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `core/types.nim`           | Profiles, statements, parameters, batch items and outcomes, owned results, borrowed rows.                     |
+| `core/ownership.nim`       | The thread and process an object belongs to, and the check that refuses its use elsewhere.                    |
+| `core/connection.nim`      | `PgConnection`; opening one on the loop or on a helper thread; closing; notifications.                        |
+| `core/batch.nim`           | The batch state machine: queueing, flushing, reading results, the record of prepared names.                   |
+| `core/cancel.nim`          | Cancelling a batch on the server and reading the rest of it before its connection is reused; the `Canceller`. |
+| `core/procedures.nim`      | Procedures: what takes several connections and batches in a row, written once (below).                        |
+| `core/rotating_target.nim` | Credential re-resolution, as a procedure.                                                                     |
+| `core/selftest.nim`        | A pool's self-test, as a procedure.                                                                           |
+| `core/pool.nim`            | `PgPool`: its bookkeeping, the decisions of acquire and release, its handshake and refill.                    |
+| `core/verified_tls.nim`    | The verified-TLS policy for connection strings.                                                               |
+| `core/surface.nim`         | The public interface every adapter re-exports.                                                                |
 
 ## The contract: needs
 
@@ -210,9 +210,12 @@ connection's next batch. So the library cancels it on the server and reads
 the rest of it before the connection is used again (the drain), or closes
 the connection.
 
-On chronos, cancelling a batch's future abandons the batch the same way.
-The batch's caller does not wait for any of that: at the deadline its batch
-fails with `PgDeadlineExceeded`, and a cancelled chronos future ends as
+A caller also abandons a batch by triggering the `Canceller` it gave it, or
+by releasing its connection while the batch is in flight; on chronos,
+cancelling the batch's future abandons it too. Each takes the batch to the
+same drain. The batch's caller does not wait for any of that: at the
+deadline its batch fails with `PgDeadlineExceeded`, after a `Canceller` or a
+release with `PgCancelled`, and a cancelled chronos future ends as
 cancelled. The drain goes on without the caller, under
 the adapter: on an event loop as a task of its own, which ends at the latest
 when the grace period does (below); in the blocking facade inside the call,
@@ -230,8 +233,9 @@ period.
 | closed    | `broken`, and the libpq connection finished         | nobody                                        |
 
 A connection that drains is out of its pool: a release that finds it
-draining is finished only once the drain has ended, by the adapter, which
-then gives the connection to the pool's usual release (`beginRelease`). The
+draining, or in flight (which the release abandons first), is finished only
+once the drain has ended, by the adapter, which then gives the connection
+to the pool's usual release (`beginRelease`). The
 pool still counts it open meanwhile, so an on-demand pool does not open one
 more in its place.
 
@@ -313,6 +317,31 @@ in `deadlinesExpired` and returns the `PgDeadlineExceeded` to raise, then
 `abandon`, and drives the drain it returns. When a chronos future is
 cancelled, the adapter calls `abandon` where its wait was cancelled, and
 the future ends as cancelled.
+
+### Who abandons a batch, and when
+
+The adapter keeps the batch in flight on its connection's binding, so that
+each of the other ways a caller abandons it reaches it:
+
+- **a `Canceller`**: the adapter has it wake a `CancelListener` of its own
+  while the batch is in flight (`listen`, `unlisten`); `cancel` wakes it
+  (`wake`), and the batch fails with `PgCancelled`. A `Canceller` triggered
+  before the batch starts fails it at once, nothing sent, also one
+  triggered while the batch waits for an earlier batch's drain: the adapter
+  looks at it after that wait, right before the batch starts, and `listen`
+  wakes at once a listener of a canceller triggered already. It belongs to
+  the thread that created it;
+- **a release**: `release` of a connection whose batch is in flight asks
+  for that batch to be abandoned, with `PgCancelled`, and is finished once
+  the drain has ended.
+
+Either can be triggered while the batch's own `step` runs, from a row
+callback, so neither abandons the batch there and then: each only asks for
+it, and the adapter abandons the batch after the step returns, or as soon
+as its wait is woken. The core's `step` and `abandon` therefore never run
+inside each other. The blocking facade offers neither: nothing but the call
+runs on its thread to trigger them, and a deadline is its way to abandon a
+batch.
 
 ## Errors and cancellation
 

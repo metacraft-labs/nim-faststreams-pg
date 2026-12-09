@@ -6,7 +6,7 @@ buffering and output, with adapters for `std/asyncdispatch`, chronos, nginx
 worker processes and blocking code. It is in early development: the
 repository holds the first part of the library (connections, batches, pools
 and their profiles on `std/asyncdispatch` and chronos and in a blocking
-facade, and deadlines with cancellation on all three), its build, its test
+facade, and deadlines and cancellation on all three), its build, its test
 harness and its documentation.
 
 ## This repository is public
@@ -53,12 +53,12 @@ They run `just lint` and check commit messages for private references.
 
 ## Tests
 
-- The complete suite (`just test`) took about twelve minutes on a clean
-  checkout when last measured: three and a quarter minutes compiling, and
-  eight and a half running the twenty-seven test programs, which include
+- The complete suite (`just test`) took about thirteen minutes on a clean
+  checkout when last measured: three and a half minutes compiling, and
+  nine and a quarter running the twenty-eight test programs, which include
   the deadline scenarios on every adapter with their fault runs
   (`t_deadlines`, about three and a half minutes), the build matrix's own
-  compiles (`t_adapter_matrix`, about 75 seconds) and 11 seconds of real
+  compiles (`t_adapter_matrix`, about 80 seconds) and 11 seconds of real
   timeouts in `t_offloop_connect_timeout`. It is quick enough to run in full
   before every push. While working on one test, use `just test-one NAME`.
 - Tests run through `just test` (not `repro test` or `ct test`), and their
