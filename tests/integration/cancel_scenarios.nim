@@ -97,6 +97,13 @@ type
     raised*: Raised ## what the batch raised
     created*: bool ## its statement ran: the temporary table exists
 
+  ForeignCancellerSeen* = object
+    ## A batch given a `Canceller` that another thread created
+    ## (t_abandonment.nim), then the same batch given one of this thread.
+    raised*: Raised ## what the first batch raised
+    created*: bool ## its statement ran: its temporary table exists
+    ownCreated*: bool ## the second batch's statement ran: its table exists
+
   ControlSeen* = object
     ## A batch whose future is dropped without any of the ways to abandon it.
     pid*: int
@@ -135,3 +142,15 @@ proc sleepTag*(tag: string): string =
   ## A statement that sleeps 30 s under a column alias `tag`, by which an
   ## observer finds it in `pg_stat_activity`.
   "SELECT pg_sleep(30) AS " & tag
+
+proc makeCanceller(slot: ptr Canceller) {.thread.} =
+  ## Runs on a thread of its own: creates a `Canceller`, which belongs to
+  ## that thread (src/faststreams_pg/core/cancel.nim).
+  slot[] = newCanceller()
+
+proc cancellerOfAnotherThread*(): Canceller =
+  ## A `Canceller` created on another thread, which has ended by the time
+  ## this returns: the two threads never touch it at once.
+  var t: Thread[ptr Canceller]
+  createThread(t, makeCanceller, addr result)
+  joinThread(t)

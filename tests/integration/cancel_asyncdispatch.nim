@@ -331,3 +331,24 @@ proc cancelledWhileDraining*(target, tag: string): LateCancelSeen =
                           "') IS NOT NULL)::text")
   result.created = r.rows[0].values[0].get == "true"
   c.close()
+
+proc foreignCanceller*(target, tag: string): ForeignCancellerSeen =
+  ## The batch of t_abandonment.nim given a `Canceller` another thread
+  ## created; its statement would create a temporary table. Then the same
+  ## statement, under another table's name, given a canceller of this
+  ## thread.
+  let c = waitFor connectPg(target, session)
+  let probe = "probe_" & tag
+  var ignored: MonoTime
+  result.raised = settle(c.runBatch(@[item(Statement(sql: "CREATE TEMP " &
+      "TABLE " & probe & " ()"))], canceller = cancellerOfAnotherThread()),
+      ignored)
+  let own = probe & "_own"
+  discard settle(c.runBatch(@[item(Statement(sql: "CREATE TEMP TABLE " &
+      own & " ()"))], canceller = newCanceller()), ignored)
+  let r = waitFor c.query("SELECT (to_regclass('pg_temp." & probe &
+                          "') IS NOT NULL)::text, (to_regclass('pg_temp." &
+                          own & "') IS NOT NULL)::text")
+  result.created = r.rows[0].values[0].get == "true"
+  result.ownCreated = r.rows[0].values[1].get == "true"
+  c.close()

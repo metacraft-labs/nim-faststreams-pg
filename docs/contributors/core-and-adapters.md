@@ -347,7 +347,11 @@ each of the other ways a caller abandons it reaches it:
   triggered while the batch waits for an earlier batch's drain: the adapter
   looks at it after that wait, right before the batch starts, and `listen`
   wakes at once a listener of a canceller triggered already. It belongs to
-  the thread that created it;
+  the thread that created it: `cancel` raises `PgUsageError` on another
+  thread, and `runBatch` refuses a batch given another thread's canceller
+  with `PgUsageError`, before anything is sent (`checkOwner`), since that
+  thread's `cancel` would otherwise complete the batch's future outside
+  the batch's own loop;
 - **a release**: `release` of a connection whose batch is in flight asks
   for that batch to be abandoned, with `PgCancelled`, and is finished once
   the drain has ended.

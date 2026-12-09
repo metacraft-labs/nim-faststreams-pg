@@ -181,7 +181,9 @@ type
     ## reaches the server: a connection or a pool used from a thread other
     ## than the one that created it, in a process forked from the one that
     ## created it, or through another adapter's module than the one that
-    ## created it (core/ownership.nim); a connection opened with a libpq
+    ## created it (core/ownership.nim); a `Canceller` triggered on, or given
+    ## to a batch on, another thread than the one that created it
+    ## (core/cancel.nim); a connection opened with a libpq
     ## older than 17 (core/connection.nim, THE LIBPQ FLOOR); a helper thread
     ## needed from a libpq that is not thread-safe; `LISTEN` on a connection
     ## that is not a session; a batch or a wait for notifications on a

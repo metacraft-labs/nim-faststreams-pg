@@ -83,7 +83,9 @@
 ## the drain has ended. The batch in flight is kept on its connection's
 ## binding (`Flight`) for both to reach it, and is abandoned by its own
 ## `runBatch`, once a step has returned, since either can happen inside a
-## step, from a row callback.
+## step, from a row callback. A `Canceller` belongs to the thread that
+## created it, as a connection does: a batch given another thread's is
+## refused with `PgUsageError` before anything is sent.
 ##
 ## ERRORS. Every error its procedures raise derives from `PgError`
 ## (core/types.nim, ERRORS), besides what the caller's own code raises
@@ -729,8 +731,11 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
   ## `canceller`, once triggered, abandons the batch the same way, and its
   ## future fails with `PgCancelled`; so does releasing the connection while
   ## the batch is in flight (module header, ABANDONING A BATCH). A batch
-  ## given a canceller triggered already fails at once, nothing sent.
+  ## given a canceller triggered already fails at once, nothing sent. The
+  ## canceller belongs to the thread that created it: given another
+  ## thread's, the batch fails with `PgUsageError`, nothing sent.
   c.checkUse(adapterName)
+  if canceller != nil: canceller.checkOwner()
   when defined(faststreamsPgTestSwitches):
     if switchValue(cancelSwitch) == "canceller_checked_early" and
         canceller != nil and canceller.cancelled:

@@ -31,14 +31,23 @@
 ## the batch fails with `PgCancelled`, and nothing of it was sent: the table
 ## does not exist afterwards.
 ##
+## And on each of the two adapters, a batch that would create a temporary
+## table, given a `Canceller` that another thread created (that thread has
+## ended by then): the batch fails with `PgUsageError`, its SQLSTATE empty,
+## and nothing of it was sent: the table does not exist afterwards, which
+## the same connection reports, so that the refusal left it usable.
+##
 ## Negative control: on std/asyncdispatch, a batch running `pg_sleep(1)`
 ## whose future its caller drops, without any of the ways above, is still
 ## running 300 ms later: dropping a future abandons nothing.
 ##
 ## Vacuity guards: an observer connection sees each statement run before
-## the batch is abandoned, so there was something to cancel; and the
+## the batch is abandoned, so there was something to cancel; the
 ## connection of the late canceller's case still drained when its batch
-## started, so that the batch did wait for the drain.
+## started, so that the batch did wait for the drain; and the batch of
+## another thread's canceller, given a canceller of this thread instead
+## (under another table's name), creates its table, so that the table's
+## absence is the refusal's doing.
 ##
 ## Falsifying mutations (`FASTSTREAMS_PG_TEST_CANCEL`,
 ## private/test_switches.nim), each run by this program in a child process
@@ -49,8 +58,10 @@
 ## the release cases; and `canceller_checked_early` (a batch's `Canceller`
 ## looked at only before the batch waits for an earlier drain, and a
 ## triggered one not waking a batch that subscribes to it later) lets the
-## batch that waited for a drain run, and its case fails on both adapters.
-## Each leaves the other ways and the vacuity guard passing.
+## batch that waited for a drain run, and its case fails on both adapters;
+## and `foreign_canceller` (an adapter accepts a batch given another
+## thread's `Canceller`) lets that batch run, and its case fails on both
+## adapters. Each leaves the other ways and the vacuity guards passing.
 ##
 ## Stand-ins: none. A real PostgreSQL; `pg_sleep` stands for a slow
 ## statement.
@@ -91,6 +102,10 @@ proc freedName(w: Way): string =
   label(w) & ": the batch is cancelled and drained, and its connection comes back"
 proc lateName(adapter: string): string =
   adapter & ", a Canceller triggered while its batch waits for a drain: the batch fails, nothing sent"
+proc foreignName(adapter: string): string =
+  adapter & ", a Canceller of another thread: the batch fails with PgUsageError, nothing sent"
+proc foreignVacuityName(adapter: string): string =
+  adapter & ": vacuity: given a Canceller of this thread, the same batch runs"
 const
   timingName = "each future ends within 100 ms of being abandoned (a timing bound)"
   controlName = "negative control: a dropped std/asyncdispatch future abandons nothing"
@@ -116,6 +131,12 @@ try:
     ("chronos", cancel_chronos.cancelledWhileDraining(pg,
         "t_abandonment_late_c"))]
   for (a, s) in lates: echo "    late canceller, ", a, ": ", s
+  let foreigns = @[
+    ("asyncdispatch", cancel_asyncdispatch.foreignCanceller(pg,
+        "t_abandonment_foreign_a")),
+    ("chronos", cancel_chronos.foreignCanceller(pg,
+        "t_abandonment_foreign_c"))]
+  for (a, s) in foreigns: echo "    another thread's canceller, ", a, ": ", s
   let control = droppedFuture(pg, pg, "t_abandonment_control")
   echo "    control: ", control, "; quiet windows: ", before.describe, ", ",
        after.describe
@@ -146,6 +167,13 @@ try:
         check s.drainingBefore
         check s.raised.kind == "PgCancelled"
         check not s.created
+    for (a, s) in foreigns:
+      test foreignName(a):
+        check s.raised.kind == "PgUsageError"
+        check s.raised.sqlState == ""
+        check not s.created
+      test foreignVacuityName(a):
+        check s.ownCreated
     test controlName:
       check control.pid > 0
       check control.runningLater
@@ -172,7 +200,12 @@ if not isChild():
                     names(others, freedName)),
     Fault(name: "canceller_checked_early",
           mustFail: @[lateName("asyncdispatch"), lateName("chronos")],
-          mustPass: names(ways(), vacuityName) & names(ways(), freedName))]
+          mustPass: names(ways(), vacuityName) & names(ways(), freedName)),
+    Fault(name: "foreign_canceller",
+          mustFail: @[foreignName("asyncdispatch"), foreignName("chronos")],
+          mustPass: @[foreignVacuityName("asyncdispatch"),
+                      foreignVacuityName("chronos")] &
+                    names(ways(), vacuityName) & names(ways(), freedName))]
   for fault in faultRuns:
     suite "test_abandoned_batch_frees_its_connection: falsifying mutation " &
         fault.name:

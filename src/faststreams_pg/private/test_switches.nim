@@ -148,10 +148,13 @@
 ##   connection whose batch is in flight back to its pool at once, its batch
 ##   left as it is, instead of abandoning the batch (ABANDONING A BATCH);
 ##   and in the core, `ignore_canceller` triggers a `Canceller` without
-##   waking the batches it was given, and `canceller_checked_early` looks
+##   waking the batches it was given, `canceller_checked_early` looks
 ##   at a batch's `Canceller` only before the batch waits for an earlier
 ##   drain, as the adapters once did, so that one triggered meanwhile is
-##   missed (core/cancel.nim, asyncdispatch.nim, chronos.nim).
+##   missed (core/cancel.nim, asyncdispatch.nim, chronos.nim), and
+##   `foreign_canceller` lets the event-loop adapters accept a batch given
+##   a `Canceller` another thread created, whose `cancel` then reaches the
+##   batch from that thread (core/cancel.nim, `checkOwner`).
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"

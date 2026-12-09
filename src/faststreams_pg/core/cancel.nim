@@ -85,7 +85,11 @@
 ## batch's adapter (`CancelListener`, `wake`), which abandons the batch once
 ## its own step has returned: `cancel` may be called from a row callback,
 ## inside that step. A `Canceller` belongs to the thread that created it, as
-## connections do (core/ownership.nim).
+## connections do (core/ownership.nim): `cancel` raises `PgUsageError` on
+## another thread, and an adapter refuses a batch given another thread's
+## canceller with `PgUsageError`, before anything is sent (`checkOwner`),
+## since that thread's `cancel` would otherwise complete the batch's future
+## from outside the batch's own loop.
 ##
 ## COUNTERS (core/pool.nim, COUNTERS): a drain counts its connection in
 ## `draining` while it lasts, a cancel it sends in `cancelsSent`, and a
@@ -99,10 +103,12 @@
 ## connection whose drain did not end within the grace period; and
 ## `ignore_canceller` triggers a `Canceller` without waking the batches it
 ## was given; `cancel_on_loop` sends the cancel of a connection opened off
-## the loop on the loop, as for any other; and `canceller_checked_early`
+## the loop on the loop, as for any other; `canceller_checked_early`
 ## looks at a batch's `Canceller` only before the batch waits for an
 ## earlier drain, and lets a batch subscribe to a canceller triggered
-## already without waking it.
+## already without waking it; and `foreign_canceller` lets an adapter
+## accept a batch given a `Canceller` another thread created
+## (`checkOwner`).
 
 import std/[monotimes, options, strutils, times]
 import ../private/libpq
@@ -206,6 +212,17 @@ proc cancel*(c: Canceller) =
 
 proc cancelled*(c: Canceller): bool = c.cancelled
   ## The canceller was triggered.
+
+proc checkOwner*(c: Canceller) =
+  ## Raises `PgUsageError` unless the caller is the thread, in the process,
+  ## that created the canceller (module header, ABANDONING A BATCH). An
+  ## adapter calls it for a batch given the canceller, before it sends
+  ## anything: another thread's `cancel` would wake the batch from that
+  ## thread, and complete its future outside the loop it belongs to.
+  when defined(faststreamsPgTestSwitches):
+    # The fault `foreign_canceller` (module header, TEST BUILDS).
+    if switchValue(cancelSwitch) == "foreign_canceller": return
+  checkOwner(c.owner, "the canceller")
 
 proc listen*(c: Canceller; l: CancelListener) =
   ## Has `cancel` wake `l`, a batch in flight that was given the canceller;
