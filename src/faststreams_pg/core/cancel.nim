@@ -81,7 +81,11 @@
 ## future abandons it too, and the future ends as cancelled.) A `Canceller`
 ## can be given to any number of batches, at once or one after another;
 ## once triggered it stays so, and a batch given it afterwards fails at once,
-## before anything is sent. It reaches each batch in flight through the
+## before anything is sent. So does a batch that has not started yet
+## because it waits for an earlier batch's drain on its connection: that
+## wait ends as soon as the canceller is triggered (the adapter waits with
+## a `CancelListener` of its own), and the drain goes on. It reaches each
+## batch in flight through the
 ## batch's adapter (`CancelListener`, `wake`), which abandons the batch once
 ## its own step has returned: `cancel` may be called from a row callback,
 ## inside that step. A `Canceller` belongs to the thread that created it, as
@@ -106,9 +110,11 @@
 ## the loop on the loop, as for any other; `canceller_checked_early`
 ## looks at a batch's `Canceller` only before the batch waits for an
 ## earlier drain, and lets a batch subscribe to a canceller triggered
-## already without waking it; and `foreign_canceller` lets an adapter
+## already without waking it; `foreign_canceller` lets an adapter
 ## accept a batch given a `Canceller` another thread created
-## (`checkOwner`).
+## (`checkOwner`); and, in the adapters, `drain_wait_ignores_canceller` has
+## a batch wait out an earlier batch's drain although its `Canceller` was
+## triggered meanwhile.
 
 import std/[monotimes, options, strutils, times]
 import ../private/libpq

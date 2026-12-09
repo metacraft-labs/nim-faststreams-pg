@@ -95,7 +95,10 @@ type
     ## for an earlier batch's drain (t_abandonment.nim).
     drainingBefore*: bool ## the connection drained when the batch started
     raised*: Raised ## what the batch raised
+    drainingAtFailure*: bool ## the earlier drain still ran when it failed
+    failedAfterMs*: float ## from triggering the canceller until it failed
     created*: bool ## its statement ran: the temporary table exists
+    drain*: DrainRecord ## the earlier drain's record, once it had ended
 
   ForeignCancellerSeen* = object
     ## A batch given a `Canceller` that another thread created

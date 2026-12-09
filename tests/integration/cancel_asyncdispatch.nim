@@ -314,19 +314,35 @@ proc offLoopCancel*(target: string; offLoop: bool; tag: string): OffLoopSeen =
 proc cancelledWhileDraining*(target, tag: string): LateCancelSeen =
   ## The batch of t_abandonment.nim whose `Canceller` is triggered while it
   ## waits for the drain of an earlier batch, whose deadline passed; its
-  ## statement would create a temporary table.
-  let c = waitFor connectPg(target, session)
+  ## statement would create a temporary table. The connection is opened
+  ## off the loop, so that the earlier batch's cancel is sent from a helper
+  ## thread, which the stand-in delay holds up for 600 ms: the earlier
+  ## drain lasts at least that long, with the loop free meanwhile.
+  let c = waitFor connectPg(target, session, offLoop = true)
   var ignored: MonoTime
-  discard settle(c.runBatch(@[item(statement(sleepTag(tag)))],
-                            deadlineIn(ms(200))), ignored)
+  putEnv(cancelDelaySwitch, "600")
+  try:
+    discard settle(c.runBatch(@[item(statement(sleepTag(tag)))],
+                              deadlineIn(ms(200))), ignored)
+  finally:
+    delEnv(cancelDelaySwitch) # read once, as the drain started its thread
   result.drainingBefore = c.draining
   let canceller = newCanceller()
   let probe = "probe_" & tag
   let fut = c.runBatch(@[item(Statement(sql: "CREATE TEMP TABLE " & probe &
                                         " ()"))], canceller = canceller)
+  var drainingAtFailure = false
+  var failedAt: MonoTime
+  fut.addCallback(proc () =
+    failedAt = getMonoTime()
+    drainingAtFailure = c.draining)
+  let cancelledAt = getMonoTime()
   canceller.cancel() # while the batch waits for the drain
   result.raised = settle(fut, ignored)
+  result.drainingAtFailure = drainingAtFailure
+  result.failedAfterMs = msBetween(cancelledAt, failedAt)
   discard eventually(proc (): bool = not c.draining, 3.0)
+  result.drain = c.lastDrain
   let r = waitFor c.query("SELECT (to_regclass('pg_temp." & probe &
                           "') IS NOT NULL)::text")
   result.created = r.rows[0].values[0].get == "true"

@@ -325,8 +325,10 @@ The adapter then completes a release that waited for it, and lets an
 operation that waits for the drain go on: a batch or a wait for
 notifications started on a draining connection waits until the drain has
 ended, within its own deadline, and then runs, or fails because the drain
-closed the connection. (In the blocking facade a connection never drains
-outside a call, so nothing waits for a drain there.)
+closed the connection; a batch whose `Canceller` is triggered meanwhile
+stops waiting and fails at once (below). (In the blocking facade a
+connection never drains outside a call, so nothing waits for a drain
+there.)
 
 At the deadline the adapter's wait for the batch ends (every need of the
 batch carries the deadline); it calls `timedOut`, which counts the deadline
@@ -345,13 +347,15 @@ each of the other ways a caller abandons it reaches it:
   (`wake`), and the batch fails with `PgCancelled`. A `Canceller` triggered
   before the batch starts fails it at once, nothing sent, also one
   triggered while the batch waits for an earlier batch's drain: the adapter
-  looks at it after that wait, right before the batch starts, and `listen`
-  wakes at once a listener of a canceller triggered already. It belongs to
-  the thread that created it: `cancel` raises `PgUsageError` on another
-  thread, and `runBatch` refuses a batch given another thread's canceller
-  with `PgUsageError`, before anything is sent (`checkOwner`), since that
-  thread's `cancel` would otherwise complete the batch's future outside
-  the batch's own loop;
+  waits for the drain with a listener of its own on the canceller, so the
+  wait ends as soon as the canceller is triggered, while the drain goes
+  on; it looks at the canceller again right before the batch starts, and
+  `listen` wakes at once a listener of a canceller triggered already. It
+  belongs to the thread that created it: `cancel` raises `PgUsageError` on
+  another thread, and `runBatch` refuses a batch given another thread's
+  canceller with `PgUsageError`, before anything is sent (`checkOwner`),
+  since that thread's `cancel` would otherwise complete the batch's future
+  outside the batch's own loop;
 - **a release**: `release` of a connection whose batch is in flight asks
   for that batch to be abandoned, with `PgCancelled`, and is finished once
   the drain has ended.

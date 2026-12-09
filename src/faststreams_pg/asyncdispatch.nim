@@ -68,7 +68,9 @@
 ## `AsyncEvent`, as an off-loop handshake does. Meanwhile the connection drains:
 ## * a batch or a wait for notifications started on it waits until the
 ##   drain has ended, within its own deadline or timeout, and then runs, or
-##   finds the connection closed (`PgConnectionError`, 08003, saying why);
+##   finds the connection closed (`PgConnectionError`, 08003, saying why); a
+##   batch whose `Canceller` is triggered meanwhile fails at once, nothing
+##   sent (ABANDONING A BATCH);
 ## * a `release` of it is finished when the drain has ended: the pool takes
 ##   the connection back then, and keeps or replaces it as for any release.
 ## `acquire` takes a deadline too, and waits for a connection until then, or
@@ -157,7 +159,8 @@ type
 
   Flight = ref object of CancelListener
     ## A batch in flight, which its caller can abandon (module header,
-    ## ABANDONING A BATCH).
+    ## ABANDONING A BATCH); also a batch that waits for an earlier batch's
+    ## drain before it starts, which its `Canceller` can end (`waitForDrain`).
     abandoned: ref PgCancelled ## set once it is to be abandoned
     woken: Future[void] ## completed then, to end the batch's wait
 
@@ -686,23 +689,54 @@ proc startDrain(c: PgConnection; b: AsyncBinding; run: BatchRun) =
   asyncCheck c.driveDrain(b, d)
 
 proc waitForDrain(c: PgConnection; b: AsyncBinding;
-                  deadline: Option[MonoTime]) {.async.} =
+                  deadline: Option[MonoTime];
+                  canceller: Canceller = nil) {.async.} =
   ## Waits until the connection's drain has ended (module header,
   ## DEADLINES), at most until `deadline`, at which it raises
-  ## `PgDeadlineExceeded`, nothing having been sent.
+  ## `PgDeadlineExceeded`, nothing having been sent. A batch waits with its
+  ## `canceller`, if it has one: once that is triggered, also before the
+  ## wait, the wait ends at once with `PgCancelled`, nothing having been
+  ## sent, while the drain goes on (module header, ABANDONING A BATCH).
   var wait = true
   when defined(faststreamsPgTestSwitches):
     # The fault `no_wait_for_drain` (private/test_switches.nim).
     wait = switchValue(cancelSwitch) != "no_wait_for_drain"
-  while wait and c.draining and b.drained != nil:
-    let drained = b.drained
-    if deadline.isNone:
-      await drained
-    else:
-      let remaining = millisUntil(deadline.get)
-      if remaining <= 0 or not await finishedWithin(drained, remaining):
-        raise c.deadlinePassed("while the connection drained an abandoned " &
-                               "batch, before anything was sent")
+  if not wait: return
+  var observe = canceller != nil
+  when defined(faststreamsPgTestSwitches):
+    # The faults `drain_wait_ignores_canceller` and `canceller_checked_early`
+    # (private/test_switches.nim): the wait does not look at the canceller.
+    if switchValue(cancelSwitch) in ["drain_wait_ignores_canceller",
+                                     "canceller_checked_early"]:
+      observe = false
+  # The batch, waiting, as its canceller wakes it; `listen` wakes it at once
+  # when the canceller was triggered already. It is not the batch in flight
+  # (`AsyncBinding.flight`): a release meanwhile finds the connection
+  # draining, not a batch to abandon.
+  var waiter: Flight = nil
+  if observe:
+    waiter = Flight(woken: newFuture[void]("pg.cancelledWhileWaiting"))
+    canceller.listen(waiter)
+  try:
+    while c.draining and b.drained != nil:
+      let drained = b.drained
+      let ended = if waiter == nil: drained else: either(drained, waiter.woken)
+      if deadline.isNone:
+        await ended
+      else:
+        let remaining = millisUntil(deadline.get)
+        if remaining <= 0 or not await finishedWithin(ended, remaining):
+          raise c.deadlinePassed("while the connection drained an abandoned " &
+                                 "batch, before anything was sent")
+      if waiter != nil and waiter.abandoned != nil:
+        raise cancelledError("the batch's Canceller was triggered before " &
+                             "the batch could start, while the drain of an " &
+                             "earlier batch held its connection: nothing was " &
+                             "sent")
+  finally:
+    if waiter != nil:
+      canceller.unlisten(waiter)
+      waiter.woken.clearCallbacks() # this wait's; only this module puts any
 
 # Batches (core/batch.nim)
 
@@ -731,9 +765,11 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
   ## `canceller`, once triggered, abandons the batch the same way, and its
   ## future fails with `PgCancelled`; so does releasing the connection while
   ## the batch is in flight (module header, ABANDONING A BATCH). A batch
-  ## given a canceller triggered already fails at once, nothing sent. The
-  ## canceller belongs to the thread that created it: given another
-  ## thread's, the batch fails with `PgUsageError`, nothing sent.
+  ## given a canceller triggered already fails at once, nothing sent, and
+  ## so does one whose canceller is triggered while it waits for an earlier
+  ## batch's drain. The canceller belongs to the thread that created it:
+  ## given another thread's, the batch fails with `PgUsageError`, nothing
+  ## sent.
   c.checkUse(adapterName)
   if canceller != nil: canceller.checkOwner()
   when defined(faststreamsPgTestSwitches):
@@ -742,11 +778,12 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
       raise cancelledError("the batch's Canceller was triggered before it " &
                            "started: nothing was sent")
   let b = asyncBinding(c)
-  if c.draining: await c.waitForDrain(b, deadline.at)
+  # The wait ends at once when the canceller is triggered meanwhile.
+  if c.draining: await c.waitForDrain(b, deadline.at, canceller)
   if deadline.at.isSome and millisUntil(deadline.at.get) <= 0:
     raise c.deadlinePassed("before the batch was sent")
-  # Checked here, after any wait for a drain, during which the canceller
-  # may have been triggered: from here to `listen`, nothing waits.
+  # Checked here too, after any wait for a drain: from here to `listen`,
+  # nothing waits.
   var early = false
   when defined(faststreamsPgTestSwitches):
     # The fault `canceller_checked_early` (private/test_switches.nim): the

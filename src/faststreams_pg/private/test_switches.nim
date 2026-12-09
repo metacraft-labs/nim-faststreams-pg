@@ -151,10 +151,14 @@
 ##   waking the batches it was given, `canceller_checked_early` looks
 ##   at a batch's `Canceller` only before the batch waits for an earlier
 ##   drain, as the adapters once did, so that one triggered meanwhile is
-##   missed (core/cancel.nim, asyncdispatch.nim, chronos.nim), and
+##   missed (core/cancel.nim, asyncdispatch.nim, chronos.nim),
 ##   `foreign_canceller` lets the event-loop adapters accept a batch given
 ##   a `Canceller` another thread created, whose `cancel` then reaches the
-##   batch from that thread (core/cancel.nim, `checkOwner`).
+##   batch from that thread (core/cancel.nim, `checkOwner`), and
+##   `drain_wait_ignores_canceller` has a batch that waits for an earlier
+##   batch's drain wait it out although its `Canceller` was triggered
+##   meanwhile, and fail only once the drain has ended (asyncdispatch.nim
+##   and chronos.nim, `waitForDrain`).
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"

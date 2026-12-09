@@ -63,10 +63,11 @@ once it is done:
   end, as at a deadline, and the connection goes back to its pool only then.
   On chronos, cancelling a batch's future does the same, and the future ends
   as cancelled. A canceller can serve several batches; once triggered, it
-  fails each batch given it at once, before anything is sent. A canceller
-  belongs to the thread that created it, as a connection does: a batch
-  given another thread's canceller fails with `PgUsageError`, before
-  anything is sent;
+  fails each batch given it at once, before anything is sent, also a batch
+  still waiting for the end of an earlier batch's cancel on its connection
+  (that work goes on without it). A canceller belongs to the thread that
+  created it, as a connection does: a batch given another thread's
+  canceller fails with `PgUsageError`, before anything is sent;
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not
