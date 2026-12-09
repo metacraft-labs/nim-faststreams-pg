@@ -53,20 +53,20 @@ They run `just lint` and check commit messages for private references.
 
 ## Tests
 
-- The complete suite (`just test`) took about fourteen minutes on a clean
-  checkout when last measured, with thirty-one test programs: three and a
-  half minutes compiling, and eleven running them. They include the
-  deadline scenarios on every adapter with their fault runs (`t_deadlines`,
-  about three and a half minutes), the scenarios of a row callback that
-  releases or closes its connection, whose fault runs each wait out three
-  10-second watchdogs (`t_callback_release`, about a minute), the build
-  matrix's own compiles (`t_adapter_matrix`, about 80 seconds) and 11
-  seconds of real timeouts in `t_offloop_connect_timeout`. Two programs
-  have been added since: `t_cancel_pgbouncer` (under half a minute) and
-  `t_cancel_race`, 400 races of a deadline against the end of its batch,
-  run again under a fault (about two minutes). It is quick enough to run in
-  full before every push. While working on one test, use
-  `just test-one NAME`.
+- The complete suite (`just test`) took about twenty-two minutes on a
+  clean checkout when last measured, on a busy host (load average about
+  9), with thirty-three test programs: four and a half minutes compiling,
+  and seventeen running them. The longest are the deadline scenarios on
+  every adapter with their fault runs (`t_deadlines`, three and a half
+  minutes), the conformance suite on every adapter (`t_conformance`, two
+  and a half), `t_cancel_race`, 400 races of a deadline against the end of
+  its batch, run again under a fault (two minutes), the scenarios of a row
+  callback that releases or closes its connection, whose fault runs each
+  wait out three 10-second watchdogs (`t_callback_release`, two minutes),
+  and the build matrix's own compiles (`t_adapter_matrix`, about 90
+  seconds); `t_offloop_connect_timeout` spends 11 seconds in real
+  timeouts. It is quick enough to run in full before every push. While
+  working on one test, use `just test-one NAME`.
 - Tests run through `just test` (not `repro test` or `ct test`), and their
   output is also kept in `test-logs/`. Its summary names every failed program
   and every skipped test (a timing bound NOT MEASURED on a busy host is a
