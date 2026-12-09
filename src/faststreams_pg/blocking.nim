@@ -284,7 +284,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): seq[Outcome] =
     of wokeLate: readable = false # a batch has no deadline yet
     of wokeFailed:
       let msg = pollFailure()
-      run.abandon()
+      run.abort()
       raise connectionError(msg, "08006")
 
 proc query*(c: PgConnection; stmt: Statement;
@@ -510,7 +510,7 @@ proc acquire*(p: PgPool): PgConnection =
         let again = p.beginAcquire()
         if again.kind == acquireIdle: return again.conn
     sleepUntil(d.deadline)
-    raise p.acquireTimedOut()
+    raise p.acquireTimedOut(d)
 
 proc release*(p: PgPool; c: PgConnection) =
   ## Gives a connection back. A connection that failed, is retired or is

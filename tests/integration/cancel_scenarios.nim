@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## What the deadline and cancellation scenarios saw, as plain values that
+## no event loop owns, so that the test programs (t_deadlines.nim,
+## t_cancel_grace.nim, t_cancel_tls.nim) assert them alike for every
+## adapter. Each adapter's module (cancel_asyncdispatch.nim) runs the
+## scenarios with that adapter's own procedures and fills these in; the
+## scenarios themselves are described in the test programs' headers.
+##
+## Stand-ins: none here.
+
+import std/[monotimes, times]
+import faststreams_pg/core/[surface, connection]
+
+export PoolStats, DrainRecord
+
+type
+  Raised* = object
+    ## What an operation raised; `kind` is "" when it returned.
+    kind*: string
+    sqlState*: string
+    msg*: string
+
+  DeadlineSeen* = object
+    ## A batch whose deadline passes while the server runs its statement,
+    ## on a pooled connection, then the next batch on that connection.
+    pid*: int ## the server process that ran the batch's statement
+    activeBefore*: bool ## it ran the statement before the deadline
+    raised*: Raised ## what the batch raised
+    elapsedMs*: float ## from starting the batch until its error
+    drainingAfter*: bool ## the connection drained right after the error
+    statsAfter*: PoolStats ## the pool's counters right after the error
+    next*: string ## what the next batch returned, or what it raised
+    drain*: DrainRecord ## the drain's record, once the next batch ran
+    callbacks*: int ## the runs of the first statement's row callback
+    stateAfter*: string ## that server process's state afterwards
+    statsReleased*: PoolStats ## the pool's counters after the release
+
+  ReleaseSeen* = object
+    ## A connection released right after its batch's deadline passed: while
+    ## it drains, on an event loop.
+    raised*: Raised ## what the batch raised
+    idleAtRelease*: int ## the pool's idle connections right after the release
+    drainingAtRelease*: int ## and its draining ones
+    idleLater*: bool ## the connection came back to the pool, idle
+    sameConnection*: bool ## the next `acquire` lends that same connection
+    serves*: bool ## and it serves
+    statsEnd*: PoolStats
+
+  AcquireSeen* = object
+    ## An `acquire` with a short deadline on a pool whose every connection
+    ## is taken: on an event loop, each runs a long statement.
+    taken*: int ## the pool's connections lent when it began
+    running*: int ## the long statements running then; -1 where none can run
+    raised*: Raised
+    elapsedMs*: float
+    deadlinesExpired*: int ## the pool's count right after it
+    recovered*: bool ## both connections came back idle after their drains
+
+  GraceSeen* = object
+    ## A batch whose deadline passes while the network to the server is
+    ## partitioned, so that its drain cannot end.
+    activeBefore*: bool ## the server ran the statement before the partition
+    raised*: Raised
+    closed*: bool ## the drain closed the connection
+    closedAfterMs*: float ## from the batch's deadline until the drain ended
+    drain*: DrainRecord
+    statsAfter*: PoolStats ## after the release of the closed connection
+    replaced*: bool ## a new connection opens and serves afterwards
+
+  TlsSeen* = object
+    ## A batch whose deadline passes on a connection through a recording
+    ## relay, whose cancel the relay sees.
+    raised*: Raised
+    next*: string ## the next batch on the connection
+    drain*: DrainRecord
+    accepted*: int ## the connections the relay accepted meanwhile
+    connectionFirst*: int64 ## the first message's code of the connection
+    cancelFirst*: int64 ## and of the cancel connection
+
+const
+  SslRequestCode* = 80877103'i64    ## an SSLRequest's code
+  CancelRequestCode* = 80877102'i64 ## a CancelRequest's code
+  StartupCode* = 196608'i64         ## a StartupMessage's: protocol 3.0
+
+proc raisedBy*(e: ref CatchableError): Raised =
+  result.kind = $e.name
+  result.msg = e.msg
+  if e of PgError: result.sqlState = (ref PgError)(e).sqlState
+
+proc `$`*(r: Raised): string =
+  if r.kind.len == 0: "nothing" else: r.kind & " " & r.sqlState & " " & r.msg
+
+proc msSince*(t: MonoTime): float =
+  float((getMonoTime() - t).inMicroseconds) / 1000.0
+
+proc msBetween*(a, b: MonoTime): float =
+  float((b - a).inMicroseconds) / 1000.0
+
+proc sleepTag*(tag: string): string =
+  ## A statement that sleeps 30 s under a column alias `tag`, by which an
+  ## observer finds it in `pg_stat_activity`.
+  "SELECT pg_sleep(30) AS " & tag

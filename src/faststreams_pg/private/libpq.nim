@@ -13,12 +13,16 @@
 ## - https://www.postgresql.org/docs/17/libpq-async.html
 ## - https://www.postgresql.org/docs/17/libpq-pipeline-mode.html
 ## - https://www.postgresql.org/docs/17/libpq-exec.html
+## - https://www.postgresql.org/docs/17/libpq-cancel.html
 
 {.passL: "-lpq".}
 
 type
   PGconn* = distinct pointer
   PGresult* = distinct pointer
+  PGcancelConn* = distinct pointer
+    ## A connection over which a cancel request is sent (`PQcancelCreate`),
+    ## new in libpq 17.
 
   ConnStatusType* {.size: sizeof(cint).} = enum
     ## Every value `libpq-fe.h` declares: `PQstatus` reports the states of a
@@ -69,6 +73,7 @@ const
 
 proc isNil*(c: PGconn): bool {.borrow.}
 proc isNil*(r: PGresult): bool {.borrow.}
+proc isNil*(c: PGcancelConn): bool {.borrow.}
 
 # The version of the libpq the program runs with: its major version times
 # 10000, plus its minor version, for libpq 10 and later
@@ -114,6 +119,21 @@ proc PQisBusy*(conn: PGconn): cint {.importc, cdecl.}
 proc PQgetResult*(conn: PGconn): PGresult {.importc, cdecl.}
 proc PQsetSingleRowMode*(conn: PGconn): cint {.importc, cdecl.}
 proc PQnotifies*(conn: PGconn): ptr PGnotify {.importc, cdecl.}
+
+# Cancelling a command in progress over a cancel connection of its own, new
+# in libpq 17 (https://www.postgresql.org/docs/17/libpq-cancel.html):
+# `PQcancelStart` and `PQcancelPoll` without blocking, `PQcancelBlocking`
+# blocking. `PQcancelCreate` returns NULL only when it runs out of memory;
+# otherwise a failure shows in `PQcancelStatus` as `CONNECTION_BAD`.
+proc PQcancelCreate*(conn: PGconn): PGcancelConn {.importc, cdecl.}
+proc PQcancelStart*(cancelConn: PGcancelConn): cint {.importc, cdecl.}
+proc PQcancelBlocking*(cancelConn: PGcancelConn): cint {.importc, cdecl.}
+proc PQcancelPoll*(cancelConn: PGcancelConn): PostgresPollingStatusType {.
+    importc, cdecl.}
+proc PQcancelStatus*(cancelConn: PGcancelConn): ConnStatusType {.importc, cdecl.}
+proc PQcancelSocket*(cancelConn: PGcancelConn): cint {.importc, cdecl.}
+proc PQcancelErrorMessage*(cancelConn: PGcancelConn): cstring {.importc, cdecl.}
+proc PQcancelFinish*(cancelConn: PGcancelConn) {.importc, cdecl.}
 
 # Results
 proc PQresultStatus*(res: PGresult): ExecStatusType {.importc, cdecl.}

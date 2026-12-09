@@ -72,8 +72,27 @@
 ## single-row mode, and the callback receives each row as a view into the
 ## result that holds it, freed when the callback returns; in a test build
 ## (`-d:pgPoisonBorrowed`) its bytes are overwritten first.
+##
+## DEADLINES AND DRAINS (core/types.nim, DEADLINES). A batch may have a
+## deadline, which every need it returns carries, so that the adapter calls
+## it again by then; when it passes, the adapter calls `timedOut`, which
+## counts it and returns the error its caller gets, and then abandons the
+## batch (core/cancel.nim, `abandon`). An abandoned batch goes on in DRAIN
+## MODE (`startDraining`) until it has read the result of its Sync: what the
+## server sends is read and discarded, and no row callback and no
+## notification handler runs, since the batch's caller has gone; the
+## notifications stay in libpq's queue for the connection's next batch or
+## wait. Each statement still counts as run or not as the server reports
+## it, so the connection's record of prepared statements stays exact
+## (BATCHES): a Parse of the batch may have run before the cancel. Each
+## statement read in drain mode is read in single-row mode, so that a large
+## result the cancel came too late to stop is never held whole. The batch
+## counts the results it read in drain mode and keeps the SQLSTATE of the
+## first error among them (`drainResults`, `drainSqlState`): after an
+## effective cancel, 57014 (query_canceled,
+## https://www.postgresql.org/docs/17/errcodes-appendix.html).
 
-import std/[strutils, tables]
+import std/[monotimes, options, strutils, tables]
 import ../private/libpq
 import ./[types, connection]
 when defined(faststreamsPgTestSwitches):
@@ -113,6 +132,15 @@ type
     outcome: Outcome     ## its outcome so far
     when defined(faststreamsPgTestSwitches):
       fault: string      ## the fault of `FASTSTREAMS_PG_TEST_PREPARE`, read once per batch
+    # Its deadline and its drain (module header, DEADLINES AND DRAINS): when
+    # the batch must have ended, which its needs carry (none for no
+    # deadline); whether it was abandoned, and is read to its end and
+    # discarded; and the results it read since, with the SQLSTATE of the
+    # first error among them.
+    deadline: Option[MonoTime]
+    draining: bool
+    drainResults: int
+    drainSqlState: string
 
 # Owned results
 
@@ -228,22 +256,26 @@ proc queueCommands(r: BatchRun; items: seq[BatchItem]) =
     r.commands.add Command(kind: ckQuery, stmt: stmt, params: it.params,
         onRow: it.onRow, resultIndex: i)
 
-proc beginBatch*(c: PgConnection; items: seq[BatchItem]): BatchRun =
+proc beginBatch*(c: PgConnection; items: seq[BatchItem];
+                 deadline = none(MonoTime)): BatchRun =
   ## Queues the batch's statements and a single Sync on `c`, which it marks
   ## busy until the batch ends. Nothing is sent yet: the first `step`
-  ## flushes. Raises `PgConnectionError`, 08003 when the connection is
-  ## closed and 08006 when libpq cannot queue a command (the connection is
-  ## then broken); and `PgUsageError`, before anything is queued, when
-  ## another operation is using the connection.
+  ## flushes. Every need of the batch carries `deadline` (module header,
+  ## DEADLINES AND DRAINS). Raises `PgConnectionError`, 08003 when the
+  ## connection is closed and 08006 when libpq cannot queue a command (the
+  ## connection is then broken); and `PgUsageError`, before anything is
+  ## queued, when another operation is using the connection, a drain
+  ## included, which an adapter waits out first.
   if c.libpqConn.isNil or c.broken:
-    raise connectionError("the connection is closed", "08003")
-  if c.busy:
+    raise c.closedError()
+  if c.busy or c.draining:
     raise usageError("the connection is in use by another operation")
   c.busy = true
   var queued = false
   try:
     let r = BatchRun(c: c, outcomes: newSeq[Outcome](items.len),
-                     parseFailed: newSeq[bool](items.len), phase: bpFlush)
+                     parseFailed: newSeq[bool](items.len), phase: bpFlush,
+                     deadline: deadline)
     when defined(faststreamsPgTestSwitches):
       r.fault = switchValue(prepareSwitch)
     r.queueCommands(items)
@@ -261,11 +293,32 @@ proc beginBatch*(c: PgConnection; items: seq[BatchItem]): BatchRun =
 # Reading the results
 
 proc process(r: BatchRun; res: libpq.PGresult) =
-  ## One result of the command being read, into its outcome.
+  ## One result of the command being read, into its outcome. In drain mode
+  ## (module header, DEADLINES AND DRAINS) its rows are discarded and no
+  ## row callback runs, but whether the command ran is recorded as always.
   template cmd: untyped = r.commands[r.ci]
   let st = PQresultStatus(res)
+  if r.draining:
+    inc r.drainResults
+    case st
+    of PGRES_SINGLE_TUPLE, PGRES_TUPLES_OK, PGRES_COMMAND_OK,
+        PGRES_EMPTY_QUERY:
+      PQclear(res)
+      return
+    of PGRES_FATAL_ERROR, PGRES_BAD_RESPONSE, PGRES_NONFATAL_ERROR:
+      if r.drainSqlState.len == 0:
+        r.drainSqlState = $PQresultErrorField(res, PG_DIAG_SQLSTATE)
+    else:
+      discard # an abort, or what fails the connection: handled below
   case st
   of PGRES_SINGLE_TUPLE:
+    if cmd.onRow == nil:
+      # libpq delivers single rows only to a statement read in single-row
+      # mode, which only a statement with a row callback is outside drain
+      # mode: a row for another one is not this batch's, and the connection
+      # is out of step with its server.
+      PQclear(res)
+      raise r.c.lost("a single row arrived for a statement read whole")
     if r.outcome.result.columns.len == 0:
       for col in 0 ..< PQnfields(res): r.outcome.result.columns.add $PQfname(
           res, col)
@@ -398,11 +451,19 @@ proc undo(r: BatchRun) =
     of ckQuery:
       discard
 
+proc waitDeadline(r: BatchRun): Option[MonoTime] =
+  ## The deadline the batch's needs carry: its own, and none in drain mode,
+  ## whose grace period the drain's needs carry (core/cancel.nim).
+  if r.draining: none(MonoTime) else: r.deadline
+
 proc advance(r: BatchRun; readable: bool): Need =
   let c = r.c
   let conn = c.libpqConn
-  # What arrived while the batch waited: read before anything else.
-  if readable: c.consume()
+  # What arrived while the batch waited: read before anything else. A
+  # draining batch runs no notification handler (module header, DEADLINES
+  # AND DRAINS).
+  if readable:
+    if r.draining: c.consumeInput() else: c.consume()
   while true:
     case r.phase
     of bpFlush:
@@ -412,7 +473,7 @@ proc advance(r: BatchRun; readable: bool): Need =
       let flushed = PQflush(conn)
       if flushed < 0: raise c.lost("sending to the server failed")
       if flushed > 0:
-        return c.waitOn(waitReadWrite)
+        return c.waitOn(waitReadWrite, r.waitDeadline)
       r.phase = bpResults
     of bpResults:
       # Each command's results, in order, until libpq returns NULL after
@@ -421,13 +482,14 @@ proc advance(r: BatchRun; readable: bool): Need =
         r.phase = bpSync
         continue
       if not r.entered:
-        if r.commands[r.ci].onRow != nil:
+        if r.commands[r.ci].onRow != nil or
+            (r.draining and r.commands[r.ci].kind == ckQuery):
           discard PQsetSingleRowMode(conn)
         r.outcome = Outcome(ok: true)
         r.any = false
         r.entered = true
       if PQisBusy(conn) == 1:
-        return c.waitOn(waitRead)
+        return c.waitOn(waitRead, r.waitDeadline)
       let res = PQgetResult(conn)
       if res.isNil:
         if r.any: r.finishCommand()
@@ -437,7 +499,7 @@ proc advance(r: BatchRun; readable: bool): Need =
     of bpSync:
       # The batch ends with the result of its Sync.
       if PQisBusy(conn) == 1:
-        return c.waitOn(waitRead)
+        return c.waitOn(waitRead, r.waitDeadline)
       let res = PQgetResult(conn)
       if res.isNil: continue
       let st = PQresultStatus(res)
@@ -445,7 +507,7 @@ proc advance(r: BatchRun; readable: bool): Need =
       if st != PGRES_PIPELINE_SYNC:
         raise c.lost("unexpected result before the sync: " & $st)
       r.undo()
-      c.dispatchNotifications()
+      if not r.draining: c.dispatchNotifications()
       r.phase = bpDone
     of bpDone:
       return Need(wait: waitNone, fd: PQsocket(conn))
@@ -457,7 +519,8 @@ proc step*(r: BatchRun; readable: bool): Need =
   ## what arrived is read first. Raises `PgConnectionError` (08006, the
   ## connection is then broken) when the connection fails, and whatever a
   ## row callback or a notification handler raises; the connection is no
-  ## longer busy once the batch has ended or raised. A step that finds that
+  ## longer busy once the batch has ended or raised, unless the batch
+  ## drains, whose end frees it (core/cancel.nim). A step that finds that
   ## libpq has closed the socket removes the adapter's hold on it before it
   ## returns or raises (core/connection.nim, THE ADAPTER'S HOLD ON THE
   ## SOCKET).
@@ -467,21 +530,51 @@ proc step*(r: BatchRun; readable: bool): Need =
     returned = true
   finally:
     r.c.followSocket()
-    if not returned or result.wait == waitNone: r.c.busy = false
+    if not r.draining and (not returned or result.wait == waitNone):
+      r.c.busy = false
 
-proc abandon*(r: BatchRun) =
-  ## The adapter stops waiting for the batch before it ended, between two
-  ## steps: its caller's future was cancelled, or the adapter could not wait
-  ## for the socket. The server may still be running the batch's statements,
-  ## and what it sends for them must never reach the connection's next batch
-  ## as that batch's results (core/connection.nim). The library does not yet
-  ## cancel a batch on the server and read the rest of it, so the connection
-  ## is closed: it is not used again, and its pool replaces it on release.
+proc timedOut*(r: BatchRun): ref PgDeadlineExceeded =
+  ## The batch's deadline passed before it ended: returns the error its
+  ## caller gets, counted in its pool's `deadlinesExpired`. The adapter
+  ## then abandons the batch (core/cancel.nim, `abandon`), which cancels it
+  ## on the server and reads the rest of it before the connection is used
+  ## again (module header, DEADLINES AND DRAINS).
+  r.c.deadlinePassed("before the batch ended: it is cancelled on the " &
+                     "server, and the rest of it is read before the " &
+                     "connection is used again")
+
+proc abort*(r: BatchRun) =
+  ## The adapter can no longer wait for the batch's socket (its event loop
+  ## refused to watch it, or poll(2) failed), so it cannot read the rest of
+  ## the batch either: the connection is closed, so that nothing the server
+  ## sends for the batch reaches the connection's next batch as that batch's
+  ## results. It is not used again, and its pool replaces it on release.
   ## Does nothing once the batch has ended.
   if r.phase == bpDone: return
   r.phase = bpDone
   r.c.busy = false
   r.c.closeConnection()
+
+proc conn*(r: BatchRun): PgConnection = r.c
+  ## The connection the batch runs on.
+
+proc ended*(r: BatchRun): bool = r.phase == bpDone
+  ## The batch has read the result of its Sync, or was aborted.
+
+proc awaitsOnlySync*(r: BatchRun): bool = r.phase == bpSync
+  ## Every statement's results are in, and the batch waits only for the
+  ## result of its Sync: the server has nothing of it left to run.
+
+proc startDraining*(r: BatchRun) =
+  ## Turns the batch to drain mode (module header, DEADLINES AND DRAINS):
+  ## its caller has gone, and the rest of it is read and discarded.
+  r.draining = true
+
+proc drainResults*(r: BatchRun): int = r.drainResults
+  ## The results the batch read in drain mode.
+
+proc drainSqlState*(r: BatchRun): string = r.drainSqlState
+  ## The SQLSTATE of the first error the batch read in drain mode.
 
 proc outcomes*(r: BatchRun): seq[Outcome] =
   ## Each statement's outcome, in the order of the batch's items, once

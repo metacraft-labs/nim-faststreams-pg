@@ -82,8 +82,8 @@
 ## `cancelAndWait`) ends it as cancelled at once, in the turn of the loop in
 ## which the cancellation reaches it, and leaves nothing behind:
 ## * A batch (`runBatch`, and the one-statement procedures and `listen`,
-##   which run one) is abandoned (core/batch.nim, `abandon`): nothing it left
-##   on the connection reaches a later batch. The library does not yet
+##   which run one) is aborted (core/batch.nim, `abort`): nothing it left
+##   on the connection reaches a later batch. This adapter does not yet
 ##   cancel the batch on the server and read the rest of it, which would
 ##   keep the connection; until it does, the connection is closed, and its
 ##   pool closes and replaces it on release.
@@ -400,7 +400,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
       when defined(faststreamsPgTestSwitches):
         # The fault `keep_batch`: the batch is left in flight.
         abandon = switchValue(chronosSwitch) != "keep_batch"
-      if abandon: run.abandon()
+      if abandon: run.abort()
       raise e
 
 proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam]): Future[
@@ -700,7 +700,7 @@ proc acquire*(p: PgPool): Future[PgConnection] {.async: (
     let handed = p.endWait(w)
     if handed != nil: return handed
     if w.fut.failed: return await w.fut # the replacement opened for it failed
-    raise p.acquireTimedOut()
+    raise p.acquireTimedOut(d)
 
 proc reopen(p: PgPool; w: ChronosWaiter) {.async: (raises: []).} =
   ## Opens a new connection for a caller waiting in `acquire`, in place of

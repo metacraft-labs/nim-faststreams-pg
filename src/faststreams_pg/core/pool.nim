@@ -61,12 +61,30 @@
 ## `acquire` is refused with the reason given (`PgPoolRefused`), just as for
 ## a pool whose self-test failed.
 ##
-## COUNTERS, for tests and status reports: `opened` (connections the pool
-## has opened in all, not counting the self-test's), `handshaking`
-## (handshakes in progress now) and `maxHandshaking` (the highest that number
-## has been), and `refillFailures` (replacements that failed in a row).
+## DEADLINES. `acquire` waits until its deadline (core/types.nim,
+## DEADLINES), or, when it is given none, for the pool's acquire timeout,
+## and then fails with `PgDeadlineExceeded`. An explicit deadline also
+## bounds the handshake of a connection an on-demand pool opens for the
+## caller, which then fails with `PgDeadlineExceeded` when the deadline is
+## what ended it. A connection whose batch was abandoned drains before it is
+## used again (core/cancel.nim): the adapter gives it back to the pool
+## (`beginRelease`) only once its drain has ended, so it stays out of the
+## pool meanwhile, still counted open. Each connection the pool opens gets
+## the pool's cancel grace period (`cancelGraceMs`, 2 s unless configured)
+## and counts into the pool's counters.
+##
+## COUNTERS, for tests and status reports (`stats`): `opened` (connections
+## the pool has opened in all, not counting the self-test's), `open` and
+## `idle`, `handshaking` (handshakes in progress now) and `maxHandshaking`
+## (the highest that number has been), `refillFailures` (replacements that
+## failed in a row); and, shared with its connections
+## (core/connection.nim, `CancelCounters`), `draining` (connections whose
+## abandoned batch is read to its end now), `cancelsSent` (cancel requests
+## sent), `deadlinesExpired` (deadlines that passed, of `acquire` and of
+## batches on its connections) and `closedAfterCancel` (connections closed
+## because their drain did not end with the connection kept).
 
-import std/[deques, monotimes, random, sysrand, times]
+import std/[deques, monotimes, options, random, sysrand, times]
 import ../private/libpq
 import ./[types, connection, ownership, procedures, rotating_target]
 when defined(faststreamsPgTestSwitches):
@@ -119,6 +137,15 @@ type
     jitter*: Jitter    ## where the random fraction of the step comes from; nil means `rng`
     rng: Rand          ## this pool's own random generator (module header)
     owner: Owner       ## the thread and process that created it (core/ownership.nim)
+    # The cancel grace period of its connections (module header, DEADLINES)
+    # and the counters it shares with them (module header, COUNTERS).
+    cancelGraceMs*: int
+    counters: CancelCounters
+
+  PoolStats* = object
+    ## A pool's counters at one moment (module header, COUNTERS).
+    opened*, open*, idle*, handshaking*, maxHandshaking*, refillFailures*: int
+    draining*, cancelsSent*, deadlinesExpired*, closedAfterCancel*: int
 
   AcquireKind* = enum
     acquireIdle ## `conn` is an idle connection for the caller
@@ -129,7 +156,10 @@ type
     kind*: AcquireKind
     conn*: PgConnection ## for `acquireIdle`
     refill*: bool       ## the pool closed a connection: schedule the refill
-    deadline*: MonoTime ## for `acquireWait`: when the caller stops waiting (`acquireTimedOut`)
+    deadline*: MonoTime ## when the caller stops waiting (`acquireTimedOut`)
+    explicit*: bool     ## the caller gave the deadline; otherwise it is the
+                        ## pool's acquire timeout
+    openTimeoutMs*: int ## for `acquireOpen`: how long the handshake may take
 
   ReleaseDecision* = object
     refill*: bool ## schedule the refill
@@ -186,13 +216,15 @@ proc poolRand(): Rand =
 
 proc createPool*(name, target: string; profile: PoolProfile; maxSize: int;
                  acquireTimeoutMs: int; reresolve: Reresolver;
-                 offLoopConnect, warm: bool; binding: PoolBinding): PgPool =
+                 offLoopConnect, warm: bool; binding: PoolBinding;
+                 cancelGraceMs = DefaultCancelGraceMs): PgPool =
   ## A pool for an adapter, which keeps its own state in `binding`. The
   ## adapter's `newPgPool` documents the parameters.
   PgPool(name: name, rt: newRotatingTarget(target, reresolve, offLoopConnect),
          binding: binding, profile: profile, maxSize: maxSize,
          acquireTimeoutMs: acquireTimeoutMs, waiters: initDeque[PoolWaiter](),
-         warm: warm, rng: poolRand(), owner: currentOwner())
+         warm: warm, rng: poolRand(), owner: currentOwner(),
+         cancelGraceMs: cancelGraceMs, counters: CancelCounters())
 
 proc binding*(p: PgPool): PoolBinding = p.binding
   ## The adapter's state for the pool.
@@ -224,6 +256,15 @@ proc rotation*(p: PgPool): RotatingTarget = p.rt
   ## The pool's rotating target, whose counters tests read.
 
 proc idleCount*(p: PgPool): int = p.idle.len
+
+proc stats*(p: PgPool): PoolStats =
+  ## The pool's counters now (module header, COUNTERS).
+  PoolStats(opened: p.opened, open: p.open, idle: p.idle.len,
+            handshaking: p.handshaking, maxHandshaking: p.maxHandshaking,
+            refillFailures: p.refillFailures,
+            draining: p.counters.draining, cancelsSent: p.counters.cancelsSent,
+            deadlinesExpired: p.counters.deadlinesExpired,
+            closedAfterCancel: p.counters.closedAfterCancel)
 
 proc withhold*(p: PgPool; reason: string) =
   ## Marks the pool as withheld (module header): it will not start, and every
@@ -291,30 +332,47 @@ proc finishStart*(p: PgPool; reason: string) =
 
 # Acquiring and releasing
 
-proc beginAcquire*(p: PgPool): AcquireDecision =
+proc beginAcquire*(p: PgPool; deadline = none(MonoTime)): AcquireDecision =
   ## How `acquire` serves its caller: an idle connection, or else, for an
   ## on-demand pool that is not full, a new one, or else the first one
   ## released (or, in a warm pool, opened by the refill). A warm pool never
-  ## opens one here. Raises `PgPoolRefused` when the pool refuses to serve.
+  ## opens one here. The caller waits until `deadline`, or for the pool's
+  ## acquire timeout when it is none (module header, DEADLINES). Raises
+  ## `PgPoolRefused` when the pool refuses to serve.
   # Check the refusal first, so that a withheld pool, which is never
   # started, reports its reason.
   if p.refused.len > 0:
     raise poolRefused("pool " & p.name & " refuses to serve: " & p.refused)
   if not p.started:
     raise poolRefused("pool " & p.name & " was not started (no self-test)")
+  result.explicit = deadline.isSome
+  result.deadline =
+    if deadline.isSome: deadline.get
+    else: getMonoTime() + initDuration(milliseconds = p.acquireTimeoutMs)
   while p.idle.len > 0:
     let c = p.idle.pop()
-    if c.isOpen: return AcquireDecision(kind: acquireIdle, conn: c,
-                                        refill: result.refill)
+    if c.isOpen:
+      result.kind = acquireIdle
+      result.conn = c
+      return
     dec p.open
     result.refill = true
+  if result.explicit and millisUntil(result.deadline) <= 0:
+    # The deadline has passed already: no connection is opened for a caller
+    # who cannot wait for it, and the wait ends at once.
+    result.kind = acquireWait
+    return
   if not p.warm and p.open < p.maxSize:
     inc p.open
     result.kind = acquireOpen
+    # An explicit deadline bounds the handshake too, which then never
+    # waits longer than the caller would.
+    result.openTimeoutMs =
+      if result.explicit:
+        min(PoolConnectTimeoutMs, max(0, millisUntil(result.deadline)))
+      else: PoolConnectTimeoutMs
     return
   result.kind = acquireWait
-  result.deadline = getMonoTime() + initDuration(
-      milliseconds = p.acquireTimeoutMs)
 
 proc wait*(p: PgPool; w: PoolWaiter) =
   ## Queues a caller of `acquire` that waits for a connection.
@@ -324,11 +382,27 @@ proc openFailed*(p: PgPool) =
   ## A connection the pool counted open could not be opened.
   dec p.open
 
-proc acquireTimedOut*(p: PgPool): ref PgDeadlineExceeded =
+proc acquireTimedOut*(p: PgPool; d: AcquireDecision): ref PgDeadlineExceeded =
   ## The error of an `acquire` that waited in vain, until the deadline of its
-  ## decision (`AcquireDecision`), which the adapter raises.
-  deadlineExceeded("no connection of pool " & p.name & " within " &
-                   $p.acquireTimeoutMs & " ms")
+  ## decision `d`, which the adapter raises; counted in `deadlinesExpired`.
+  inc p.counters.deadlinesExpired
+  deadlineExceeded(
+    if d.explicit: "no connection of pool " & p.name & " before its deadline"
+    else: "no connection of pool " & p.name & " within " &
+      $p.acquireTimeoutMs & " ms")
+
+proc acquireOpenFailed*(p: PgPool; d: AcquireDecision;
+                        e: ref CatchableError): ref CatchableError =
+  ## A connection the pool counted open for the caller of `acquire` (an
+  ## `acquireOpen` decision `d`) could not be opened, with `e`: gives back
+  ## its count (`openFailed`), and returns the error the caller gets: `e`,
+  ## or `PgDeadlineExceeded` when the caller's deadline ended the handshake
+  ## (module header, DEADLINES).
+  p.openFailed()
+  if d.explicit and e of PgConnectionError and
+      millisUntil(d.deadline) <= 0:
+    return p.acquireTimedOut(d)
+  e
 
 proc beginRelease*(p: PgPool; c: PgConnection): ReleaseDecision =
   ## Takes a connection back. A connection that failed, is retired or is
@@ -359,17 +433,21 @@ proc beginRelease*(p: PgPool; c: PgConnection): ReleaseDecision =
 
 # The handshake and the refill
 
-proc handshakeProcedure*(p: PgPool; ctx: StepContext): Procedure =
-  ## Opens one new connection for the pool through its rotating target, and
-  ## counts it; the connection is left in `ctx` (`connected`).
+proc handshakeProcedure*(p: PgPool; ctx: StepContext;
+                         timeoutMs = PoolConnectTimeoutMs): Procedure =
+  ## Opens one new connection for the pool through its rotating target,
+  ## waiting at most `timeoutMs` for it, and counts it; the connection gets
+  ## the pool's cancel grace period and counters (module header, DEADLINES)
+  ## and is left in `ctx` (`connected`).
   result = iterator (): Step {.closure.} =
     inc p.handshaking
     p.maxHandshaking = max(p.maxHandshaking, p.handshaking)
     try:
-      let connecting = p.rt.connectProcedure(p.profile, PoolConnectTimeoutMs,
-                                             ctx)
+      let connecting = p.rt.connectProcedure(p.profile, timeoutMs, ctx)
       for s in connecting(): yield s
-      discard ctx.connected()
+      let c = ctx.connected()
+      c.cancelGraceMs = p.cancelGraceMs
+      c.counters = p.counters
       inc p.opened
     finally:
       dec p.handshaking

@@ -128,6 +128,16 @@
 ## is sent, without libpq's message about it, which can quote the string,
 ## the password included.
 ##
+## DEADLINES AND DRAINS. A batch whose deadline passes is cancelled on the
+## server and read to its end before its connection is used again
+## (core/cancel.nim). Meanwhile the connection is DRAINING (`draining`): no
+## other operation may use it, and an adapter makes one that is started
+## then wait for the drain to end. How long a drain may take is the
+## connection's cancel grace period (`cancelGraceMs`); what its deadlines
+## and drains did is counted into its pool's counters (`CancelCounters`),
+## which a connection outside a pool keeps for itself; and what its last
+## drain read is kept on it (`DrainRecord`).
+##
 ## LISTEN/NOTIFY. `subscribe` adds a channel to the session's
 ## subscriptions. libpq collects notifications whenever it reads from the
 ## connection (`consume`), while a batch runs or while a notification wait
@@ -166,6 +176,29 @@ type
     adapter*: string ## the adapter module that opened the connection, through
                        ## which alone it is used (core/ownership.nim)
 
+  CancelCounters* = ref object
+    ## What the deadlines and the drains of a pool's connections did
+    ## (core/pool.nim, COUNTERS): the pool and each of its connections share
+    ## one, into which the connections count (core/cancel.nim). A
+    ## connection outside a pool has one of its own.
+    draining*: int ## connections draining an abandoned batch now
+    cancelsSent*: int ## cancel requests sent
+    deadlinesExpired*: int ## deadlines that passed, of batches and of `acquire`
+    closedAfterCancel*: int ## connections closed because their drain did not
+                              ## end with the connection kept
+
+  DrainRecord* = object
+    ## What a connection's last drain did (core/cancel.nim). The library
+    ## counts what the drain read, and reports none of it to the batch's
+    ## caller, who has gone; tests and status pages read it here.
+    ended*: bool ## a drain has ended
+    kept*: bool ## it kept the connection; otherwise it closed it
+    cancelSent*: bool ## a cancel request was sent
+    cancelCompleted*: bool ## libpq reported the cancel request complete
+    results*: int ## the results the drain read
+    sqlState*: string ## the SQLSTATE of the first error among them; "" for none
+    reason*: string ## why it closed the connection; "" when it kept it
+
   PgConnection* = ref object
     conn: PGconn
     binding: ConnBinding
@@ -182,6 +215,14 @@ type
     preparedLimit: int
     owner: Owner    ## the thread and process that opened it (core/ownership.nim)
     offLoop: bool   ## its handshake ran on a helper thread
+    # Its deadlines and drains (module header, DEADLINES AND DRAINS): whether
+    # an abandoned batch is being read to its end, how long that may take,
+    # the counters it counts into (its pool's, or its own), and what its last
+    # drain did.
+    draining: bool
+    cancelGraceMs: int
+    counters: CancelCounters
+    lastDrain: DrainRecord
 
 method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -189,6 +230,12 @@ method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## THE ADAPTER'S HOLD ON THE SOCKET). It raises nothing, so that closing a
   ## connection always goes on to close it.
   discard
+
+const DefaultCancelGraceMs* = 2_000
+  ## The cancel grace period of a connection whose pool, or whose caller of
+  ## `connectPg`, sets none: how long the cancel of an abandoned batch and
+  ## the reading of the rest of it may take before the connection is closed
+  ## (core/cancel.nim).
 
 proc millisUntil*(deadline: MonoTime): int =
   ## The milliseconds left until `deadline`, rounded up, so that a wait of
@@ -245,6 +292,20 @@ proc waitOn*(c: PgConnection; wait: Wait;
   if c.socket < 0:
     raise c.lost("the connection to the server is lost")
   Need(wait: wait, fd: c.socket, deadline: deadline)
+
+proc closedError*(c: PgConnection): ref PgConnectionError =
+  ## The error of an operation that finds the connection closed (08003),
+  ## saying why when a drain closed it.
+  let why = c.lastDrain.reason
+  connectionError(if why.len > 0: "the connection is closed: " & why
+                  else: "the connection is closed", "08003")
+
+proc deadlinePassed*(c: PgConnection; what: string): ref PgDeadlineExceeded =
+  ## The error of a deadline that passed while the caller waited for `what`
+  ## on the connection, counted in its pool's `deadlinesExpired` (module
+  ## header, DEADLINES AND DRAINS).
+  inc c.counters.deadlinesExpired
+  deadlineExceeded("the deadline passed " & what)
 
 proc openError*(c: PgConnection; msg: string): ref PgConnectionError =
   ## The error of a connection that could not be opened (08001), naming its
@@ -316,7 +377,8 @@ proc newConnection*(conninfo: string; profile: PoolProfile;
                socket: -1,
                preparedLimit: (if profile ==
                    session: SessionStatementCache else: high(int)),
-               owner: currentOwner())
+               owner: currentOwner(), cancelGraceMs: DefaultCancelGraceMs,
+               counters: CancelCounters())
 
 proc checkOwner*(c: PgConnection) =
   ## Raises `PgUsageError` unless the caller is the thread, in the process,
@@ -342,6 +404,31 @@ proc busy*(c: PgConnection): bool = c.busy
   ## A batch or a notification wait is using the connection.
 
 proc `busy=`*(c: PgConnection; value: bool) = c.busy = value
+
+proc draining*(c: PgConnection): bool = c.draining
+  ## An abandoned batch is being read to its end: no other operation may use
+  ## the connection until the drain has ended (module header, DEADLINES AND
+  ## DRAINS).
+
+proc `draining=`*(c: PgConnection; value: bool) = c.draining = value
+
+proc cancelGraceMs*(c: PgConnection): int = c.cancelGraceMs
+  ## How long a drain of the connection may take.
+
+proc `cancelGraceMs=`*(c: PgConnection; ms: int) = c.cancelGraceMs = ms
+
+proc counters*(c: PgConnection): CancelCounters = c.counters
+  ## The counters its deadlines and drains count into: its pool's, or its
+  ## own.
+
+proc `counters=`*(c: PgConnection; counters: CancelCounters) =
+  c.counters = counters
+
+proc lastDrain*(c: PgConnection): DrainRecord = c.lastDrain
+  ## What the connection's last drain did; `ended` is false when it never
+  ## drained.
+
+proc `lastDrain=`*(c: PgConnection; r: DrainRecord) = c.lastDrain = r
 
 proc preparedSet*(c: PgConnection): var OrderedTable[string, bool] =
   ## The statement names the connection has prepared, oldest first: the
@@ -775,11 +862,17 @@ proc dispatchNotifications*(c: PgConnection) =
     for h in c.subscribers.getOrDefault(channel):
       h(channel, payload, pid)
 
+proc consumeInput*(c: PgConnection) =
+  ## Reads what the server has sent, once the socket is readable, and keeps
+  ## the notifications among it in libpq's queue: what a drain reads, which
+  ## runs none of the caller's code (core/cancel.nim).
+  if PQconsumeInput(c.conn) == 0:
+    raise c.lost("reading from the server failed")
+
 proc consume*(c: PgConnection) =
   ## Reads what the server has sent, once the socket is readable, and
   ## dispatches the notifications among it.
-  if PQconsumeInput(c.conn) == 0:
-    raise c.lost("reading from the server failed")
+  c.consumeInput()
   c.dispatchNotifications()
 
 proc quoteChannel(channel: string): string =
@@ -808,10 +901,12 @@ proc beginNotificationWait*(c: PgConnection; timeoutMs: int): Need =
   ## arrived; when the deadline passes first, there is nothing to do.
   ## Raises `PgConnectionError`, 08003 when the connection is closed or
   ## broken and 08006 when libpq has closed its socket (`waitOn`); and
-  ## `PgUsageError` when another operation is using it.
+  ## `PgUsageError` when another operation is using it, a drain included
+  ## (module header, DEADLINES AND DRAINS), which an adapter waits out
+  ## first.
   if c.conn.isNil or c.broken:
-    raise connectionError("the connection is closed", "08003")
-  if c.busy:
+    raise c.closedError()
+  if c.busy or c.draining:
     raise usageError("the connection is in use by another operation")
   c.dispatchNotifications()
   c.waitOn(waitRead, some(getMonoTime() + initDuration(

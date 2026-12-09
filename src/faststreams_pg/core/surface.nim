@@ -17,10 +17,11 @@ export types except borrowedRow, connectionError, serverError,
 export connection.PgConnection, connection.close, connection.isOpen,
   connection.backendPid, connection.transactionStatus,
   connection.preparedNames, connection.channels, connection.openedOffLoop,
-  connection.withConnectTimeout
+  connection.withConnectTimeout, connection.DefaultCancelGraceMs
 export rotating_target.Reresolver, rotating_target.RotatingTarget,
   rotating_target.newRotatingTarget, rotating_target.isAuthFailure
 export pool.PgPool, pool.Jitter, pool.RefillFirstDelayMs,
   pool.RefillMaxDelayMs, pool.refillDelayMs, pool.jitteredMs,
-  pool.refillWaitMs, pool.rotation, pool.idleCount, pool.withhold, pool.close
+  pool.refillWaitMs, pool.rotation, pool.idleCount, pool.withhold, pool.close,
+  pool.PoolStats, pool.stats
 export verified_tls except RefusedBeforeConnecting

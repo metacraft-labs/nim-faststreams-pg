@@ -22,18 +22,19 @@ which an application never calls.
 
 ## The core's modules
 
-| Module                     | Holds                                                                                       |
-| -------------------------- | ------------------------------------------------------------------------------------------- |
-| `core/types.nim`           | Profiles, statements, parameters, batch items and outcomes, owned results, borrowed rows.   |
-| `core/ownership.nim`       | The thread and process an object belongs to, and the check that refuses its use elsewhere.  |
-| `core/connection.nim`      | `PgConnection`; opening one on the loop or on a helper thread; closing; notifications.      |
-| `core/batch.nim`           | The batch state machine: queueing, flushing, reading results, the record of prepared names. |
-| `core/procedures.nim`      | Procedures: what takes several connections and batches in a row, written once (below).      |
-| `core/rotating_target.nim` | Credential re-resolution, as a procedure.                                                   |
-| `core/selftest.nim`        | A pool's self-test, as a procedure.                                                         |
-| `core/pool.nim`            | `PgPool`: its bookkeeping, the decisions of acquire and release, its handshake and refill.  |
-| `core/verified_tls.nim`    | The verified-TLS policy for connection strings.                                             |
-| `core/surface.nim`         | The public interface every adapter re-exports.                                              |
+| Module                     | Holds                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------- |
+| `core/types.nim`           | Profiles, statements, parameters, batch items and outcomes, owned results, borrowed rows.    |
+| `core/ownership.nim`       | The thread and process an object belongs to, and the check that refuses its use elsewhere.   |
+| `core/connection.nim`      | `PgConnection`; opening one on the loop or on a helper thread; closing; notifications.       |
+| `core/batch.nim`           | The batch state machine: queueing, flushing, reading results, the record of prepared names.  |
+| `core/cancel.nim`          | Cancelling a batch on the server and reading the rest of it before its connection is reused. |
+| `core/procedures.nim`      | Procedures: what takes several connections and batches in a row, written once (below).       |
+| `core/rotating_target.nim` | Credential re-resolution, as a procedure.                                                    |
+| `core/selftest.nim`        | A pool's self-test, as a procedure.                                                          |
+| `core/pool.nim`            | `PgPool`: its bookkeeping, the decisions of acquire and release, its handshake and refill.   |
+| `core/verified_tls.nim`    | The verified-TLS policy for connection strings.                                              |
+| `core/surface.nim`         | The public interface every adapter re-exports.                                               |
 
 ## The contract: needs
 
@@ -90,14 +91,17 @@ Their states:
   ran, frees the connection, and has its outcomes. `step(readable)` is told
   whether the socket became readable since the last step, and reads that
   input first. Row callbacks and notification handlers run inside `step`.
-  An adapter that stops waiting for a batch between two steps calls
-  `abandon`: until the library can cancel a batch on the server and read the
-  rest of it, the connection is closed, so that nothing of the abandoned
-  batch reaches the next one.
+  A batch may have a deadline, which every need it returns carries; at the
+  deadline the adapter calls `timedOut`, and then `abandon`. A batch its
+  caller abandons is cancelled on the server and read to its end before
+  its connection is used again (`abandon`, which starts a drain; see
+  [Deadlines, cancellation and the drain](#deadlines-cancellation-and-the-drain)).
+  An adapter that can no longer wait for the socket at all calls `abort`
+  instead, which closes the connection.
 - **A connection** is open, and busy while a batch or a notification wait
-  uses it; broken once it failed (it is not used again); retired when its
-  holder may finish with it but its pool must close it on release; and
-  closed.
+  uses it; draining while the library reads the rest of an abandoned batch;
+  broken once it failed (it is not used again); retired when its holder may
+  finish with it but its pool must close it on release; and closed.
 
 When the core closes a connection, it first calls `unbind` on the adapter's
 `ConnBinding` (the adapter's hold on the socket), so the adapter can take
@@ -197,6 +201,112 @@ A pool's decisions are the core's; what waits is the adapter's:
 - `start` runs the self-test procedure, then `finishStart` records its
   verdict.
 
+## Deadlines, cancellation and the drain
+
+A caller bounds a batch with a deadline (`Deadline`, an absolute instant on
+the monotonic clock, or none). When the deadline passes, the batch may still
+be running on the server, and nothing the server sends for it may reach the
+connection's next batch. So the library cancels it on the server and reads
+the rest of it before the connection is used again (the drain), or closes
+the connection.
+
+The batch's caller does not wait for any of that: at the deadline its batch
+fails with `PgDeadlineExceeded`. The drain goes on without the caller, under
+the adapter: on an event loop as a task of its own, which ends at the latest
+when the grace period does (below).
+
+### A connection's states
+
+| State     | What the core records                               | Used by                                       |
+| --------- | --------------------------------------------------- | --------------------------------------------- |
+| idle      | in its pool's list of idle connections              | the next `acquire`                            |
+| lent      | held by a caller, `busy` false                      | its holder                                    |
+| in flight | `busy`: a batch (`BatchRun`) or a notification wait | that operation alone                          |
+| draining  | `busy` and `draining`: an abandoned batch (`Drain`) | the drain alone; a new operation waits it out |
+| closed    | `broken`, and the libpq connection finished         | nobody                                        |
+
+A connection that drains is out of its pool: a release that finds it
+draining is finished only once the drain has ended, by the adapter, which
+then gives the connection to the pool's usual release (`beginRelease`). The
+pool still counts it open meanwhile, so an on-demand pool does not open one
+more in its place.
+
+### The drain (`Drain`, core/cancel.nim)
+
+`abandon` on a batch that has not ended turns it into a drain, and returns
+it; on a batch that has ended it returns nil, and there is nothing to do.
+The drain marks the connection draining, counts it in its pool's
+`draining`, sends the cancel (below), and from then on reads the batch in
+drain mode: what the server sends is read and discarded, no row callback
+and no notification handler runs (the caller has gone), and notifications
+stay in libpq's queue for the connection's next batch or wait. The batch
+still keeps the connection's record of prepared statements exact, since a
+Parse of the batch may have run before the cancel. The drain counts what
+it read and the first error among it (`DrainRecord`, which a connection
+keeps for its last drain: after an effective cancel, 57014).
+
+The connection is used again only when both of these have happened, in
+either order:
+
+1. the cancel request completed: libpq reported it complete
+   (`PQcancelPoll` returning `PGRES_POLLING_OK`), which it does only once
+   the server has closed the cancel connection, the server's way of saying
+   it has acted on the request; no cancel of this connection can then still
+   be on its way to the server, which discards a cancel that finds the
+   backend waiting for a command;
+2. every result of the batch has been read, up to and including its Sync.
+
+If both have not happened by the end of the cancel grace period, counted
+from when the batch was abandoned (`cancelGraceMs`, 2 s unless the pool or
+`connectPg` is given another), the connection is closed and counted in
+`closedAfterCancel`. So is a connection whose cancel cannot be sent or
+fails, and one that fails while it drains. A batch that has read every
+statement's results and waits only for its Sync's sends no cancel: the
+server has nothing left to stop, and the drain only reads the Sync's
+result, within the same grace period.
+
+### The cancel
+
+A cancel goes over a cancel connection of its own (`PQcancelCreate`),
+which keeps the connection's `sslmode` and `gssencmode`, so a cancel to a
+server reached over TLS is sent over TLS
+([libpq-cancel](https://www.postgresql.org/docs/17/libpq-cancel.html)). The
+library never calls `PQcancel` or `PQrequestCancel`, which block and never
+encrypt. The cancel is sent on the loop: `PQcancelStart`, then a
+`PQcancelPoll` each time the cancel connection's socket is ready, as a
+handshake on the loop does (libpq applies no `connect_timeout` to it: the
+grace period bounds it). The socket can change between two polls, so the
+adapter takes it from every need, registers it for that wait only, and
+takes it off its loop before it calls the core again.
+
+### The adapter's contract for a drain
+
+A drain is driven like the other machines, except that it waits on two
+things at once: the connection's socket for the batch, and the cancel
+connection's socket. Each call returns `DrainNeeds`: the batch's need, the
+cancel's need (`waitNone` when there is nothing to wait for), and the end
+of the grace period.
+
+| Call                   | When                                                       |
+| ---------------------- | ---------------------------------------------------------- |
+| `begin`                | first, with nothing armed on the connection's socket       |
+| `batchReady(readable)` | the connection's socket is ready                           |
+| `cancelReady`          | the cancel connection's socket is ready                    |
+| `expire`               | the grace period has ended first                           |
+| `fail(why)`            | the adapter cannot wait any more (its loop refused a call) |
+
+The drain has `ended` once it kept the connection (`kept`) or closed it.
+The adapter then completes a release that waited for it, and lets an
+operation that waits for the drain go on: a batch or a wait for
+notifications started on a draining connection waits until the drain has
+ended, within its own deadline, and then runs, or fails because the drain
+closed the connection.
+
+At the deadline the adapter's wait for the batch ends (every need of the
+batch carries the deadline); it calls `timedOut`, which counts the deadline
+in `deadlinesExpired` and returns the `PgDeadlineExceeded` to raise, then
+`abandon`, and drives the drain it returns.
+
 ## Errors and cancellation
 
 The core raises the library's errors, and what the caller's own code raises
@@ -216,10 +326,11 @@ procedure raises: the chronos adapter declares `PgError` and
 `CancelledError`, and `CatchableError` where the caller's code runs.
 
 When a caller stops waiting (a cancelled chronos future), the adapter tells
-the core: it calls `abandon` on a handshake on the loop or on a batch, sets
-`abandoned` on a handshake off the loop, ends a pool's waiting caller's
-wait (`endWait`, and gives back a connection handed over meanwhile), and
-answers a procedure's step with the cancellation (above).
+the core: it calls `abandon` on a handshake on the loop, sets `abandoned` on
+a handshake off the loop, calls `abort` on a batch (which closes its
+connection; the chronos adapter does not drain a batch yet), ends a pool's
+waiting caller's wait (`endWait`, and gives back a connection handed over
+meanwhile), and answers a procedure's step with the cancellation (above).
 
 ## Writing an adapter
 

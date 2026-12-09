@@ -126,6 +126,17 @@
 ##   (core/connection.nim, `followSocket`); and `keep_armed` lets the
 ##   std/asyncdispatch adapter call the core with a callback still armed
 ##   on the socket (asyncdispatch.nim, `disarm`).
+## - `FASTSTREAMS_PG_TEST_CANCEL` injects faults into what follows a batch's
+##   deadline (core/cancel.nim): `no_drain` lets the connection be used
+##   again as soon as its cancel has completed, with the rest of the batch
+##   unread;
+##   `no_cancel` sends no cancel, and only reads the rest of the batch;
+##   `keep_after_grace` keeps a connection whose drain did not end within
+##   the grace period; and in the std/asyncdispatch adapter,
+##   `no_wait_for_drain` starts a batch on a draining connection without
+##   waiting for the drain to end, and `release_at_once` gives a draining
+##   connection back to its pool at once instead of when its drain ends
+##   (asyncdispatch.nim, DEADLINES).
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"
@@ -145,6 +156,7 @@ const
   socketSwitch* = "FASTSTREAMS_PG_TEST_SOCKET"
   errorsSwitch* = "FASTSTREAMS_PG_TEST_ERRORS"
   dispatcherSwitch* = "FASTSTREAMS_PG_TEST_DISPATCHER"
+  cancelSwitch* = "FASTSTREAMS_PG_TEST_CANCEL"
 
 when defined(faststreamsPgTestSwitches):
   import std/[os, posix]

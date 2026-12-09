@@ -2,10 +2,21 @@
 
 ## The values every part of the library shares, whichever event loop runs
 ## it: capability profiles, statements and their parameters, the items and
-## outcomes of a batch, owned results and borrowed rows, and the errors the
-## library raises. None of them holds a future, a timer or a socket, so the
-## core (the rest of core/) and every adapter (asyncdispatch.nim) build on
-## them alike.
+## outcomes of a batch, owned results and borrowed rows, deadlines, and the
+## errors the library raises. None of them holds a future, a timer or a
+## socket, so the core (the rest of core/) and every adapter
+## (asyncdispatch.nim) build on them alike.
+##
+## DEADLINES. A deadline (`Deadline`) is an absolute instant on the monotonic
+## clock (std/monotimes), or none, so that one deadline can bound a whole
+## request: the wait for a connection (`acquire`) and every batch after it.
+## A batch's deadline covers sending it, the server's work and reading every
+## result up to its Sync. When it passes, the caller's batch fails with
+## `PgDeadlineExceeded`, and the library cancels the batch on the server and
+## reads the rest of it before the connection is used again, or closes the
+## connection (core/cancel.nim). A batch that failed so may have run all,
+## some or none of its statements, and a `COMMIT` in it may have committed:
+## a caller that writes treats it as it treats a lost connection.
 ##
 ## READING ROWS. An owned result (`PgResult`) is a copy of the whole result
 ## in strings the caller owns, complete before the batch's future completes,
@@ -35,7 +46,7 @@
 ## code raises (a row callback, a notification handler, a re-resolver)
 ## reaches the caller unchanged, and is the caller's.
 
-import std/[options, strutils]
+import std/[monotimes, options, strutils, times]
 # faststreams is imported selectively, for its synchronous output stream
 # only: faststreams exports the async layer that its own build-wide define
 # selects (std/asyncdispatch, chronos, or one an embedding host supplies),
@@ -139,8 +150,11 @@ type
     ## * `08003`: an operation found it closed.
 
   PgDeadlineExceeded* = object of PgError
-    ## A deadline passed while the caller waited: `acquire` found no
-    ## connection within the pool's acquire timeout. `sqlState` is empty.
+    ## A deadline passed while the caller waited (module header,
+    ## DEADLINES): `acquire` found no connection before its deadline, or
+    ## within the pool's acquire timeout when it was given none; or a batch
+    ## did not end before its deadline, and is cancelled on the server.
+    ## `sqlState` is empty.
 
   PgCancelled* = object of PgError
     ## The caller abandoned a batch. Nothing raises it yet: the library
@@ -173,6 +187,11 @@ type
     ## (`getInt64`). `sqlState` is empty.
 
   NotifyHandler* = proc (channel, payload: string; backendPid: int) {.closure, gcsafe.}
+
+  Deadline* = object
+    ## When an operation must have ended: an absolute instant on the
+    ## monotonic clock, or none (module header, DEADLINES).
+    at*: Option[MonoTime]
 
   Statement* = object
     ## What is sent for a statement: the SQL text, the parameter types
@@ -220,6 +239,18 @@ const
   BoolOid* = Oid(16)
   JsonbOid* = Oid(3802)
   TimestamptzOid* = Oid(1184)
+
+# Deadlines (module header)
+
+proc noDeadline*(): Deadline = Deadline()
+  ## No deadline: the operation waits as long as it takes (`acquire`: the
+  ## pool's acquire timeout).
+
+proc deadlineAt*(t: MonoTime): Deadline = Deadline(at: some(t))
+  ## The deadline at the instant `t` of the monotonic clock.
+
+proc deadlineIn*(d: times.Duration): Deadline = deadlineAt(getMonoTime() + d)
+  ## The deadline `d` from now.
 
 # Parameters and statements
 
