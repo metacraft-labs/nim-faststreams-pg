@@ -240,30 +240,56 @@ proc offLoopCancel*(target: string; offLoop: bool; tag: string): OffLoopSeen =
   p.release(c)
   p.close()
 
+proc notifyingBatch(c: PgConnection; target, tag: string;
+                    handler: NotifyHandler): seq[Outcome] =
+  ## The batch of a notification handler's scenario (t_callback_release.nim):
+  ## `c` listens on a channel with `handler` twice; another connection sends
+  ## two notifications on it, which reach `c`'s socket while `c` is idle;
+  ## then `c` runs `pg_sleep(30)`, whose first read of the socket hands
+  ## both notifications to the handlers inside the batch's step, while the
+  ## statement runs.
+  let channel = "notify_" & tag
+  c.listen(channel, handler)
+  c.listen(channel, handler)
+  let notifier = connectPg(target, session)
+  discard notifier.exec("SELECT pg_notify('" & channel & "', 'one'), " &
+                        "pg_notify('" & channel & "', 'two')")
+  notifier.close()
+  sleep(100)
+  c.runBatch(@[item(statement(sleepTag(tag)))])
+
 proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   ## The scenario of t_callback_release.nim: on a pool of one connection,
   ## the row callback of a batch in flight releases the batch's connection
   ## at the first row (`way` "release"), closes it ("close"), or raises
   ## ("raise"). The call drains a released batch, and one whose callback
-  ## raised, before it returns, so the connection is back by then.
+  ## raised, before it returns, so the connection is back by then. With
+  ## `way` "notify-release" a notification handler releases it instead, at
+  ## its first run (`notifyingBatch`).
   let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
   p.start()
   let c = p.acquire()
   var calls = 0
   var inFlight = false
   var askedAt: MonoTime
-  let onRow = proc (row: PgRowBorrowed) =
+  let act = proc () =
     inc calls
     if calls == 1:
       inFlight = c.busy
       askedAt = getMonoTime()
-      case way
+      case way.replace("notify-", "")
       of "release": p.release(c)
       of "raise":
         raise newException(CallbackFailure, "the callback failed at its first row")
       else: c.close()
   try:
-    discard c.forEachRow(rowsThenSleep(tag), [], onRow)
+    if way.startsWith("notify-"):
+      discard notifyingBatch(c, target, tag, proc (ch, payload: string;
+                                                    pid: int) {.gcsafe.} =
+        {.cast(gcsafe).}: act())
+    else:
+      discard c.forEachRow(rowsThenSleep(tag), [],
+                           proc (row: PgRowBorrowed) = act())
   except CatchableError as e:
     result.raised = raisedBy(e)
   result.endedAfterMs = msSince(askedAt)

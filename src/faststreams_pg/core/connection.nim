@@ -998,8 +998,11 @@ proc dispatchNotifications*(c: PgConnection) =
   ## channel; inside a batch's step, none after a handler asked for the
   ## connection to be closed or for its batch to be abandoned
   ## (`abandonAsked`), and none once a handler closed it (module header,
-  ## CLOSING A CONNECTION).
-  while not c.closeAsked and not c.abandonAsked and not c.conn.isNil:
+  ## CLOSING A CONNECTION). The request to abandon is read through
+  ## `abandonAsked(c)`, the procedure, not the field, as for row callbacks
+  ## (core/batch.nim), so that the test fault that procedure reads covers
+  ## both.
+  while not c.closeAsked and not abandonAsked(c) and not c.conn.isNil:
     let n = PQnotifies(c.conn)
     if n.isNil: break
     let channel = $n.relname
@@ -1012,7 +1015,7 @@ proc dispatchNotifications*(c: PgConnection) =
     # THE SOCKET).
     c.followSocket()
     for h in c.subscribers.getOrDefault(channel):
-      if c.closeAsked or c.abandonAsked or c.conn.isNil: break
+      if c.closeAsked or abandonAsked(c) or c.conn.isNil: break
       c.inCallerCode = true # left set when the handler raises
       h(channel, payload, pid)
       c.inCallerCode = false

@@ -334,12 +334,32 @@ proc foreignCanceller*(target, tag: string): ForeignCancellerSeen =
   result.ownCreated = r.rows[0].values[1].get == "true"
   c.close()
 
+proc notifyingBatch(c: PgConnection; target, tag: string;
+                    handler: NotifyHandler; canceller: Canceller): auto =
+  ## The batch of a notification handler's scenario (t_callback_release.nim):
+  ## `c` listens on a channel with `handler` twice; another connection sends
+  ## two notifications on it, which reach `c`'s socket while `c` is idle;
+  ## then `c` runs `pg_sleep(30)`, whose first read of the socket hands
+  ## both notifications to the handlers inside the batch's step, while the
+  ## statement runs.
+  let channel = "notify_" & tag
+  waitFor c.listen(channel, handler)
+  waitFor c.listen(channel, handler)
+  let notifier = waitFor connectPg(target, session)
+  discard waitFor notifier.exec("SELECT pg_notify('" & channel &
+                                "', 'one'), pg_notify('" & channel & "', 'two')")
+  notifier.close()
+  waitFor sleepAsync(100.milliseconds)
+  c.runBatch(@[item(statement(sleepTag(tag)))], canceller = canceller)
+
 proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   ## The scenario of t_callback_release.nim: on a pool of one connection,
   ## the row callback of a batch in flight releases the batch's connection
   ## at the first row (`way` "release"), closes it ("close"), triggers the
   ## batch's `Canceller` ("cancel") or raises ("raise"); after the last two,
-  ## the connection is released while it drains.
+  ## the connection is released while it drains. With `way` "notify-release"
+  ## or "notify-cancel" a notification handler does the same instead, at
+  ## its first run (`notifyingBatch`).
   let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
   waitFor p.start()
   let c = waitFor p.acquire()
@@ -347,19 +367,27 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   var calls = 0
   var inFlight = false
   var askedAt, endedAt: MonoTime
-  let onRow = proc (row: PgRowBorrowed) =
+  let action = way.replace("notify-", "")
+  let act = proc () =
     inc calls
     if calls == 1:
       inFlight = c.busy
       askedAt = getMonoTime()
-      case way
+      case action
       of "release": p.release(c)
       of "cancel": canceller.cancel()
       of "raise":
         raise newException(CallbackFailure, "the callback failed at its first row")
       else: c.close()
-  let fut = c.runBatch(@[item(statement(rowsThenSleep(tag)), [], onRow)],
-                       canceller = canceller)
+  let fut =
+    if way.startsWith("notify-"):
+      notifyingBatch(c, target, tag, proc (ch, payload: string;
+                                           pid: int) {.gcsafe.} =
+        {.cast(gcsafe).}: act(), canceller)
+    else:
+      c.runBatch(@[item(statement(rowsThenSleep(tag)), [],
+                        proc (row: PgRowBorrowed) = act())],
+                 canceller = canceller)
   fut.addCallback(proc (udata: pointer) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
       endedAt = getMonoTime())
@@ -382,7 +410,7 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
             "NULL")
       except CatchableError as e:
         result.next = "raised " & $raisedBy(e)
-    if way in ["cancel", "raise"]:
+    if action in ["cancel", "raise"]:
       p.release(c) # while it drains: taken back once drained
     result.back = eventually(proc (): bool = p.stats.idle == 1, 5.0)
   result.drain = c.lastDrain
