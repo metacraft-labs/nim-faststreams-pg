@@ -44,6 +44,24 @@ proc runningPid(observer: PgConnection; tag: string): int =
       [param(tag)])
   parseInt(r.rows[0].values[0].get)
 
+proc runningBefore(observer: PgConnection; tag: string; started: MonoTime;
+                   deadlineMs: float): int =
+  ## The server process running a statement tagged `tag`, looked for every
+  ## 5 ms until the deadline, `deadlineMs` after `started`; 0, said on the
+  ## output, when the observer has not seen it by then. Only a look that
+  ## has returned by the deadline counts, so a pid found is that of a
+  ## statement the server ran before it; and the looking goes on until
+  ## then, so a statement that reaches the server late on a busy host is
+  ## still seen.
+  while true:
+    let pid = observer.runningPid(tag)
+    if msSince(started) > deadlineMs: break
+    if pid > 0: return pid
+    waitFor sleepAsync(5.milliseconds)
+  echo "    the observer did not see the statement tagged ", tag,
+       " running before the deadline"
+  0
+
 proc runningCount(observer: PgConnection; tag: string): int =
   ## The server processes running a statement tagged `tag` now.
   let r = waitFor observer.query(statement("SELECT count(*)::int4 FROM " &
@@ -79,8 +97,7 @@ proc deadlineAndRelease*(target: string; profile: PoolProfile;
   fut.addCallback(proc (udata: pointer) {.gcsafe, raises: [].} =
     {.cast(gcsafe).}:
       failedAt = getMonoTime())
-  waitFor sleepAsync(100.milliseconds)
-  d.pid = observer.runningPid(tag)
+  d.pid = observer.runningBefore(tag, started, 200.0)
   d.activeBefore = d.pid > 0
   d.raised = settle(fut)
   d.elapsedMs = msBetween(started, failedAt)
@@ -163,8 +180,7 @@ proc grace*(relayTarget, observerTarget: string; r: Relay;
   let started = getMonoTime()
   let fut = c.runBatch(@[item(statement(sleepTag(tag)))],
                        deadlineIn(200.milliseconds))
-  waitFor sleepAsync(100.milliseconds)
-  result.activeBefore = observer.runningPid(tag) > 0
+  result.activeBefore = observer.runningBefore(tag, started, 200.0) > 0
   r.stall()
   result.raised = settle(fut)
   discard eventually(proc (): bool = not c.draining, 3.0)
