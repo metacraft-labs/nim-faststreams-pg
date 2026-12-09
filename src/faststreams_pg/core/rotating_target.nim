@@ -45,7 +45,7 @@
 ## re-resolution).
 
 import std/strutils
-import ./[types, procedures, verified_tls]
+import ./[types, connection, procedures, verified_tls]
 when defined(faststreamsPgTestSwitches):
   import ../private/test_switches
 
@@ -124,8 +124,10 @@ proc connectProcedure*(rt: RotatingTarget; profile: PoolProfile;
   ## re-resolution and at most one more attempt (module header). The
   ## connection is left in `ctx` (`connected`). A target that requires
   ## verified TLS and does not pass the policy is refused before anything
-  ## is sent (`PgConnectionError`, 08001).
+  ## is sent (`PgConnectionError`, 08001); before that, a libpq older than
+  ## 17 is refused (`PgUsageError`; core/connection.nim, THE LIBPQ FLOOR).
   result = iterator (): Step {.closure.} =
+    requireLibpqFloor()
     if rt.requireVerifiedTls: requireVerifiedTls(rt.target)
     yield connectStep(rt.target, profile, timeoutMs, rt.offLoop)
     var refused: ref PgConnectionError = nil

@@ -2,8 +2,8 @@
 
 ## Test switches: the faults the test suite injects into the library to show
 ## that each test can fail, and stand-ins for what a test cannot bring about
-## on cue: work that is slow, a libpq that is not thread-safe, and an event
-## loop that the system refuses.
+## on cue: work that is slow, a libpq that is not thread-safe or older than
+## the library needs, and an event loop that the system refuses.
 ##
 ## They exist only in a build with `-d:faststreamsPgTestSwitches`, which the
 ## test programs are compiled with (tests/config.nims). Every read of a
@@ -72,9 +72,11 @@
 ##   connection or a pool on its own thread, process and adapter
 ##   (core/ownership.nim): `no_thread_check` lets another thread use it,
 ##   `no_process_check` lets a child forked from its process use it,
-##   `no_adapter_check` lets another adapter's module use it; and
-##   `no_threadsafe_check` starts an off-loop handshake's helper thread
-##   without asking libpq whether it is thread-safe (core/connection.nim).
+##   `no_adapter_check` lets another adapter's module use it; and into the
+##   checks of libpq itself (core/connection.nim): `no_threadsafe_check`
+##   starts an off-loop handshake's helper thread without asking libpq
+##   whether it is thread-safe, and `no_version_check` opens a connection
+##   without asking libpq's version (THE LIBPQ FLOOR).
 ## - `FASTSTREAMS_PG_TEST_BLOCKING` injects faults into the blocking facade
 ##   (blocking.nim): `no_deadline` waits for a socket or a helper thread
 ##   without the core's deadline; `keep_late` never closes the connection of
@@ -110,6 +112,12 @@
 ##   (core/connection.nim). Every libpq the library supports is
 ##   thread-safe, so no other way shows what the library does with one that
 ##   is not.
+## - `FASTSTREAMS_PG_TEST_LIBPQ_VERSION=<number>` stands in for a libpq of
+##   another version: the library reads `PQlibVersion()` as that number,
+##   such as 160013 for libpq 16.13 (core/connection.nim, THE LIBPQ FLOOR).
+##   The test programs run with the libpq 17 they are linked against, and
+##   this shows what the library does with an older one without loading
+##   it.
 ## - `FASTSTREAMS_PG_TEST_SOCKET` injects faults into how the adapters let go
 ##   of a socket libpq closed by itself: `keep_dropped` leaves the adapter's
 ##   registration of it in place until the connection is closed
@@ -127,6 +135,7 @@ const
   redactSwitch* = "FASTSTREAMS_PG_TEST_REDACT"
   guardSwitch* = "FASTSTREAMS_PG_TEST_GUARD"
   libpqThreadsafeSwitch* = "FASTSTREAMS_PG_TEST_LIBPQ_THREADSAFE"
+  libpqVersionSwitch* = "FASTSTREAMS_PG_TEST_LIBPQ_VERSION"
   blockingSwitch* = "FASTSTREAMS_PG_TEST_BLOCKING"
   chronosSwitch* = "FASTSTREAMS_PG_TEST_CHRONOS"
   selectionSwitch* = "FASTSTREAMS_PG_TEST_SELECTION"

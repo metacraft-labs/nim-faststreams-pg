@@ -89,6 +89,23 @@
 ## the deadline, the deadline wins: the loop closes the connection the
 ## thread delivered as it gives up (`timedOut`).
 ##
+## THE LIBPQ FLOOR. The library runs with libpq 17 or later, the first
+## libpq that cancels a running statement without blocking (`PQcancelStart`,
+## https://www.postgresql.org/docs/17/libpq-cancel.html) and closes a
+## prepared statement at the protocol level (`PQsendClosePrepared`,
+## https://www.postgresql.org/docs/17/libpq-async.html#LIBPQ-PQSENDCLOSEPREPARED).
+## Before the library does anything for a new connection (parses its
+## connection string, judges it against the verified-TLS policy, or asks
+## libpq to connect), it asks libpq which version it is (`PQlibVersion`,
+## https://www.postgresql.org/docs/17/libpq-misc.html#LIBPQ-PQLIBVERSION)
+## and refuses an older one with `PgUsageError` (`requireLibpqFloor`). Every
+## operation that reaches a server opens a connection first, so the first
+## of them (`connectPg`, a rotating target's `connect`, a pool's self-test,
+## `start` or `acquire`) is refused, and nothing is ever sent through an
+## older libpq; what reaches no server (creating a pool, withholding it)
+## needs no libpq and is not refused. The check keeps no state: it asks
+## libpq again for each connection, at the cost of one call.
+##
 ## A connection belongs to the thread and the process that opened it
 ## (core/ownership.nim): its operations raise `PgUsageError` anywhere else.
 ## The only time the library itself moves a connection between threads is
@@ -226,13 +243,58 @@ proc openError*(c: PgConnection; msg: string): ref PgConnectionError =
   connectionError("cannot connect to PostgreSQL (" & c.target & "): " & msg,
                   "08001")
 
+# The libpq floor (module header)
+
+const LibpqFloor = 170000
+  ## The oldest libpq the library runs with, 17.0, as `PQlibVersion()`
+  ## reports it.
+
+proc libpqRelease(version: int): string =
+  ## A `PQlibVersion()` number as libpq's release is named: "16.13" for
+  ## 160013, and for a libpq older than 10, whose number gives two digits
+  ## to each of three parts, "9.6.3" for 90603
+  ## (https://www.postgresql.org/docs/17/libpq-misc.html#LIBPQ-PQLIBVERSION).
+  if version >= 100000:
+    $(version div 10000) & "." & $(version mod 10000)
+  else:
+    $(version div 10000) & "." & $(version div 100 mod 100) & "." &
+      $(version mod 100)
+
+proc requireLibpqFloor*() =
+  ## Raises `PgUsageError` when the program runs with a libpq older than 17,
+  ## naming the version it found and the version it needs (module header,
+  ## THE LIBPQ FLOOR). It is called before anything else is done for a new
+  ## connection: first in `newConnection`, and in a rotating target's
+  ## connection before the verified-TLS policy reads the connection string
+  ## (core/rotating_target.nim).
+  var version = int(PQlibVersion())
+  when defined(faststreamsPgTestSwitches):
+    # The stand-in for an older libpq, and the fault of
+    # test_libpq_below_17_is_refused: the library does not ask
+    # (private/test_switches.nim).
+    let standIn = switchValue(libpqVersionSwitch)
+    if standIn.len > 0:
+      try:
+        version = parseInt(standIn)
+      except ValueError:
+        discard # not a number: the real version stands
+    if switchValue(guardSwitch) == "no_version_check": return
+  if version < LibpqFloor:
+    raise usageError("the library needs libpq 17 or later, but the program " &
+                     "runs with libpq " & libpqRelease(version) &
+                     " (PQlibVersion() returns " & $version & ", below " &
+                     $LibpqFloor & ")")
+
 # The connection as the core and its adapter see it
 
 proc newConnection*(conninfo: string; profile: PoolProfile;
                     binding: ConnBinding): PgConnection =
   ## A connection to `conninfo`, not yet opened, whose socket the adapter
-  ## holds through `binding`. Raises `PgConnectionError` with SQLSTATE 08001
-  ## if libpq cannot parse `conninfo` (module header).
+  ## holds through `binding`. Raises `PgUsageError`, before anything else,
+  ## when the program runs with a libpq older than 17 (module header, THE
+  ## LIBPQ FLOOR); and `PgConnectionError` with SQLSTATE 08001 if libpq
+  ## cannot parse `conninfo` (module header).
+  requireLibpqFloor()
   let shown = redactedConnInfo(conninfo)
   if shown.isNone:
     # libpq would refuse it too, with a message that can quote the string,

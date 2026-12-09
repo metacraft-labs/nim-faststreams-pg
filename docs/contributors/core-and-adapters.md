@@ -228,9 +228,12 @@ provides the procedures that wait: `connectPg`, `runBatch` and the
 one-statement procedures, `listen`, `pumpNotifications`, a rotating
 target's `connect`, and a pool's `newPgPool`, `selfTest`, `start`,
 `acquire`, `release` and `refill`. Each is a short loop over the core: ask
-for a need, wait for it, call the core again. Its own state hangs on the
-core's objects through `ConnBinding` and `PoolBinding`, and its waiting
-callers are `PoolWaiter`s.
+for a need, wait for it, call the core again. Its `connectPg` creates each
+connection with the core's `newConnection` before it does anything else,
+which refuses a libpq older than 17 (`PgUsageError`; core/connection.nim,
+THE LIBPQ FLOOR), so no adapter checks libpq's version itself. Its own
+state hangs on the core's objects through `ConnBinding` and `PoolBinding`,
+and its waiting callers are `PoolWaiter`s.
 
 ## The conformance suite
 

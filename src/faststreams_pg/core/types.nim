@@ -163,13 +163,14 @@ type
     ## reaches the server: a connection or a pool used from a thread other
     ## than the one that created it, in a process forked from the one that
     ## created it, or through another adapter's module than the one that
-    ## created it (core/ownership.nim); a helper thread needed from a libpq
-    ## that is not thread-safe; `LISTEN` on a connection that is not a
-    ## session; a batch or a wait for notifications on a connection that
-    ## another operation is using. So is a borrowed row's value read as what
-    ## it does not hold: NULL as an integer or a boolean (`getInt64`,
-    ## `getBool`), or a value that is not an integer as one (`getInt64`).
-    ## `sqlState` is empty.
+    ## created it (core/ownership.nim); a connection opened with a libpq
+    ## older than 17 (core/connection.nim, THE LIBPQ FLOOR); a helper thread
+    ## needed from a libpq that is not thread-safe; `LISTEN` on a connection
+    ## that is not a session; a batch or a wait for notifications on a
+    ## connection that another operation is using. So is a borrowed row's
+    ## value read as what it does not hold: NULL as an integer or a boolean
+    ## (`getInt64`, `getBool`), or a value that is not an integer as one
+    ## (`getInt64`). `sqlState` is empty.
 
   NotifyHandler* = proc (channel, payload: string; backendPid: int) {.closure, gcsafe.}
 

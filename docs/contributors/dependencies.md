@@ -20,7 +20,10 @@ cryptographic library at run time.
 **In the dev shell** (`nix develop`), everything is pinned by `flake.lock`:
 
 - libpq is PostgreSQL 17's, in the shell's `buildInputs`, so `nim c` finds its
-  headers and library.
+  headers and library. 17 is the oldest libpq the library runs with: before
+  it opens a connection, it refuses an older one with `PgUsageError`
+  (`src/faststreams_pg/core/connection.nim`, THE LIBPQ FLOOR), which
+  `tests/unit/t_libpq_floor.nim` checks.
 - faststreams and stew are flake inputs that are source trees, not flakes
   (`flake = false`), each at an upstream release tag: `nim-faststreams` at
   `v0.6.0` and `nim-stew` at `v0.6.5`, the newest releases when they were

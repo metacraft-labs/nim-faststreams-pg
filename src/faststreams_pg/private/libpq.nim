@@ -70,6 +70,11 @@ const
 proc isNil*(c: PGconn): bool {.borrow.}
 proc isNil*(r: PGresult): bool {.borrow.}
 
+# The version of the libpq the program runs with: its major version times
+# 10000, plus its minor version, for libpq 10 and later
+# (https://www.postgresql.org/docs/17/libpq-misc.html#LIBPQ-PQLIBVERSION)
+proc PQlibVersion*(): cint {.importc, cdecl.}
+
 # Whether libpq was built thread-safe, which handing a connection from a
 # helper thread to another thread needs
 # (https://www.postgresql.org/docs/17/libpq-threading.html)
