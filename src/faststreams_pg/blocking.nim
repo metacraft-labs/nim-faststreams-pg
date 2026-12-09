@@ -68,6 +68,18 @@
 ##   the latest at its deadline plus the grace period, and a connection of
 ##   this facade never drains outside a call: the next call finds it free,
 ##   or closed. `acquire` takes a deadline too.
+## * Releasing from a callback. The facade has no `Canceller`: nothing but
+##   the call runs on its thread to trigger one. But a batch's own row
+##   callback or notification handler runs there, inside the call, and may
+##   release the batch's connection. The release only asks for the batch to
+##   be abandoned (`BlockingBinding`), since the step that runs that code
+##   goes on with the connection after it; the call abandons the batch once
+##   that step has returned, drains it as at a deadline, gives the
+##   connection back to its pool, and raises `PgCancelled`
+##   (core/cancel.nim, ABANDONING A BATCH): it too returns at the latest at
+##   the release plus the grace period. A close from that code ends the
+##   batch with `PgConnectionError` (08003; core/connection.nim, CLOSING A
+##   CONNECTION).
 ## * Pools. Nothing runs in the background, since nothing but the caller's
 ##   own call runs on its thread. A warm pool (core/pool.nim, ON DEMAND OR
 ##   WARM) is filled by `start`, and a connection it closes is replaced when
@@ -98,7 +110,12 @@ const adapterName = "faststreams_pg/blocking"
 type
   BlockingBinding = ref object of ConnBinding
     ## A connection of this facade. Its socket is registered nowhere, so
-    ## the base `unbind` (nothing to undo) is right for it.
+    ## the base `unbind` (nothing to undo) is right for it. While a call
+    ## runs a batch on it, a release from that batch's row callback or
+    ## notification handler is kept here, for the call to finish once it
+    ## has abandoned the batch (module header, Releasing from a callback).
+    inFlight: bool ## a call runs a batch on the connection (`runBatch`)
+    pendingRelease: PgPool ## the pool such a release gives it back to
 
   BlockingPool = ref object of PoolBinding
     ## What a pool keeps for this facade: its refill while that waits after
@@ -138,6 +155,9 @@ var lateHandshakes {.threadvar.}: seq[LateHandshake]
   ## thread, since a connection belongs to the thread that opened it.
 
 proc blockingPool(p: PgPool): BlockingPool = BlockingPool(p.binding)
+
+proc blockingBinding(c: PgConnection): BlockingBinding =
+  BlockingBinding(c.binding)
 
 # Waiting
 
@@ -393,6 +413,8 @@ proc driveDrain(d: Drain) =
 
 # Batches (core/batch.nim)
 
+proc finishRelease(p: PgPool; c: PgConnection)
+
 proc runBatch*(c: PgConnection; items: seq[BatchItem];
                deadline = noDeadline()): seq[Outcome] =
   ## Writes the batch's statements and a single Sync at once, then reads
@@ -412,29 +434,59 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
   ## the cancel grace period, and then raises `PgDeadlineExceeded` (module
   ## header, Deadlines): such a batch may have run all, some or none of its
   ## statements.
+  ##
+  ## A row callback or a notification handler of the batch that releases
+  ## its connection abandons the batch the same way: the call cancels it
+  ## and reads the rest of it, or closes the connection after the grace
+  ## period, gives the connection back to its pool, and raises
+  ## `PgCancelled` (module header, Releasing from a callback). One that
+  ## closes the connection ends the batch with `PgConnectionError` (08003).
   c.checkUse(adapterName)
   if deadline.at.isSome and millisUntil(deadline.at.get) <= 0:
     raise c.deadlinePassed("before the batch was sent")
+  let b = blockingBinding(c)
   let run = c.beginBatch(items, deadline.at)
-  var readable = false
-  while true:
-    let need = run.step(readable)
-    if need.wait == waitNone:
-      return run.outcomes()
-    case waitReady(need.fd, need.wait, need.deadline)
-    of wokeReadable: readable = true
-    of wokeWritable: readable = false
-    of wokeLate:
-      # The deadline (only a batch given one has a need that carries it):
-      # the batch is cancelled and drained before the call returns.
-      let e = run.timedOut()
-      let d = run.abandon()
-      if d != nil: driveDrain(d)
-      raise e
-    of wokeFailed:
-      let msg = pollFailure()
-      run.abort()
-      raise connectionError(msg, "08006")
+  b.inFlight = true
+  try:
+    var readable = false
+    while true:
+      let need = run.step(readable)
+      if b.pendingRelease != nil:
+        # Asked for during the step, by the caller's code it ran: the batch
+        # is abandoned now that the step has returned, and drained before
+        # the call returns; the release is finished below, once it has.
+        let d = run.abandon()
+        if d != nil: driveDrain(d)
+        raise cancelledError("the batch was abandoned by the release of its " &
+                             "connection: it was cancelled on the server and " &
+                             "the rest of it read, or its connection closed, " &
+                             "before the call returned")
+      if need.wait == waitNone:
+        return run.outcomes()
+      case waitReady(need.fd, need.wait, need.deadline)
+      of wokeReadable: readable = true
+      of wokeWritable: readable = false
+      of wokeLate:
+        # The deadline (only a batch given one has a need that carries it):
+        # the batch is cancelled and drained before the call returns.
+        let e = run.timedOut()
+        let d = run.abandon()
+        if d != nil: driveDrain(d)
+        raise e
+      of wokeFailed:
+        let msg = pollFailure()
+        run.abort()
+        raise connectionError(msg, "08006")
+  finally:
+    b.inFlight = false
+    let pool = b.pendingRelease
+    if pool != nil:
+      # The batch has ended or been drained; or a step raised (the holder's
+      # code failed after its release, or the connection did), leaving the
+      # rest of the batch unread, and the pool closes a connection with a
+      # command in progress rather than reuse it.
+      b.pendingRelease = nil
+      pool.finishRelease(c)
 
 proc query*(c: PgConnection; stmt: Statement;
             args: openArray[PgParam] = []; deadline = noDeadline()): PgResult =
@@ -672,12 +724,8 @@ proc acquire*(p: PgPool; deadline = noDeadline()): PgConnection =
     sleepUntil(d.deadline)
     raise p.acquireTimedOut(d)
 
-proc release*(p: PgPool; c: PgConnection) =
-  ## Gives a connection back. A connection that failed, is retired or is
-  ## still inside a transaction is closed instead of reused; a warm pool
-  ## replaces it at the program's next `refill`.
-  p.checkUse(adapterName)
-  c.checkUse(adapterName)
+proc finishRelease(p: PgPool; c: PgConnection) =
+  ## The pool takes the connection back (core/pool.nim, `beginRelease`).
   let d = p.beginRelease(c)
   if d.refill: discard p.requestRefill()
   if d.reopenFor != nil:
@@ -685,3 +733,26 @@ proc release*(p: PgPool; c: PgConnection) =
     # replacement is owed to anyone: give back what the pool counted for it.
     d.reopenFor.abandoned = true
     p.openFailed()
+
+proc release*(p: PgPool; c: PgConnection) =
+  ## Gives a connection back. A connection that failed, is retired or is
+  ## still inside a transaction is closed instead of reused; a warm pool
+  ## replaces it at the program's next `refill`. Released from a row
+  ## callback or a notification handler of its own batch, the connection
+  ## goes back once that batch, abandoned by the release, has been
+  ## cancelled and read to its end, before the call that runs the batch
+  ## returns, which raises `PgCancelled` (module header, Releasing from a
+  ## callback).
+  p.checkUse(adapterName)
+  c.checkUse(adapterName)
+  let b = blockingBinding(c)
+  var inFlight = b.inFlight
+  when defined(faststreamsPgTestSwitches):
+    # The fault `release_ignores_flight` (private/test_switches.nim): the
+    # connection goes back to its pool at once, inside its batch's step,
+    # and the pool closes it under that step.
+    if switchValue(cancelSwitch) == "release_ignores_flight": inFlight = false
+  if inFlight:
+    b.pendingRelease = p # finished by `runBatch`
+    return
+  p.finishRelease(c)

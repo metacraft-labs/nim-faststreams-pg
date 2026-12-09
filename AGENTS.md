@@ -54,10 +54,12 @@ They run `just lint` and check commit messages for private references.
 ## Tests
 
 - The complete suite (`just test`) took about fourteen minutes on a clean
-  checkout of a busy host when last measured: four minutes compiling, and
-  nine and a half running the twenty-nine test programs, which include
-  the deadline scenarios on every adapter with their fault runs
-  (`t_deadlines`, about three and a half minutes), the build matrix's own
+  checkout when last measured: three and a half minutes compiling, and
+  eleven running the thirty test programs, which include the deadline
+  scenarios on every adapter with their fault runs (`t_deadlines`, about
+  three and a half minutes), the scenarios of a row callback that releases
+  or closes its connection, whose fault runs each wait out three 10-second
+  watchdogs (`t_callback_release`, about a minute), the build matrix's own
   compiles (`t_adapter_matrix`, about 80 seconds) and 11 seconds of real
   timeouts in `t_offloop_connect_timeout`. It is quick enough to run in full
   before every push. While working on one test, use `just test-one NAME`.

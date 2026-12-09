@@ -55,7 +55,7 @@ once it is done:
   lost connection. On chronos a deadline can also be given as a chronos
   `Duration` (`deadlineIn(200.milliseconds)`). `acquire` takes a deadline too,
   and a pool reports what its deadlines and cancels did (`stats`);
-- abandoning a batch, on `std/asyncdispatch` and chronos: a batch given a
+- abandoning a batch: on `std/asyncdispatch` and chronos, a batch given a
   `Canceller` (`newCanceller`) fails with `PgCancelled` when the canceller is
   triggered (`cancel`), for instance because the request it serves has
   gone, and so does a batch whose connection is released while it is in
@@ -67,7 +67,13 @@ once it is done:
   still waiting for the end of an earlier batch's cancel on its connection
   (that work goes on without it). A canceller belongs to the thread that
   created it, as a connection does: a batch given another thread's
-  canceller fails with `PgUsageError`, before anything is sent;
+  canceller fails with `PgUsageError`, before anything is sent. A row
+  callback may release its batch's connection on every adapter, the
+  blocking facade included, where the call then drains the batch before it
+  raises `PgCancelled`. A row callback or a notification handler may also
+  close its batch's connection: the batch then stops reading and fails with
+  `PgConnectionError` (`08003`), and the pool replaces the connection when
+  it is released;
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not

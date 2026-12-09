@@ -769,7 +769,9 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
   ## so does one whose canceller is triggered while it waits for an earlier
   ## batch's drain. The canceller belongs to the thread that created it:
   ## given another thread's, the batch fails with `PgUsageError`, nothing
-  ## sent.
+  ## sent. A row callback or a notification handler that closes the
+  ## connection ends the batch with `PgConnectionError` (08003), the
+  ## connection closed (core/connection.nim, CLOSING A CONNECTION).
   c.checkUse(adapterName)
   if canceller != nil: canceller.checkOwner()
   when defined(faststreamsPgTestSwitches):

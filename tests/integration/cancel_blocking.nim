@@ -239,3 +239,46 @@ proc offLoopCancel*(target: string; offLoop: bool; tag: string): OffLoopSeen =
     result.next = "raised " & $raisedBy(e)
   p.release(c)
   p.close()
+
+proc endedFromCallback*(target, way, tag: string): CallbackSeen =
+  ## The scenario of t_callback_release.nim: on a pool of one connection,
+  ## the row callback of a batch in flight releases the batch's connection
+  ## at the first row (`way` "release") or closes it ("close"). The call
+  ## drains a released batch before it returns, so the connection is back
+  ## by then.
+  let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
+  p.start()
+  let c = p.acquire()
+  var calls = 0
+  var inFlight = false
+  var askedAt: MonoTime
+  let onRow = proc (row: PgRowBorrowed) =
+    inc calls
+    if calls == 1:
+      inFlight = c.busy
+      askedAt = getMonoTime()
+      if way == "release": p.release(c) else: c.close()
+  try:
+    discard c.forEachRow(rowsThenSleep(tag), [], onRow)
+  except CatchableError as e:
+    result.raised = raisedBy(e)
+  result.endedAfterMs = msSince(askedAt)
+  result.inFlight = inFlight
+  result.callbacks = calls
+  if way == "release":
+    result.back = p.stats.idle == 1
+  else:
+    result.closed = not c.isOpen
+    p.release(c)
+  result.drain = c.lastDrain
+  result.statsAfter = p.stats
+  try:
+    let next = p.acquire(deadlineIn(ms(5000)))
+    # After a release the same connection, after a close a new one.
+    let expected = if way == "release": next == c else: next != c
+    result.serves = expected and
+        next.query("SELECT 'served'").rows[0].values[0] == some("served")
+    p.release(next)
+  except CatchableError as e:
+    echo "    the next acquire failed: ", raisedBy(e)
+  p.close()

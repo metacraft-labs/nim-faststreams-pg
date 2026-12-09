@@ -144,9 +144,16 @@
 ##   starts a batch on a draining connection without waiting for the drain
 ##   to end, and `release_at_once` gives a draining connection back to its
 ##   pool at once instead of when its drain ends (asyncdispatch.nim and
-##   chronos.nim, DEADLINES), and `release_ignores_flight` gives a
-##   connection whose batch is in flight back to its pool at once, its batch
-##   left as it is, instead of abandoning the batch (ABANDONING A BATCH);
+##   chronos.nim, DEADLINES); in every adapter, `release_ignores_flight`
+##   gives a connection whose batch is in flight back to its pool at once,
+##   its batch left as it is, instead of abandoning the batch
+##   (ABANDONING A BATCH), so that a release from the batch's row callback
+##   has the pool close the connection under the batch's step (blocking.nim,
+##   Releasing from a callback);
+##   `close_at_once` closes a connection from a row callback or a
+##   notification handler of its batch at once, inside the batch's step,
+##   which goes on with the libpq connection that frees (core/connection.nim,
+##   CLOSING A CONNECTION);
 ##   and in the core, `ignore_canceller` triggers a `Canceller` without
 ##   waking the batches it was given, `canceller_checked_early` looks
 ##   at a batch's `Canceller` only before the batch waits for an earlier

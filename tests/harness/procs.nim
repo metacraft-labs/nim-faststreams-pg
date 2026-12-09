@@ -90,6 +90,14 @@ proc spawnChild*(name, exe: string; args: openArray[string];
     exitnow(127)
   result = Child(name: name, exe: exe, pid: pid, logPath: logPath)
 
+proc dieWithParent*(signal: cint = SIGKILL) =
+  ## Has this process get `signal` as soon as the thread that started it
+  ## exits (Linux only, as for the harness's own children; module comment):
+  ## for a test program's scenario that runs in a child process of its own
+  ## and can hang, so that it never outlives the program that watches it.
+  when defined(linux):
+    discard prctl(prSetPdeathsig, culong(signal), 0, 0, 0)
+
 proc running*(c: var Child): bool =
   ## Whether the child is still running. Reaps it when it has exited.
   if c.reaped:

@@ -332,3 +332,49 @@ proc foreignCanceller*(target, tag: string): ForeignCancellerSeen =
   result.created = r.rows[0].values[0].get == "true"
   result.ownCreated = r.rows[0].values[1].get == "true"
   c.close()
+
+proc endedFromCallback*(target, way, tag: string): CallbackSeen =
+  ## The scenario of t_callback_release.nim: on a pool of one connection,
+  ## the row callback of a batch in flight releases the batch's connection
+  ## at the first row (`way` "release") or closes it ("close").
+  let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
+  waitFor p.start()
+  let c = waitFor p.acquire()
+  var calls = 0
+  var inFlight = false
+  var askedAt, endedAt: MonoTime
+  let onRow = proc (row: PgRowBorrowed) =
+    inc calls
+    if calls == 1:
+      inFlight = c.busy
+      askedAt = getMonoTime()
+      if way == "release": p.release(c) else: c.close()
+  let fut = c.forEachRow(rowsThenSleep(tag), [], onRow)
+  fut.addCallback(proc (udata: pointer) {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      endedAt = getMonoTime())
+  try:
+    discard waitFor fut
+  except CatchableError as e:
+    result.raised = raisedBy(e)
+  result.inFlight = inFlight
+  result.callbacks = calls
+  result.endedAfterMs = msBetween(askedAt, endedAt)
+  if way == "release":
+    result.back = eventually(proc (): bool = p.stats.idle == 1, 5.0)
+  else:
+    result.closed = not c.isOpen
+    p.release(c)
+  result.drain = c.lastDrain
+  result.statsAfter = p.stats
+  try:
+    let next = waitFor p.acquire(deadlineIn(5000.milliseconds))
+    # After a release the same connection, after a close a new one.
+    let expected = if way == "release": next == c else: next != c
+    result.serves = expected and
+        (waitFor next.query("SELECT 'served'")).rows[0].values[0] ==
+        some("served")
+    p.release(next)
+  except CatchableError as e:
+    echo "    the next acquire failed: ", raisedBy(e)
+  p.close()

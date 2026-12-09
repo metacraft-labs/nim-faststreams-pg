@@ -465,6 +465,12 @@ proc advance(r: BatchRun; readable: bool): Need =
   if readable:
     if r.draining: c.consumeInput() else: c.consume()
   while true:
+    # The caller's code that ran since the last call to libpq (a
+    # notification handler above, a row callback or a handler below) may
+    # have asked for the connection to be closed: nothing more is read, and
+    # `step` closes it on its way out (core/connection.nim, CLOSING A
+    # CONNECTION).
+    if c.closeAsked: raise c.closedInStep()
     case r.phase
     of bpFlush:
       # Push out everything libpq has queued, reading meanwhile (module
@@ -523,15 +529,30 @@ proc step*(r: BatchRun; readable: bool): Need =
   ## drains, whose end frees it (core/cancel.nim). A step that finds that
   ## libpq has closed the socket removes the adapter's hold on it before it
   ## returns or raises (core/connection.nim, THE ADAPTER'S HOLD ON THE
-  ## SOCKET).
+  ## SOCKET). A row callback or a notification handler that closes the
+  ## connection only asks for it (`close`): the step reads nothing more
+  ## once that code has returned, closes the connection on its way out, and
+  ## raises `PgConnectionError` (08003), or what that code raised after it
+  ## asked; the batch has then ended (core/connection.nim, CLOSING A
+  ## CONNECTION).
+  let c = r.c
+  let callerCode = not r.draining # a draining batch runs none
   var returned = false
+  if callerCode: c.stepping = true
   try:
     result = r.advance(readable)
     returned = true
   finally:
-    r.c.followSocket()
+    if callerCode: c.stepping = false
+    if c.closeAsked:
+      # `advance` raised once the caller's code that asked had returned, so
+      # nothing of libpq's is in use any more.
+      c.closeAsked = false
+      r.phase = bpDone
+      c.closeConnection()
+    c.followSocket()
     if not r.draining and (not returned or result.wait == waitNone):
-      r.c.busy = false
+      c.busy = false
 
 proc timedOut*(r: BatchRun): ref PgDeadlineExceeded =
   ## The batch's deadline passed before it ended: returns the error its

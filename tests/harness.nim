@@ -51,7 +51,7 @@
 import std/[os, posix, strutils, times]
 import harness/[procs, ports, rundir, tls, postgres, pgbouncer]
 
-export procs.Child, procs.logTail
+export procs.Child, procs.logTail, procs.dieWithParent
 export ports.portIsFree
 export tls.TestCa, tls.serverNames
 export postgres.PgCluster, postgres.prependHbaRules

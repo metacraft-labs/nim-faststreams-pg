@@ -364,9 +364,21 @@ Either can be triggered while the batch's own `step` runs, from a row
 callback, so neither abandons the batch there and then: each only asks for
 it, and the adapter abandons the batch after the step returns, or as soon
 as its wait is woken. The core's `step` and `abandon` therefore never run
-inside each other. The blocking facade offers neither: nothing but the call
-runs on its thread to trigger them, and a deadline is its way to abandon a
-batch.
+inside each other. The blocking facade has no `Canceller`, since nothing but
+the call runs on its thread to trigger one. But the batch's own row
+callbacks and notification handlers run there, inside the call, and can
+release its connection: the facade keeps the batch in flight on its binding
+too, a release there only asks, and the call abandons the batch after the
+step returns, drains it before it returns, and then finishes the release.
+
+Closing the connection from that code is the same hazard: `close` would
+free the libpq connection under the step that runs the code, which goes on
+with it. So `close`, called while a step of the connection's batch runs
+(`stepping`), only asks for it (`closeAsked`): the step reads nothing more
+once the code has returned, closes the connection on its way out, and
+raises `PgConnectionError` (08003, `closedInStep`), whichever adapter called
+it, so no adapter takes part. No drain follows, since the connection is
+closed; its pool replaces it on release.
 
 ## Errors and cancellation
 

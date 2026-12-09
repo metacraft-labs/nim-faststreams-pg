@@ -138,6 +138,18 @@
 ## which a connection outside a pool keeps for itself; and what its last
 ## drain read is kept on it (`DrainRecord`).
 ##
+## CLOSING A CONNECTION. `close` finishes the libpq connection (`PQfinish`),
+## which frees it. A batch runs the caller's code inside its step (a row
+## callback or a notification handler, core/batch.nim), between two calls
+## to libpq, and goes on with the connection once that code returns; so
+## `close`, called from that code on the batch's own connection, only asks
+## for the connection to be closed (`closeAsked`). The step reads nothing
+## more once that code has returned, closes the connection on its way out,
+## and fails the batch with `PgConnectionError` (08003, `closedInStep`), on
+## every adapter alike, since none of them is involved: nothing touches the
+## libpq connection once it is freed. No drain follows: the connection is
+## closed, and its pool replaces it on release.
+##
 ## LISTEN/NOTIFY. `subscribe` adds a channel to the session's
 ## subscriptions. libpq collects notifications whenever it reads from the
 ## connection (`consume`), while a batch runs or while a notification wait
@@ -224,6 +236,12 @@ type
     cancelGraceMs: int
     counters: CancelCounters
     lastDrain: DrainRecord
+    # The caller's code that a batch runs inside its step (module header,
+    # CLOSING A CONNECTION): whether such a step runs now, and whether that
+    # code asked for the connection to be closed, which the step does once
+    # the code has returned.
+    stepping: bool
+    closeAsked: bool
 
 method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -300,6 +318,14 @@ proc closedError*(c: PgConnection): ref PgConnectionError =
   let why = c.lastDrain.reason
   connectionError(if why.len > 0: "the connection is closed: " & why
                   else: "the connection is closed", "08003")
+
+proc closedInStep*(c: PgConnection): ref PgConnectionError =
+  ## The error of a batch whose connection the caller's code it ran closed
+  ## (08003; module header, CLOSING A CONNECTION).
+  connectionError("the connection is closed: it was closed while its batch " &
+                  "ran, from a row callback or a notification handler of " &
+                  "that batch, which may have run all, some or none of its " &
+                  "statements", "08003")
 
 proc deadlinePassed*(c: PgConnection; what: string): ref PgDeadlineExceeded =
   ## The error of a deadline that passed while the caller waited for `what`
@@ -431,6 +457,18 @@ proc lastDrain*(c: PgConnection): DrainRecord = c.lastDrain
 
 proc `lastDrain=`*(c: PgConnection; r: DrainRecord) = c.lastDrain = r
 
+proc stepping*(c: PgConnection): bool = c.stepping
+  ## A batch's step, which may run the caller's code, runs on the
+  ## connection now (module header, CLOSING A CONNECTION).
+
+proc `stepping=`*(c: PgConnection; value: bool) = c.stepping = value
+
+proc closeAsked*(c: PgConnection): bool = c.closeAsked
+  ## The caller's code that a step ran asked for the connection to be
+  ## closed (`close`), which the step does once that code has returned.
+
+proc `closeAsked=`*(c: PgConnection; value: bool) = c.closeAsked = value
+
 proc preparedSet*(c: PgConnection): var OrderedTable[string, bool] =
   ## The statement names the connection has prepared, oldest first: the
   ## record a batch keeps exact (core/batch.nim, BATCHES).
@@ -452,8 +490,21 @@ proc closeConnection*(c: PgConnection) =
 proc close*(c: PgConnection) =
   ## Closes the connection; it is not used again. Raises `PgUsageError` on
   ## another thread, or in a forked child, whose closing it would end the
-  ## parent's session (core/ownership.nim).
+  ## parent's session (core/ownership.nim). Called from a row callback or a
+  ## notification handler of a batch on the connection, it only asks for
+  ## that: the batch reads nothing more once that code returns, closes the
+  ## connection, and fails with `PgConnectionError` (08003; module header,
+  ## CLOSING A CONNECTION).
   c.checkOwner()
+  var later = c.stepping
+  when defined(faststreamsPgTestSwitches):
+    # The fault `close_at_once` (private/test_switches.nim): the connection
+    # is closed inside the step, which goes on with the libpq connection
+    # that frees.
+    if switchValue(cancelSwitch) == "close_at_once": later = false
+  if later:
+    c.closeAsked = true
+    return
   c.closeConnection()
 
 proc isOpen*(c: PgConnection): bool = not c.conn.isNil and not c.broken
@@ -858,8 +909,9 @@ proc adopt*(o: OffLoopOpen): cint =
 
 proc dispatchNotifications*(c: PgConnection) =
   ## Hands every notification libpq has collected to the handlers of its
-  ## channel.
-  while true:
+  ## channel; inside a batch's step, none after a handler asked for the
+  ## connection to be closed (module header, CLOSING A CONNECTION).
+  while not c.closeAsked:
     let n = PQnotifies(c.conn)
     if n.isNil: break
     let channel = $n.relname
@@ -872,6 +924,7 @@ proc dispatchNotifications*(c: PgConnection) =
     # THE SOCKET).
     c.followSocket()
     for h in c.subscribers.getOrDefault(channel):
+      if c.closeAsked: break
       h(channel, payload, pid)
 
 proc consumeInput*(c: PgConnection) =

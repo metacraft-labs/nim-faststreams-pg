@@ -107,6 +107,22 @@ type
     created*: bool ## its statement ran: its temporary table exists
     ownCreated*: bool ## the second batch's statement ran: its table exists
 
+  CallbackSeen* = object
+    ## A batch whose row callback releases or closes the batch's own
+    ## connection at its first row, on a pool of one connection
+    ## (t_callback_release.nim).
+    inFlight*: bool ## the batch was in flight when the callback did so
+    callbacks*: int ## the runs of the row callback
+    raised*: Raised ## what the batch raised
+    endedAfterMs*: float ## from the release or the close until it ended
+    closed*: bool ## the connection was closed once the batch had ended
+    drain*: DrainRecord ## the connection's last drain, once it had ended
+    back*: bool ## release: the connection came back to the pool, idle
+    statsAfter*: PoolStats ## the pool's counters once the connection came
+                             ## back (release) or was released (close)
+    serves*: bool ## the pool's next connection serves: the same one after
+                    ## a release, a new one after a close
+
   ControlSeen* = object
     ## A batch whose future is dropped without any of the ways to abandon it.
     pid*: int
@@ -145,6 +161,18 @@ proc sleepTag*(tag: string): string =
   ## A statement that sleeps 30 s under a column alias `tag`, by which an
   ## observer finds it in `pg_stat_activity`.
   "SELECT pg_sleep(30) AS " & tag
+
+proc rowsThenSleep*(tag: string): string =
+  ## A statement that returns 100 rows of 1000 bytes, and then sleeps 30 s
+  ## on its 101st row, under a column alias `tag` that names it in
+  ## `pg_stat_activity`. PostgreSQL sends its output whenever its
+  ## 8 kB output buffer fills (`PQ_SEND_BUFFER_SIZE`,
+  ## https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/libpq/pqcomm.c),
+  ## not only at the pipeline's Sync, so the first rows reach the client
+  ## while the statement still runs: a batch of it is in flight when its
+  ## row callback sees them.
+  "SELECT CASE WHEN g <= 100 THEN repeat('x', 1000) ELSE " &
+    "pg_sleep(30)::text END AS " & tag & " FROM generate_series(1, 101) AS g"
 
 proc makeCanceller(slot: ptr Canceller) {.thread.} =
   ## Runs on a thread of its own: creates a `Canceller`, which belongs to
