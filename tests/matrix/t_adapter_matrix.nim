@@ -50,7 +50,7 @@
 ##   that selects its own loop.
 ## - `read_loop_define` (the library reads the define, under a name built at
 ##   compile time, and refuses any value but none): the programs fail to
-##   build under asyncdispatch and chronos and build with the define unset,
+##   build under asyncdispatch and chronos and build under none,
 ##   while the scan of the sources still passes: a scan of the text cannot
 ##   see such a read, and the matrix does.
 ##
@@ -160,7 +160,7 @@ suite "test_adapter_selection_rules: 1. the sources":
 
 type Cell = object
   program: string
-  value: string ## faststreams' define
+  value: string ## faststreams' define; "" to leave it unset
 
 proc label(c: Cell): string = c.program & "@" & c.value
 
@@ -187,12 +187,13 @@ proc build(c: Cell): Built =
   ## dependencies on the search path), and, when it built, runs it.
   let fault = getEnv(selectionSwitch)
   let suffix = if fault.len > 0: "-" & fault else: ""
+  let value = if c.value.len > 0: c.value else: "unset"
   var args = @["c", "--hints:off", "--warnings:off",
-               "-d:" & "async" & "Backend=" & c.value,
                "--nimcache:" & repoRoot / "build" / "nimcache" /
                  ("matrix-" & c.program & suffix),
                "--out:" & repoRoot / "build" / "matrix" /
-                 (c.program & "-" & c.value & suffix)]
+                 (c.program & "-" & value & suffix)]
+  if c.value.len > 0: args.add "-d:" & "async" & "Backend=" & c.value
   if fault.len > 0: args.add "-d:faststreamsPgTestSelection=" & fault
   args.add repoRoot / "tests" / "matrix" / "programs" / (c.program & ".nim")
   createDir(repoRoot / "build" / "matrix")
@@ -203,7 +204,7 @@ proc build(c: Cell): Built =
   if not result.ok: return
   # The program finds its server in `targetVar`, set in this process's
   # environment, which it inherits.
-  let exe = repoRoot / "build" / "matrix" / (c.program & "-" & c.value & suffix)
+  let exe = repoRoot / "build" / "matrix" / (c.program & "-" & value & suffix)
   let run = execCmdEx(quoteShellCommand([exe]))
   result.output = run.output
   result.ran = run.exitCode == 0
@@ -255,7 +256,7 @@ try:
         check not b.ok
         check "ambiguous" in b.output
       test "3. control: the same module builds and runs with the define unset":
-        let b = build(Cell(program: "faststreams_whole", value: "none"))
+        let b = build(Cell(program: "faststreams_whole", value: ""))
         checkpoint b.output
         check b.ok and b.ran
         check b.output.strip == "faststreams whole: built"
