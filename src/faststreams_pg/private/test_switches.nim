@@ -88,7 +88,8 @@
 ##   refill when `acquire` would wait.
 ## - `FASTSTREAMS_PG_TEST_CHRONOS` injects faults into what the chronos
 ##   adapter does when a future of its is cancelled (chronos.nim):
-##   `keep_batch` leaves a cancelled batch in flight on its connection;
+##   `keep_batch` leaves a cancelled batch in flight on its connection,
+##   neither cancelled on the server nor drained;
 ##   `keep_handshake` leaves a connection being opened on the loop open;
 ##   `keep_late` leaves open a connection a helper thread delivers after
 ##   its caller stopped waiting; `no_unwind` drops a procedure where it
@@ -132,11 +133,11 @@
 ##   unread;
 ##   `no_cancel` sends no cancel, and only reads the rest of the batch;
 ##   `keep_after_grace` keeps a connection whose drain did not end within
-##   the grace period; and in the std/asyncdispatch adapter,
-##   `no_wait_for_drain` starts a batch on a draining connection without
-##   waiting for the drain to end, and `release_at_once` gives a draining
-##   connection back to its pool at once instead of when its drain ends
-##   (asyncdispatch.nim, DEADLINES).
+##   the grace period; and in the event-loop adapters, `no_wait_for_drain`
+##   starts a batch on a draining connection without waiting for the drain
+##   to end, and `release_at_once` gives a draining connection back to its
+##   pool at once instead of when its drain ends (asyncdispatch.nim and
+##   chronos.nim, DEADLINES).
 
 const
   handshakeDelaySwitch* = "FASTSTREAMS_PG_TEST_HANDSHAKE_MS"

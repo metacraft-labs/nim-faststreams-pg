@@ -60,6 +60,24 @@
 ## * Procedures (core/procedures.nim): `drive` performs each step a
 ##   procedure yields, with `connectPg`, `runBatch` or the pool's sleeper.
 ##
+## DEADLINES (core/types.nim, DEADLINES). A batch given a deadline waits for
+## its socket no longer than until then; when the deadline passes, its
+## future fails with `PgDeadlineExceeded` in that turn of the loop, and the
+## batch is cancelled on the server and read to its end without its caller
+## (core/cancel.nim), by a task of this module's (`driveDrain`), which waits
+## on the connection's socket and on the cancel connection's, registered for
+## each wait only, until the drain ends or its grace period does. Meanwhile
+## the connection drains:
+## * a batch or a wait for notifications started on it waits until the
+##   drain has ended, within its own deadline or timeout, and then runs, or
+##   finds the connection closed (`PgConnectionError`, 08003, saying why);
+## * a `release` of it is finished when the drain has ended: the pool takes
+##   the connection back then, and keeps or replaces it as for any release.
+## `acquire` takes a deadline too, and waits for a connection until then, or
+## for the pool's acquire timeout when it is given none. A deadline may be
+## given as a chronos `Duration` (`deadlineIn(200.milliseconds)`) or as the
+## library's (core/types.nim).
+##
 ## ERRORS. Each procedure that returns a future declares what it raises in
 ## chronos's `raises` list
 ## (https://github.com/status-im/nim-chronos/blob/master/docs/src/error_handling.md):
@@ -82,11 +100,10 @@
 ## `cancelAndWait`) ends it as cancelled at once, in the turn of the loop in
 ## which the cancellation reaches it, and leaves nothing behind:
 ## * A batch (`runBatch`, and the one-statement procedures and `listen`,
-##   which run one) is aborted (core/batch.nim, `abort`): nothing it left
-##   on the connection reaches a later batch. This adapter does not yet
-##   cancel the batch on the server and read the rest of it, which would
-##   keep the connection; until it does, the connection is closed, and its
-##   pool closes and replaces it on release.
+##   which run one) is abandoned: it is cancelled on the server and read to
+##   its end under the adapter, as after a deadline (DEADLINES), and nothing
+##   it left on the connection reaches a later batch. The connection stays
+##   out of its pool, if released meanwhile, until that drain has ended.
 ## * Opening a connection: a connection being opened on the loop is closed;
 ##   one being opened on a helper thread is closed when the thread delivers
 ##   it.
@@ -109,9 +126,11 @@
 ## adapter's: anywhere else, each of its operations raises `PgUsageError`
 ## before it reaches libpq or the dispatcher (core/ownership.nim).
 
+import std/[monotimes, options]
+from std/times import initDuration
 import pkg/chronos
 import pkg/chronos/threadsync
-import ./core/[types, connection, batch, procedures, rotating_target,
+import ./core/[types, connection, batch, cancel, procedures, rotating_target,
                selftest, pool, surface]
 when defined(faststreamsPgTestSwitches):
   import ./private/test_switches
@@ -137,6 +156,10 @@ type
     fd: AsyncFD
     registered: bool
     armed: SocketWait ## the wait whose callbacks are on the socket; nil when none
+    drained: Future[void].Raising([]) ## completed when the connection's drain
+                                      ## ends; nil when it does not drain
+    pendingRelease: PgPool            ## the pool a release while it drained gives it
+                                      ## back to, once the drain has ended
 
   ChronosPool = ref object of PoolBinding
     ## What a pool keeps for this adapter.
@@ -349,7 +372,8 @@ proc openOffLoop(c: PgConnection; b: ChronosBinding; conninfo: string;
     raise c.openError("the event loop cannot watch the socket")
 
 proc connectPg*(conninfo: string; profile: PoolProfile;
-                timeoutMs = 10_000; offLoop = false): Future[
+                timeoutMs = 10_000; offLoop = false;
+                cancelGraceMs = DefaultCancelGraceMs): Future[
                     PgConnection] {.async: (raises: [PgError,
                         CancelledError]).} =
   ## Opens a connection without blocking the calling thread. Raises
@@ -360,32 +384,199 @@ proc connectPg*(conninfo: string; profile: PoolProfile;
   ## a helper thread instead of the loop, and so does every handshake to a
   ## target that names a host without `hostaddr`, whose name libpq would
   ## otherwise look up on the loop (core/connection.nim, OPENING A
-  ## CONNECTION).
+  ## CONNECTION). `cancelGraceMs` bounds the cancel and the drain of a batch
+  ## whose deadline passes, or which is abandoned (module header,
+  ## DEADLINES).
   let b = ChronosBinding(adapter: adapterName)
   let c = newConnection(conninfo, profile, b)
+  c.cancelGraceMs = cancelGraceMs
   if opensOffLoop(conninfo, offLoop):
     await c.openOffLoop(b, conninfo, timeoutMs)
   else:
     await c.openOnLoop(b, conninfo, timeoutMs)
   c
 
+# Deadlines (core/types.nim, DEADLINES)
+
+proc deadlineIn*(d: chronos.Duration): Deadline =
+  ## The deadline `d` from now, for a chronos `Duration`:
+  ## `deadlineIn(200.milliseconds)` (module header, DEADLINES).
+  deadlineAt(getMonoTime() + initDuration(nanoseconds = d.nanoseconds))
+
+# Drains (core/cancel.nim; module header, DEADLINES)
+
+proc finishRelease(p: PgPool; c: PgConnection) {.gcsafe, raises: [PgError].}
+
+template guarded(d: Drain; body: untyped) =
+  ## Runs `body`, a call of the drain into the core, which reads the batch:
+  ## a draining batch runs none of the caller's code (core/batch.nim,
+  ## DEADLINES AND DRAINS), but Nim assumes the batch's row callbacks, which
+  ## the core can call, raise anything. Should anything be raised all the
+  ## same, the drain closes the connection, since `driveDrain` raises
+  ## nothing.
+  {.cast(gcsafe).}:
+    try:
+      body
+    except CatchableError as e:
+      d.fail("the drain failed: " & e.msg)
+    except Defect as e:
+      raise e
+    except Exception as e:
+      d.fail("the drain failed: " & e.msg)
+
+proc driveDrain(c: PgConnection; b: ChronosBinding; d: Drain) {.async: (
+    raises: []).} =
+  ## Drives the drain of `c` to its end (core/cancel.nim, THE ADAPTER'S
+  ## PART): waits on the connection's socket and on the cancel connection's,
+  ## registered for each wait only, until the drain has ended or its grace
+  ## period has. Then lets an operation waiting for the drain go on, and
+  ## finishes a release that came meanwhile. Nothing cancels it, and it
+  ## raises nothing: when the dispatcher will not watch a socket, the
+  ## connection is closed (`fail`).
+  var needs: DrainNeeds
+  if not d.ended:
+    guarded(d): needs = d.begin()
+  while not d.ended:
+    let remaining = millisUntil(needs.deadline)
+    if remaining <= 0:
+      d.expire()
+      break
+    var main: SocketWait = nil
+    if needs.batch.wait != waitNone:
+      main = b.arm(needs.batch.wait)
+    let cancelFd = AsyncFD(needs.cancel.fd)
+    var cancelReady: Future[void].Raising([CancelledError]) = nil
+    if needs.cancel.wait != waitNone:
+      if register2(cancelFd).isErr:
+        b.disarm()
+        d.fail("the event loop cannot watch the cancel connection's socket")
+        break
+      let ready = Future[void].Raising([CancelledError]).init(
+          "faststreams_pg.cancel")
+      proc onReady(udata: pointer) {.gcsafe, raises: [].} =
+        if not ready.finished: ready.complete()
+      let armed =
+        if needs.cancel.wait == waitRead: addReader2(cancelFd, onReady).isOk
+        else: addWriter2(cancelFd, onReady).isOk
+      if not armed:
+        discard unregister2(cancelFd)
+        b.disarm()
+        d.fail("the event loop cannot watch the cancel connection's socket")
+        break
+      cancelReady = ready
+    let timer = sleepAsync(remaining.milliseconds)
+    var waits = @[FutureBase(timer)]
+    if main != nil: waits.add FutureBase(main)
+    if cancelReady != nil: waits.add FutureBase(cancelReady)
+    try:
+      discard await race(waits)
+    except CancelledError, ValueError:
+      discard # nothing cancels this task, and the list is never empty
+    timer.cancelSoon()
+    if cancelReady != nil:
+      # Taken off before the core polls the cancel again, which may close
+      # its socket or open another (core/cancel.nim, THE CANCEL).
+      if needs.cancel.wait == waitRead: discard removeReader2(cancelFd)
+      else: discard removeWriter2(cancelFd)
+      discard unregister2(cancelFd)
+    let mainReady = main != nil and main.finished
+    if main != nil and not mainReady: b.disarm()
+    let cancelDone = cancelReady != nil and cancelReady.finished
+    if not mainReady and not cancelDone:
+      d.expire() # the grace period ended first
+      break
+    if mainReady:
+      var readable = false
+      try:
+        readable = main.read()
+      except CatchableError:
+        discard # it completed: there is nothing to raise
+      guarded(d): needs = d.batchReady(readable)
+    if cancelDone and not d.ended:
+      guarded(d): needs = d.cancelReady()
+  let drained = b.drained
+  b.drained = nil
+  if drained != nil and not drained.finished: drained.complete()
+  let pool = b.pendingRelease
+  b.pendingRelease = nil
+  if pool != nil:
+    try:
+      pool.finishRelease(c)
+    except CatchableError:
+      discard # the pool's own thread: the ownership check passes
+
+proc startDrain(c: PgConnection; b: ChronosBinding; run: BatchRun) =
+  ## Abandons the batch, which sends its cancel, and starts the task that
+  ## drains it (`driveDrain`); nothing when the batch has ended. Nothing is
+  ## left armed on the socket while the core reads it.
+  b.disarm()
+  let d = run.abandon()
+  if d == nil: return
+  b.drained = Future[void].Raising([]).init("faststreams_pg.drained",
+                                            {FutureFlag.OwnCancelSchedule})
+  asyncSpawn c.driveDrain(b, d)
+
+proc waitForDrain(c: PgConnection; b: ChronosBinding;
+                  deadline: Option[MonoTime]) {.async: (raises: [
+                      CatchableError]).} =
+  ## Waits until the connection's drain has ended (module header,
+  ## DEADLINES), at most until `deadline`, at which it raises
+  ## `PgDeadlineExceeded`, nothing having been sent. It waits through
+  ## `race`, which leaves the drain's own future as it is when the caller is
+  ## cancelled.
+  var wait = true
+  when defined(faststreamsPgTestSwitches):
+    # The fault `no_wait_for_drain` (private/test_switches.nim).
+    wait = switchValue(cancelSwitch) != "no_wait_for_drain"
+  while wait and c.draining and b.drained != nil:
+    let drained = b.drained
+    if deadline.isNone:
+      discard await race(FutureBase(drained))
+    else:
+      let remaining = millisUntil(deadline.get)
+      if remaining <= 0:
+        raise c.deadlinePassed("while the connection drained an abandoned " &
+                               "batch, before anything was sent")
+      let timer = sleepAsync(remaining.milliseconds)
+      try:
+        discard await race(FutureBase(drained), FutureBase(timer))
+      finally:
+        timer.cancelSoon()
+      if not drained.finished:
+        raise c.deadlinePassed("while the connection drained an abandoned " &
+                               "batch, before anything was sent")
+
 # Batches (core/batch.nim)
 
-proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
-    Outcome]] {.async: (raises: [CatchableError]).} =
+proc runBatch*(c: PgConnection; items: seq[BatchItem];
+               deadline = noDeadline()): Future[seq[Outcome]] {.async: (
+                   raises: [CatchableError]).} =
   ## Writes the batch's statements and a single Sync at once, then reads
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
   ## in its outcome, with the server's error, also when what failed is the
   ## Parse that prepared it: the batch raises only when the connection
-  ## fails (`PgConnectionError`) or is misused (`PgUsageError`), besides what
-  ## a row callback or a notification handler raises. A named statement the
-  ## connection has not prepared yet is prepared once, before its first use,
-  ## however often the batch uses it (core/batch.nim, BATCHES). Cancelling
-  ## the future abandons the batch (module header, CANCELLATION).
+  ## fails (`PgConnectionError`), its deadline passes (`PgDeadlineExceeded`)
+  ## or it is misused (`PgUsageError`), besides what a row callback or a
+  ## notification handler raises. A named statement the connection has not
+  ## prepared yet is prepared once, before its first use, however often the
+  ## batch uses it (core/batch.nim, BATCHES).
+  ##
+  ## `deadline` bounds sending the batch, the server's work and reading
+  ## every result up to its Sync. When it passes, the future fails at once
+  ## with `PgDeadlineExceeded`, and the batch is cancelled on the server and
+  ## read to its end in the background before the connection is used again,
+  ## or the connection is closed (module header, DEADLINES): such a batch
+  ## may have run all, some or none of its statements. Cancelling the future
+  ## abandons the batch the same way, and the future ends as cancelled
+  ## (module header, CANCELLATION). On a connection that is draining an
+  ## earlier batch, the batch waits for the drain first.
   c.checkUse(adapterName)
   let b = chronosBinding(c)
-  let run = c.beginBatch(items)
+  if c.draining: await c.waitForDrain(b, deadline.at)
+  if deadline.at.isSome and millisUntil(deadline.at.get) <= 0:
+    raise c.deadlinePassed("before the batch was sent")
+  let run = c.beginBatch(items, deadline.at)
   var readable = false
   while true:
     var need: Need
@@ -393,69 +584,93 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem]): Future[seq[
       need = run.step(readable)
     if need.wait == waitNone:
       return run.outcomes()
+    var inTime = true
     try:
-      readable = await b.arm(need.wait)
+      let wait = b.arm(need.wait)
+      if need.deadline.isNone:
+        readable = await wait
+      else:
+        let remaining = millisUntil(need.deadline.get)
+        if remaining <= 0:
+          inTime = false
+        else:
+          inTime = await wait.withTimeout(remaining.milliseconds)
+        if inTime: readable = wait.read()
+        else: b.disarm()
     except CancelledError as e:
       var abandon = true
       when defined(faststreamsPgTestSwitches):
         # The fault `keep_batch`: the batch is left in flight.
         abandon = switchValue(chronosSwitch) != "keep_batch"
-      if abandon: run.abort()
+      if abandon: c.startDrain(b, run)
+      raise e
+    if not inTime:
+      # The deadline: the caller gets its error now, in this turn, and the
+      # batch is cancelled and drained without it (module header,
+      # DEADLINES).
+      let e = run.timedOut()
+      c.startDrain(b, run)
       raise e
 
-proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam]): Future[
-    PgResult] {.async: (raises: [CatchableError]).} =
-  let outcomes = await c.runBatch(@[item(stmt, args)])
+proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam];
+               deadline: Deadline): Future[PgResult] {.async: (
+                   raises: [CatchableError]).} =
+  let outcomes = await c.runBatch(@[item(stmt, args)], deadline)
   outcomes[0].raiseFor()
   outcomes[0].result
 
 proc query*(c: PgConnection; stmt: Statement;
-            args: openArray[PgParam] = []): Future[PgResult].Raising(
-                [CatchableError]) =
+            args: openArray[PgParam] = []; deadline = noDeadline()): Future[
+                PgResult].Raising([CatchableError]) =
   ## Runs a single statement and returns its rows as an owned result, safe
   ## to keep across awaits. A statement the server rejects raises
   ## `PgServerError`, with the server's SQLSTATE and message; otherwise it
-  ## raises as `runBatch` does.
-  c.queryImpl(stmt, @args)
+  ## raises as `runBatch` does, `deadline` included.
+  c.queryImpl(stmt, @args, deadline)
 
 proc query*(c: PgConnection; sql: string;
-            args: openArray[PgParam] = []): Future[PgResult].Raising(
-                [CatchableError]) =
-  c.queryImpl(statement(sql), @args)
+            args: openArray[PgParam] = []; deadline = noDeadline()): Future[
+                PgResult].Raising([CatchableError]) =
+  c.queryImpl(statement(sql), @args, deadline)
 
 proc forEachRowImpl(c: PgConnection; stmt: Statement; args: seq[PgParam];
-                    onRow: proc (row: PgRowBorrowed) {.closure.}): Future[
-                        int64] {.async: (raises: [CatchableError]).} =
-  let outcomes = await c.runBatch(@[item(stmt, args, onRow)])
+                    onRow: proc (row: PgRowBorrowed) {.closure.};
+                    deadline: Deadline): Future[int64] {.async: (
+                        raises: [CatchableError]).} =
+  let outcomes = await c.runBatch(@[item(stmt, args, onRow)], deadline)
   outcomes[0].raiseFor()
   outcomes[0].result.rowsAffected
 
 proc forEachRow*(c: PgConnection; stmt: Statement; args: openArray[PgParam];
-                 onRow: proc (row: PgRowBorrowed) {.closure.}): Future[
-                     int64].Raising([CatchableError]) =
+                 onRow: proc (row: PgRowBorrowed) {.closure.};
+                 deadline = noDeadline()): Future[int64].Raising(
+                     [CatchableError]) =
   ## Runs a single statement in single-row mode and calls `onRow` for each
   ## row with a borrowed view, valid only during that call (core/types.nim,
   ## READING ROWS). Returns the number of rows. Raises as `query` does.
-  c.forEachRowImpl(stmt, @args, onRow)
+  c.forEachRowImpl(stmt, @args, onRow, deadline)
 
 proc forEachRow*(c: PgConnection; sql: string; args: openArray[PgParam];
-                 onRow: proc (row: PgRowBorrowed) {.closure.}): Future[
-                     int64].Raising([CatchableError]) =
-  c.forEachRowImpl(statement(sql), @args, onRow)
+                 onRow: proc (row: PgRowBorrowed) {.closure.};
+                 deadline = noDeadline()): Future[int64].Raising(
+                     [CatchableError]) =
+  c.forEachRowImpl(statement(sql), @args, onRow, deadline)
 
-proc execImpl(c: PgConnection; sql: string; args: seq[PgParam]): Future[
-    int64] {.async: (raises: [CatchableError]).} =
-  let outcomes = await c.runBatch(@[item(Statement(sql: sql), args)])
+proc execImpl(c: PgConnection; sql: string; args: seq[PgParam];
+              deadline: Deadline): Future[int64] {.async: (
+                  raises: [CatchableError]).} =
+  let outcomes = await c.runBatch(@[item(Statement(sql: sql), args)],
+                                  deadline)
   outcomes[0].raiseFor()
   outcomes[0].result.rowsAffected
 
 proc exec*(c: PgConnection; sql: string;
-           args: openArray[PgParam] = []): Future[int64].Raising(
-               [CatchableError]) =
+           args: openArray[PgParam] = []; deadline = noDeadline()): Future[
+               int64].Raising([CatchableError]) =
   ## Runs a statement whose rows are not wanted, always as the unnamed
   ## statement whatever the profile: meant for transaction control and for
   ## statements that run once. Raises as `query` does.
-  c.execImpl(sql, @args)
+  c.execImpl(sql, @args, deadline)
 
 # LISTEN/NOTIFY (core/connection.nim)
 
@@ -472,8 +687,18 @@ proc pumpNotifications*(c: PgConnection; timeoutMs: int): Future[
     bool] {.async: (raises: [CatchableError]).} =
   ## Waits at most `timeoutMs` for data from the server and hands any
   ## notifications to their handlers. Returns true if the socket became
-  ## readable.
+  ## readable. On a connection that is draining an abandoned batch, it
+  ## waits for the drain first, within the same `timeoutMs` (module header,
+  ## DEADLINES).
   c.checkUse(adapterName)
+  var timeoutMs = timeoutMs
+  if c.draining:
+    let until = getMonoTime() + initDuration(milliseconds = timeoutMs)
+    try:
+      await c.waitForDrain(chronosBinding(c), some(until))
+    except PgDeadlineExceeded:
+      return false # the timeout passed while the connection drained
+    timeoutMs = max(0, millisUntil(until))
   var need: Need
   callerCode:
     need = c.beginNotificationWait(timeoutMs)
@@ -566,7 +791,8 @@ proc selfTest*(target: string; profile: PoolProfile;
 
 proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
                 acquireTimeoutMs = 5_000; reresolve: Reresolver = nil;
-                offLoopConnect = false; warm = false): PgPool =
+                offLoopConnect = false; warm = false;
+                cancelGraceMs = DefaultCancelGraceMs): PgPool =
   ## `reresolve` lets the pool follow a rotated credential when the server
   ## refuses a new connection's authentication (core/rotating_target.nim);
   ## leave it nil when the credential never changes. With `offLoopConnect`,
@@ -574,9 +800,12 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## event loop, as it does anyway for a target that names a host without
   ## `hostaddr` (core/connection.nim, OPENING A CONNECTION). With `warm`, the
   ## pool is kept at `maxSize` and `acquire` never opens a connection
-  ## (core/pool.nim, ON DEMAND OR WARM).
+  ## (core/pool.nim, ON DEMAND OR WARM). `cancelGraceMs` bounds the cancel
+  ## and the drain of a batch whose deadline passes, or which is abandoned,
+  ## after which its connection is closed (module header, DEADLINES).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
-             offLoopConnect, warm, ChronosPool(adapter: adapterName))
+             offLoopConnect, warm, ChronosPool(adapter: adapterName),
+             cancelGraceMs)
 
 proc `sleeper=`*(p: PgPool; sleeper: Sleeper) =
   ## Replaces the clock the pool's refill waits on (tests).
@@ -585,11 +814,12 @@ proc `sleeper=`*(p: PgPool; sleeper: Sleeper) =
 proc sleeper*(p: PgPool): Sleeper = chronosPool(p).sleeper
   ## The clock the pool's refill waits on; nil means `sleepAsync`.
 
-proc handshake(p: PgPool): Future[PgConnection] {.async: (
+proc handshake(p: PgPool; timeoutMs = 10_000): Future[PgConnection] {.async: (
     raises: [CatchableError]).} =
-  ## Opens one new connection for the pool, counted (core/pool.nim).
+  ## Opens one new connection for the pool, counted (core/pool.nim), waiting
+  ## at most `timeoutMs` for it.
   let ctx = StepContext()
-  await drive(p.handshakeProcedure(ctx), ctx, p)
+  await drive(p.handshakeProcedure(ctx, timeoutMs), ctx, p)
   ctx.connected()
 
 proc refillTask(p: PgPool) {.async: (raises: []).} =
@@ -638,42 +868,62 @@ proc start*(p: PgPool) {.async: (raises: [CatchableError]).} =
 
 proc reopen(p: PgPool; w: ChronosWaiter) {.async: (raises: []).}
 
-proc release*(p: PgPool; c: PgConnection) =
-  ## Gives a connection back. A connection that failed, is retired or is
-  ## still inside a transaction is closed instead of reused; a warm pool then
-  ## refills in the background, and an on-demand pool opens a replacement for
-  ## the first caller waiting.
-  p.checkUse(adapterName)
-  c.checkUse(adapterName)
+proc finishRelease(p: PgPool; c: PgConnection) =
+  ## The pool takes the connection back (core/pool.nim, `beginRelease`).
   let d = p.beginRelease(c)
   if d.refill: p.refill()
   if d.reopenFor != nil: asyncSpawn p.reopen(ChronosWaiter(d.reopenFor))
 
+proc release*(p: PgPool; c: PgConnection) =
+  ## Gives a connection back. A connection that failed, is retired or is
+  ## still inside a transaction is closed instead of reused; a warm pool then
+  ## refills in the background, and an on-demand pool opens a replacement for
+  ## the first caller waiting. A connection that is draining an abandoned
+  ## batch goes back to the pool once its drain has ended, and stays out of
+  ## it until then (module header, DEADLINES).
+  p.checkUse(adapterName)
+  c.checkUse(adapterName)
+  var later = c.draining and chronosBinding(c).drained != nil
+  when defined(faststreamsPgTestSwitches):
+    # The fault `release_at_once` (private/test_switches.nim).
+    if switchValue(cancelSwitch) == "release_at_once": later = false
+  if later:
+    chronosBinding(c).pendingRelease = p # finished by `driveDrain`
+    return
+  p.finishRelease(c)
+
 method deliver(w: ChronosWaiter; c: PgConnection) =
   w.fut.complete(c)
 
-proc acquire*(p: PgPool): Future[PgConnection] {.async: (
-    raises: [CatchableError]).} =
+proc acquire*(p: PgPool; deadline = noDeadline()): Future[PgConnection] {.
+    async: (raises: [CatchableError]).} =
   ## Returns an idle connection, or else the first one released (or, in a
-  ## warm pool, opened by the refill) within `acquireTimeoutMs`, and raises
+  ## warm pool, opened by the refill) before `deadline`, or within
+  ## `acquireTimeoutMs` when it is given none, and raises
   ## `PgDeadlineExceeded` when none comes in that time. An on-demand pool
   ## that is not full opens a connection instead of waiting, and raises what
-  ## opening it raised; a warm pool never does. A pool that refuses to serve
-  ## raises `PgPoolRefused`. Cancelled while it waits, it leaves the pool's
-  ## queue, and a connection a release handed it in the same turn of the
-  ## loop goes back to the pool (module header, CANCELLATION).
+  ## opening it raised, `PgDeadlineExceeded` when `deadline` ended the
+  ## handshake (core/pool.nim, DEADLINES); a warm pool never does. A pool
+  ## that refuses to serve raises `PgPoolRefused`. Cancelled while it waits,
+  ## it leaves the pool's queue, and a connection a release handed it in the
+  ## same turn of the loop goes back to the pool (module header,
+  ## CANCELLATION).
   p.checkUse(adapterName)
-  let d = p.beginAcquire()
+  let d = p.beginAcquire(deadline.at)
   if d.refill: p.refill()
   case d.kind
   of acquireIdle:
     return d.conn
   of acquireOpen:
+    var failure: ref CatchableError = nil
     try:
-      return await p.handshake()
-    except CatchableError as e:
+      return await p.handshake(d.openTimeoutMs)
+    except CancelledError as e:
       p.openFailed()
       raise e
+    except CatchableError as e:
+      failure = e
+    raise p.acquireOpenFailed(d, failure)
   of acquireWait:
     let w = ChronosWaiter(fut: Future[PgConnection].Raising(
         [CatchableError]).init("faststreams_pg.acquire",

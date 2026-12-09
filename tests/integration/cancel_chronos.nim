@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: Apache-2.0
+
+## The deadline and cancellation scenarios (cancel_scenarios.nim) on the
+## chronos adapter (src/faststreams_pg/chronos.nim). Each runs the adapter's
+## own procedures on the calling thread's chronos dispatcher, and an
+## observer connection of the same adapter reads `pg_stat_activity` while a
+## batch runs. The scenarios are described in the headers of the test
+## programs that run them.
+##
+## Stand-ins: none here; the relay a scenario is given is one
+## (tests/helpers/relay.nim), and the test program that uses it says why.
+
+import std/[monotimes, strutils]
+import pkg/chronos
+import faststreams_pg/chronos
+import faststreams_pg/core/connection
+import ./cancel_scenarios, ../helpers/relay
+
+proc eventually(cond: proc (): bool; seconds: float): bool =
+  ## Runs the loop until `cond` holds, for at most `seconds`.
+  let until = Moment.now() + int(seconds * 1000).milliseconds
+  while Moment.now() < until:
+    if cond(): return true
+    waitFor sleepAsync(10.milliseconds)
+  cond()
+
+proc stateOf(observer: PgConnection; pid: int): string =
+  ## The state of server process `pid`; "gone" when it has no row in
+  ## `pg_stat_activity`.
+  let r = waitFor observer.query(statement("SELECT coalesce((SELECT state " &
+      "FROM pg_stat_activity WHERE pid = $1), 'gone')", [Int4Oid]),
+      [param(pid)])
+  r.rows[0].values[0].get
+
+proc runningPid(observer: PgConnection; tag: string): int =
+  ## The server process running a statement tagged `tag` now; 0 for none.
+  ## (A batch's own results cannot say it: PostgreSQL keeps what it sends
+  ## for a pipeline until the pipeline's Sync.)
+  let r = waitFor observer.query(statement("SELECT coalesce(max(pid), 0) " &
+      "FROM pg_stat_activity WHERE state = 'active' AND " &
+      "pid <> pg_backend_pid() AND position($1 in query) > 0", [TextOid]),
+      [param(tag)])
+  parseInt(r.rows[0].values[0].get)
+
+proc runningCount(observer: PgConnection; tag: string): int =
+  ## The server processes running a statement tagged `tag` now.
+  let r = waitFor observer.query(statement("SELECT count(*)::int4 FROM " &
+      "pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() " &
+      "AND position($1 in query) > 0", [TextOid]), [param(tag)])
+  parseInt(r.rows[0].values[0].get)
+
+proc settle(fut: Future[seq[Outcome]].Raising([CatchableError])): Raised =
+  ## Waits for the batch's future, and says what it raised.
+  try:
+    discard waitFor fut
+  except CatchableError as e:
+    result = raisedBy(e)
+
+proc deadlineAndRelease*(target: string; profile: PoolProfile;
+                         observerTarget, tag: string): (DeadlineSeen,
+                             ReleaseSeen) =
+  ## Scenarios D and R (t_deadlines.nim) on one target.
+  var d: DeadlineSeen
+  var r: ReleaseSeen
+  let observer = waitFor connectPg(observerTarget, session)
+  let p = newPgPool("deadline-" & tag, target, profile, maxSize = 1)
+  waitFor p.start()
+  let c = waitFor p.acquire()
+  var callbacks = 0
+  let items = @[
+    item(statement("SELECT 1 AS first_of_" & tag),
+         onRow = proc (row: PgRowBorrowed) = inc callbacks),
+    item(statement(sleepTag(tag)))]
+  let started = getMonoTime()
+  var failedAt = started
+  let fut = c.runBatch(items, deadlineIn(200.milliseconds))
+  fut.addCallback(proc (udata: pointer) {.gcsafe, raises: [].} =
+    {.cast(gcsafe).}:
+      failedAt = getMonoTime())
+  waitFor sleepAsync(100.milliseconds)
+  d.pid = observer.runningPid(tag)
+  d.activeBefore = d.pid > 0
+  d.raised = settle(fut)
+  d.elapsedMs = msBetween(started, failedAt)
+  d.drainingAfter = c.draining
+  d.statsAfter = p.stats
+  try:
+    d.next = (waitFor c.query("SELECT 'next'")).rows[0].values[0].get("NULL")
+  except CatchableError as e:
+    d.next = "raised " & $raisedBy(e)
+  # The next batch waited for the drain; should it not have, the drain is
+  # still waited for here, so that its record is read once it has ended.
+  discard eventually(proc (): bool = not c.draining, 3.0)
+  d.drain = c.lastDrain
+  d.callbacks = callbacks
+  if d.pid > 0: d.stateAfter = observer.stateOf(d.pid)
+  p.release(c)
+  d.statsReleased = p.stats
+
+  # R: a release while the connection drains.
+  let c2 = waitFor p.acquire()
+  r.raised = settle(c2.runBatch(@[item(statement(sleepTag(tag & "_r")))],
+                                deadlineIn(200.milliseconds)))
+  p.release(c2)
+  r.idleAtRelease = p.stats.idle
+  r.drainingAtRelease = p.stats.draining
+  r.idleLater = eventually(proc (): bool = p.stats.idle == 1, 3.0)
+  try:
+    let c3 = waitFor p.acquire(deadlineIn(1000.milliseconds))
+    r.sameConnection = c3 == c2
+    r.serves = (waitFor c3.query("SELECT 'served'")).rows[0].values[0] ==
+        some("served")
+    p.release(c3)
+  except CatchableError as e:
+    echo "    R: the next acquire failed: ", raisedBy(e)
+  r.statsEnd = p.stats
+  p.close()
+  observer.close()
+  (d, r)
+
+proc acquireDeadline*(target, observerTarget, tag: string): AcquireSeen =
+  ## Scenario A (t_deadlines.nim): a pool of two whose connections both run
+  ## `pg_sleep(5)`, each bounded by a deadline of 1.5 s so that the scenario
+  ## ends soon after.
+  let observer = waitFor connectPg(observerTarget, session)
+  let p = newPgPool("acquire-" & tag, target, session, maxSize = 2)
+  waitFor p.start()
+  let c1 = waitFor p.acquire()
+  let c2 = waitFor p.acquire()
+  let sleep = statement("SELECT pg_sleep(5) AS " & tag)
+  let f1 = c1.runBatch(@[item(sleep)], deadlineIn(1500.milliseconds))
+  let f2 = c2.runBatch(@[item(sleep)], deadlineIn(1500.milliseconds))
+  discard eventually(proc (): bool = observer.runningCount(tag) == 2, 1.0)
+  result.running = observer.runningCount(tag)
+  result.taken = p.stats.open - p.stats.idle
+  let started = getMonoTime()
+  try:
+    let c = waitFor p.acquire(deadlineIn(50.milliseconds))
+    p.release(c)
+  except CatchableError as e:
+    result.raised = raisedBy(e)
+  result.elapsedMs = msSince(started)
+  result.deadlinesExpired = p.stats.deadlinesExpired
+  discard settle(f1)
+  discard settle(f2)
+  p.release(c1)
+  p.release(c2)
+  result.recovered = eventually(proc (): bool = p.stats.idle == 2, 3.0)
+  p.close()
+  observer.close()
+
+proc grace*(relayTarget, observerTarget: string; r: Relay;
+            tag: string): GraceSeen =
+  ## The scenario of t_cancel_grace.nim, through `r`, a relay to the
+  ## server, with a grace period of 500 ms.
+  let observer = waitFor connectPg(observerTarget, session)
+  let p = newPgPool("grace-" & tag, relayTarget, session, maxSize = 1,
+                    cancelGraceMs = 500)
+  waitFor p.start()
+  let c = waitFor p.acquire()
+  let started = getMonoTime()
+  let fut = c.runBatch(@[item(statement(sleepTag(tag)))],
+                       deadlineIn(200.milliseconds))
+  waitFor sleepAsync(100.milliseconds)
+  result.activeBefore = observer.runningPid(tag) > 0
+  r.stall()
+  result.raised = settle(fut)
+  discard eventually(proc (): bool = not c.draining, 3.0)
+  result.closedAfterMs = msSince(started) - 200.0
+  result.closed = not c.isOpen
+  result.drain = c.lastDrain
+  p.release(c)
+  result.statsAfter = p.stats
+  r.resume()
+  try:
+    let fresh = waitFor p.acquire(deadlineIn(5000.milliseconds))
+    result.replaced = fresh != c and
+        (waitFor fresh.query("SELECT 'fresh'")).rows[0].values[0] ==
+        some("fresh")
+    p.release(fresh)
+  except CatchableError as e:
+    echo "    the replacement failed: ", raisedBy(e)
+  p.close()
+  observer.close()

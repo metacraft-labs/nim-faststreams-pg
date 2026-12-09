@@ -5,8 +5,9 @@
 ## grace period, counted as closed after a cancel, and replaced
 ## (src/faststreams_pg/core/cancel.nim, WHEN THE CONNECTION IS USED AGAIN).
 ##
-## On each adapter (std/asyncdispatch and the blocking facade, each through
-## its scenario module, cancel_asyncdispatch.nim and cancel_blocking.nim),
+## On each adapter (std/asyncdispatch, chronos and the blocking facade, each
+## through its scenario module, cancel_asyncdispatch.nim, cancel_chronos.nim
+## and cancel_blocking.nim),
 ## on PostgreSQL 17, through a relay to its TCP port: a pool of one
 ## connection with a cancel grace period of 500 ms. Its connection runs
 ## `SELECT pg_sleep(30)` with a deadline 200 ms away (400 ms on the blocking
@@ -43,7 +44,8 @@
 import std/[asyncdispatch, exitprocs, strutils, tables, unittest]
 import faststreams_pg/private/test_switches
 import ../harness, ../helpers/[faults, quiet, relay]
-import ./cancel_scenarios, ./cancel_asyncdispatch, ./cancel_blocking
+import ./cancel_scenarios, ./cancel_asyncdispatch, ./cancel_chronos,
+  ./cancel_blocking
 
 type AdapterRuns = object
   name: string
@@ -52,6 +54,7 @@ type AdapterRuns = object
 
 proc adapters(): seq[AdapterRuns] =
   @[AdapterRuns(name: "asyncdispatch", grace: cancel_asyncdispatch.grace),
+    AdapterRuns(name: "chronos", grace: cancel_chronos.grace),
     AdapterRuns(name: "blocking", grace: cancel_blocking.grace)]
 
 proc quietWindow(): LagMeter =

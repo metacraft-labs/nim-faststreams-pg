@@ -8,11 +8,13 @@
 ##
 ## On PostgreSQL 17 and against a stand-in server that never answers:
 ## 1. A BATCH: a pooled connection's `SELECT pg_sleep(5)` is cancelled once
-##    the server runs it. The future ends cancelled while the server still
-##    runs the statement, so the cancellation did not wait for the batch; the
-##    connection is closed, since the library cannot yet cancel the batch on
-##    the server and read the rest of it; and the pool, given it back,
-##    closes it and lends a new connection that serves.
+##    the server runs it. The future ends cancelled while the connection
+##    still drains, so the cancellation did not wait for the cancel and the
+##    drain that follow it; the batch is cancelled on the server and read to
+##    its end (the drain reads 57014 and keeps the connection), and the
+##    server process is idle afterwards; and the pool, given the connection
+##    back while it drains, takes it back once the drain has ended, and
+##    lends that same connection, which serves.
 ## 2. A HANDSHAKE ON THE LOOP, to the stand-in: cancelled once the stand-in
 ##    has accepted it, it ends cancelled and the stand-in sees its connection
 ##    closed.
@@ -44,7 +46,8 @@
 ## chronos's `raises: [PgError, CancelledError]`: it builds only while
 ## `connectPg` declares no more than the library's errors.
 ##
-## Vacuity guards: in 1 the server ran the statement before the cancel; in 2
+## Vacuity guards: in 1 the server ran the statement before the cancel, and
+## the pool held the connection out while it drained; in 2
 ## and 5 the stand-in accepted the connection before the cancel; in 3 the
 ## same handshake, not cancelled, opens under the same delay; in 4 a
 ## release does hand its connection to a caller waiting in `acquire`, the
@@ -54,8 +57,9 @@
 ##
 ## Falsifying mutations (`FASTSTREAMS_PG_TEST_CHRONOS`,
 ## private/test_switches.nim), each run by this program in a child process
-## of its own: `keep_batch` (a cancelled batch is left in flight) fails 1's
-## closed connection; `keep_handshake` (a connection being opened on the
+## of its own: `keep_batch` (a cancelled batch is left in flight, neither
+## cancelled nor drained) fails 1's drain and its connection's return;
+## `keep_handshake` (a connection being opened on the
 ## loop is left open) fails 2, and 5, whose handshake also runs on the
 ## loop; `keep_late` (a connection a helper thread
 ## delivers after its caller left is left open) fails 3; `lose_delivered`
@@ -79,6 +83,7 @@
 import std/[exitprocs, os, strutils, tables, unittest]
 import pkg/chronos
 import faststreams_pg/chronos
+import faststreams_pg/core/connection
 import faststreams_pg/private/test_switches
 import ../harness, ../helpers/[faults, standin_server]
 
@@ -115,8 +120,8 @@ proc serves(c: PgConnection): bool =
 const
   lateApp = "faststreams_pg_chronos_late"
   batchRan = "1. vacuity: the server ran the statement"
-  batchAtOnce = "1. a cancelled batch ends cancelled while the server still runs it"
-  batchClosed = "1. a cancelled batch's connection is closed, and its pool replaces it"
+  batchAtOnce = "1. a cancelled batch ends cancelled while its connection still drains"
+  batchDrained = "1. a cancelled batch is cancelled on the server and drained, and its connection reused"
   onLoopClosed = "2. a cancelled handshake on the loop closes its connection"
   offLoopControl = "3. vacuity: a handshake on a helper thread opens under the delay"
   offLoopClosed = "3. a connection a helper thread delivers after its caller left is closed"
@@ -148,18 +153,21 @@ try:
   let running = c1.runBatch(@[item(statement("SELECT pg_sleep(5)"))])
   let ran = eventually(proc (): bool = observer.stateOf(pid) == "active", 5.0)
   waitFor running.cancelAndWait()
-  let stateAfter = observer.stateOf(pid)
   let batchCancelled = running.cancelled()
-  let c1Open = c1.isOpen
-  p1.release(c1)
-  let afterRelease = (open: p1.open, idle: p1.idleCount)
+  let drainingAtCancel = c1.draining
+  p1.release(c1) # while it drains: the pool takes it back once drained
+  let atRelease = (open: p1.open, idle: p1.idleCount)
+  let backInPool = eventually(proc (): bool = p1.idleCount == 1, 5.0)
+  let drained = c1.lastDrain
+  let stateAfter = observer.stateOf(pid)
   let c1b = waitFor p1.acquire()
-  let replaced = c1b.backendPid != pid and c1b.serves
+  let reused = c1b == c1 and c1b.backendPid == pid and c1b.serves
   p1.release(c1b)
   p1.close()
-  echo "    1. state before the cancel ran ", ran, ", after ", stateAfter,
-       "; cancelled ", batchCancelled, "; still open ", c1Open,
-       "; after release ", afterRelease, "; replaced ", replaced
+  echo "    1. state before the cancel ran ", ran, "; cancelled ",
+       batchCancelled, "; draining ", drainingAtCancel, "; at release ",
+       atRelease, "; back in the pool ", backInPool, "; drain ", drained,
+       "; state after ", stateAfter, "; reused ", reused
 
   # 2. A handshake on the loop.
   let opening = connectPg(silentServer.target, session, timeoutMs = 10_000)
@@ -292,11 +300,14 @@ try:
       check ran
     test batchAtOnce:
       check batchCancelled
-      check stateAfter == "active"
-    test batchClosed:
-      check not c1Open
-      check afterRelease == (open: 0, idle: 0)
-      check replaced
+      check drainingAtCancel
+    test batchDrained:
+      check atRelease == (open: 1, idle: 0)
+      check backInPool
+      check drained.ended and drained.kept and drained.cancelCompleted
+      check drained.sqlState == "57014"
+      check stateAfter == "idle"
+      check reused
     test onLoopClosed:
       check accepted and onLoopCancelled
       check closedByClient
@@ -336,7 +347,7 @@ if not isChild():
     mustFail: seq[string] ## the tests the fault must break
     mustPass: seq[string] ## tests that show the faulty run did run its cases
 
-  let all = @[batchRan, batchAtOnce, batchClosed, onLoopClosed,
+  let all = @[batchRan, batchAtOnce, batchDrained, onLoopClosed,
               offLoopControl, offLoopClosed, handoverControl, handoverKept,
               unwound, refillOpened, refillOpening, refillWaited,
               refillWaiting]
@@ -345,8 +356,8 @@ if not isChild():
       if n notin dropped: result.add n
 
   let faultRuns = [
-    Fault(name: "keep_batch", mustFail: @[batchClosed],
-          mustPass: all.without(batchClosed)),
+    Fault(name: "keep_batch", mustFail: @[batchAtOnce, batchDrained],
+          mustPass: all.without(batchAtOnce, batchDrained)),
     Fault(name: "keep_handshake", mustFail: @[onLoopClosed, unwound],
           mustPass: all.without(onLoopClosed, unwound)),
     Fault(name: "keep_late", mustFail: @[offLoopClosed],

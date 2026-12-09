@@ -7,9 +7,9 @@
 ## and read to its end before its connection is used again
 ## (src/faststreams_pg/core/cancel.nim).
 ##
-## On each adapter (std/asyncdispatch and the blocking facade, each through
-## its scenario module, cancel_asyncdispatch.nim and cancel_blocking.nim),
-## and on each of these targets: PostgreSQL 16
+## On each adapter (std/asyncdispatch, chronos and the blocking facade, each
+## through its scenario module, cancel_asyncdispatch.nim, cancel_chronos.nim
+## and cancel_blocking.nim), and on each of these targets: PostgreSQL 16
 ## and 17 directly (`session`), and PostgreSQL 17 through PgBouncer
 ## (`txPrepared` with `max_prepared_statements` 256 and 2, `txUnnamed` with
 ## 0):
@@ -81,7 +81,8 @@ import std/[asyncdispatch, exitprocs, tables, unittest]
 import faststreams_pg/core/surface
 import faststreams_pg/private/test_switches
 import ../harness, ../helpers/[faults, quiet]
-import ./cancel_scenarios, ./cancel_asyncdispatch, ./cancel_blocking
+import ./cancel_scenarios, ./cancel_asyncdispatch, ./cancel_chronos,
+  ./cancel_blocking
 
 type
   AdapterRuns = object
@@ -104,6 +105,9 @@ proc adapters(): seq[AdapterRuns] =
   @[AdapterRuns(name: "asyncdispatch",
                 deadlineAndRelease: cancel_asyncdispatch.deadlineAndRelease,
                 acquireDeadline: cancel_asyncdispatch.acquireDeadline),
+    AdapterRuns(name: "chronos",
+                deadlineAndRelease: cancel_chronos.deadlineAndRelease,
+                acquireDeadline: cancel_chronos.acquireDeadline),
     AdapterRuns(name: "blocking", drainsInCall: true,
                 deadlineAndRelease: cancel_blocking.deadlineAndRelease,
                 acquireDeadline: cancel_blocking.acquireDeadline)]

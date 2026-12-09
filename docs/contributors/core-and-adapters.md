@@ -210,8 +210,10 @@ connection's next batch. So the library cancels it on the server and reads
 the rest of it before the connection is used again (the drain), or closes
 the connection.
 
+On chronos, cancelling a batch's future abandons the batch the same way.
 The batch's caller does not wait for any of that: at the deadline its batch
-fails with `PgDeadlineExceeded`. The drain goes on without the caller, under
+fails with `PgDeadlineExceeded`, and a cancelled chronos future ends as
+cancelled. The drain goes on without the caller, under
 the adapter: on an event loop as a task of its own, which ends at the latest
 when the grace period does (below); in the blocking facade inside the call,
 which therefore returns at the latest at its deadline plus the grace
@@ -308,7 +310,9 @@ outside a call, so nothing waits for a drain there.)
 At the deadline the adapter's wait for the batch ends (every need of the
 batch carries the deadline); it calls `timedOut`, which counts the deadline
 in `deadlinesExpired` and returns the `PgDeadlineExceeded` to raise, then
-`abandon`, and drives the drain it returns.
+`abandon`, and drives the drain it returns. When a chronos future is
+cancelled, the adapter calls `abandon` where its wait was cancelled, and
+the future ends as cancelled.
 
 ## Errors and cancellation
 
@@ -330,10 +334,11 @@ procedure raises: the chronos adapter declares `PgError` and
 
 When a caller stops waiting (a cancelled chronos future), the adapter tells
 the core: it calls `abandon` on a handshake on the loop, sets `abandoned` on
-a handshake off the loop, calls `abort` on a batch (which closes its
-connection; the chronos adapter does not drain a batch yet), ends a pool's
-waiting caller's wait (`endWait`, and gives back a connection handed over
-meanwhile), and answers a procedure's step with the cancellation (above).
+a handshake off the loop, abandons a batch (which then drains, as after a
+deadline: [Deadlines, cancellation and the drain](#deadlines-cancellation-and-the-drain)),
+ends a pool's waiting caller's wait (`endWait`, and gives back a connection
+handed over meanwhile), and answers a procedure's step with the
+cancellation (above).
 
 ## Writing an adapter
 
