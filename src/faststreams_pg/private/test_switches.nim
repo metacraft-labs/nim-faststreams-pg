@@ -107,7 +107,9 @@
 ##   a release handed to an `acquire` in the turn it was cancelled; and
 ##   `keep_replaced`, while a connection opens on the loop, keeps its socket
 ##   registered across libpq's next call and forgets a socket libpq
-##   replaced without taking it off the dispatcher (chronos.nim, Sockets).
+##   replaced without taking it off the dispatcher (chronos.nim, Sockets);
+##   `keep_armed_on_cancel` leaves the callbacks of a cancelled wait for a
+##   socket armed on it (chronos.nim, `arm`).
 ##   Two more
 ##   inject faults into what it does when the dispatcher refuses to watch a
 ##   socket (chronos.nim, ERRORS): `drop_os_message` leaves the OS error's

@@ -373,7 +373,12 @@ proc arm(b: ChronosBinding; wait: Wait; failure: var string): SocketWait =
   proc onRead(udata: pointer) {.gcsafe, raises: [].} = settle(true)
   proc onWrite(udata: pointer) {.gcsafe, raises: [].} = settle(false)
   proc onCancel(udata: pointer) {.gcsafe, raises: [].} =
-    if b.armed == fut: b.disarm()
+    var take = true
+    when defined(faststreamsPgTestSwitches):
+      # The fault `keep_armed_on_cancel` (private/test_switches.nim): a
+      # cancelled wait leaves its callbacks armed on the socket.
+      take = switchValue(chronosSwitch) != "keep_armed_on_cancel"
+    if take and b.armed == fut: b.disarm()
   if wait in {waitRead, waitReadWrite}:
     failure = dispatcher("addReader2"):
       addReader2(b.fd, onRead)

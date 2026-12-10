@@ -42,6 +42,32 @@
 ##    the cancellation is not counted as a failed replacement (b keeps the
 ##    one real failure), and a later `refill` runs, so the pool does not
 ##    take itself to be refilling still.
+## 7. A POOL'S START, on PostgreSQL, whose self-test opens its connections
+##    on a helper thread (`offLoopConnect`) under
+##    `FASTSTREAMS_PG_TEST_HANDSHAKE_MS=800`: cancelled once the self-test's
+##    first connection is open on the server, while it opens its second, it
+##    ends cancelled; the self-test's connections are closed (no backend
+##    with the pool's `application_name` is left, the second closed when
+##    its thread delivers it); the pool counts nothing open or in a
+##    handshake, records no refusal and is not started; and the dispatcher
+##    holds no descriptor it did not hold before. A later `start`, without
+##    the delay, passes, and the pool then lends a connection that serves.
+## 8. A WAIT FOR NOTIFICATIONS (`pumpNotifications` with a 5-second
+##    timeout) on a pooled connection that listens on a channel, cancelled
+##    while it waits: it ends cancelled, and the connection's socket is
+##    still registered with the dispatcher, the connection being open. A
+##    notification sent then reaches the connection's handler at the next
+##    wait, the connection serves, and the pool takes it back, idle. On
+##    Linux also: nothing is armed on the socket after the cancel, which is
+##    not in the kernel's epoll set of the dispatcher (its
+##    `/proc/self/fdinfo` entry,
+##    https://man7.org/linux/man-pages/man5/proc_pid_fdinfo.5.html). That
+##    check is Linux's only: on macOS chronos waits through kqueue, which
+##    offers no call that lists the filters a descriptor holds
+##    (https://man.freebsd.org/cgi/man.cgi?query=kqueue&sektion=2), and
+##    chronos keeps the events it armed in a table it does not export, so
+##    the macOS run has no way to observe an armed callback short of
+##    reading chronos's private state; it runs the rest of 8.
 ## The module also declares a procedure that awaits `connectPg` under
 ## chronos's `raises: [PgError, CancelledError]`: it builds only while
 ## `connectPg` declares no more than the library's errors.
@@ -53,7 +79,10 @@
 ## release does hand its connection to a caller waiting in `acquire`, the
 ## same connection, when nothing cancels it; in 6a the stand-in accepted the
 ## replacement's connection before the cancel, and in 6b the refill had
-## failed once and was waiting in the sleeper.
+## failed once and was waiting in the sleeper; in 7 the self-test's first
+## connection was open on the server and the second not yet when it was
+## cancelled; in 8, on Linux, the wait was armed when it was cancelled (its
+## socket was in the epoll set, which shows that the check can see it).
 ##
 ## Falsifying mutations (`FASTSTREAMS_PG_TEST_CHRONOS`,
 ## private/test_switches.nim), each run by this program in a child process
@@ -64,8 +93,15 @@
 ## loop; `keep_late` (a connection a helper thread
 ## delivers after its caller left is left open) fails 3; `lose_delivered`
 ## (a connection handed to a cancelled acquire is dropped) fails 4; and
-## `no_unwind` (a procedure is dropped where it waits) fails 5, and 6, whose
-## refill is left counted and running. And
+## `no_unwind` (a procedure is dropped where it waits) fails 5, 6, whose
+## refill is left counted and running, and 7, whose self-test then leaves
+## its first connection open; `keep_late` also fails 7, whose second
+## connection, delivered after the cancel, is left open; and
+## `keep_armed_on_cancel` (a cancelled wait for a socket leaves its
+## callbacks armed) fails 8's check that nothing is armed, on Linux, where
+## that check runs (the fault is not run elsewhere): the rest of 8 passes
+## under it, since the next wait takes the callbacks off before it arms its
+## own. And
 ## `FASTSTREAMS_PG_TEST_POOL=retry_cancelled` (the refill retries the
 ## cancellation like a failed replacement, which the adapter answers at
 ## once, so that it would spin forever but for the fault's cap of 16
@@ -82,9 +118,11 @@
 
 import std/[exitprocs, os, strutils, tables, unittest]
 import pkg/chronos
+from pkg/chronos/selectors2 import getFd
 import faststreams_pg/chronos
 import faststreams_pg/core/connection
 import faststreams_pg/private/test_switches
+from faststreams_pg/private/libpq import PQsocket
 import ../harness, ../helpers/[faults, standin_server]
 
 proc libraryErrorsOnly(target: string) {.async: (raises: [PgError,
@@ -117,6 +155,24 @@ proc backends(observer: PgConnection; app: string): int =
 proc serves(c: PgConnection): bool =
   (waitFor c.query("SELECT 'served'")).rows[0].values[0] == some("served")
 
+proc registered(): seq[int] =
+  ## The descriptors below 4096 the dispatcher of this thread holds.
+  let disp = getThreadDispatcher()
+  for fd in 0 ..< 4096:
+    if AsyncFD(fd) in disp: result.add fd
+
+when defined(linux):
+  proc armed(): seq[int] =
+    ## The descriptors in the kernel's epoll set of this thread's
+    ## dispatcher, which chronos adds a descriptor to only while a callback
+    ## is armed on it (module header, 8): each `tfd:` line of the epoll
+    ## descriptor's /proc/self/fdinfo entry names one. Linux only (module
+    ## header, 8).
+    let epoll = getThreadDispatcher().getIoHandler().getFd()
+    for line in lines("/proc/self/fdinfo/" & $epoll):
+      if line.startsWith("tfd:"):
+        result.add parseInt(line.splitWhitespace()[1])
+
 const
   lateApp = "faststreams_pg_chronos_late"
   batchRan = "1. vacuity: the server ran the statement"
@@ -132,6 +188,12 @@ const
   refillOpening = "6a. a refill cancelled while it opens a replacement ends, and leaves no count"
   refillWaited = "6b. vacuity: the refill had failed once and waited when it was cancelled"
   refillWaiting = "6b. a refill cancelled while it waits after a failure ends, and leaves no count"
+  startMidway = "7. vacuity: the self-test had one connection open and was opening another when start was cancelled"
+  startCancelled = "7. a cancelled start closes the self-test's connections, leaves no count or registration, and a later start passes"
+  pumpArmed = "8. vacuity: the wait for notifications was armed when it was cancelled"
+  pumpCancelled = "8. a cancelled wait for notifications ends, and its connection hears the next notification, serves and goes back to its pool"
+  pumpDisarmed = "8. a cancelled wait for notifications leaves nothing armed on its socket (Linux)"
+  startApp = "faststreams_pg_chronos_start"
 
 recordResultsIfChild()
 
@@ -292,6 +354,74 @@ try:
   echo "    6b. waited ", waited7, "; after the cancel ", afterWaiting,
        "; a later refill ran ", again7
 
+  # 7. A pool's start.
+  let registeredBefore = registered()
+  let p8 = newPgPool("chronos-start", pg & " application_name=" & startApp,
+                     session, maxSize = 2, offLoopConnect = true)
+  putEnv(handshakeDelaySwitch, "800")
+  let starting = p8.start()
+  let firstOpen = eventually(proc (): bool =
+    observer.backends(startApp) >= 1, 5.0)
+  let midway = firstOpen and not starting.finished and
+               observer.backends(startApp) == 1
+  waitFor starting.cancelAndWait()
+  delEnv(handshakeDelaySwitch)
+  let startEnded = (cancelled: starting.cancelled(), started: p8.started,
+                    refused: p8.refused, open: p8.stats.open,
+                    handshaking: p8.stats.handshaking)
+  waitFor sleepAsync(1500.milliseconds) # the second thread delivers about 0.8 s in
+  let startGone = eventually(proc (): bool =
+    observer.backends(startApp) == 0, 3.0)
+  let leftRegistered = registered()
+  var startedLater = false
+  try:
+    waitFor p8.start()
+    let c8 = waitFor p8.acquire()
+    startedLater = p8.started and c8.serves
+    p8.release(c8)
+  except CatchableError as e:
+    echo "    7. the later start failed: ", e.msg
+  p8.close()
+  echo "    7. midway ", midway, "; after the cancel ", startEnded,
+       "; connections gone ", startGone, "; registered before ",
+       registeredBefore, ", after ", leftRegistered, "; a later start ",
+       startedLater
+
+  # 8. A wait for notifications.
+  let p9 = newPgPool("chronos-pump", pg, session, maxSize = 1)
+  waitFor p9.start()
+  let c9 = waitFor p9.acquire()
+  var heard: seq[string] = @[]
+  waitFor c9.listen("chronos_pump", proc (channel, payload: string;
+                                           pid: int) {.gcsafe.} =
+    {.cast(gcsafe).}:
+      heard.add payload)
+  let fd9 = int(PQsocket(c9.libpqConn))
+  let pumping = c9.pumpNotifications(5_000)
+  waitFor sleepAsync(50.milliseconds)
+  when defined(linux):
+    let armedBefore = fd9 in armed() and not pumping.finished
+  waitFor pumping.cancelAndWait()
+  let pumpEnded = (cancelled: pumping.cancelled(),
+                   registered: fd9 in registered())
+  when defined(linux):
+    let armedAfter = fd9 in armed()
+    echo "    8. armed before the cancel ", armedBefore, ", after ",
+         armedAfter
+  discard waitFor observer.exec("NOTIFY chronos_pump, 'after the cancel'")
+  var pumpedAfter = false
+  try:
+    pumpedAfter = waitFor c9.pumpNotifications(2_000)
+  except CatchableError as e:
+    echo "    8. the next wait failed: ", e.msg
+  let servedAfterPump = c9.serves
+  p9.release(c9)
+  let pumpPool = (open: p9.stats.open, idle: p9.idleCount)
+  p9.close()
+  echo "    8. after the cancel ", pumpEnded,
+       "; next wait ", pumpedAfter, ", heard ", heard, "; served ",
+       servedAfterPump, "; pool ", pumpPool
+
   silentServer.stop()
   observer.close()
 
@@ -337,6 +467,24 @@ try:
       check afterWaiting == (ended: true, open: 0, handshaking: 0,
                              failures: 1)
       check again7
+    test startMidway:
+      check midway
+    test startCancelled:
+      check startEnded == (cancelled: true, started: false, refused: "",
+                           open: 0, handshaking: 0)
+      check startGone
+      check leftRegistered == registeredBefore
+      check startedLater
+    when defined(linux):
+      test pumpArmed:
+        check armedBefore
+      test pumpDisarmed:
+        check not armedAfter
+    test pumpCancelled:
+      check pumpEnded == (cancelled: true, registered: true)
+      check pumpedAfter and heard == @["after the cancel"]
+      check servedAfterPump
+      check pumpPool == (open: 1, idle: 1)
 finally:
   h.stop(printLogs = getProgramResult() != 0)
 
@@ -347,29 +495,37 @@ if not isChild():
     mustFail: seq[string] ## the tests the fault must break
     mustPass: seq[string] ## tests that show the faulty run did run its cases
 
-  let all = @[batchRan, batchAtOnce, batchDrained, onLoopClosed,
+  var all = @[batchRan, batchAtOnce, batchDrained, onLoopClosed,
               offLoopControl, offLoopClosed, handoverControl, handoverKept,
               unwound, refillOpened, refillOpening, refillWaited,
-              refillWaiting]
+              refillWaiting, startMidway, startCancelled, pumpCancelled]
+  when defined(linux):
+    all.add [pumpArmed, pumpDisarmed] # module header, 8
   proc without(names: seq[string]; dropped: varargs[string]): seq[string] =
     for n in names:
       if n notin dropped: result.add n
 
-  let faultRuns = [
+  var faultRuns = @[
     Fault(name: "keep_batch", mustFail: @[batchAtOnce, batchDrained],
           mustPass: all.without(batchAtOnce, batchDrained)),
     Fault(name: "keep_handshake", mustFail: @[onLoopClosed, unwound],
           mustPass: all.without(onLoopClosed, unwound)),
-    Fault(name: "keep_late", mustFail: @[offLoopClosed],
-          mustPass: all.without(offLoopClosed)),
+    Fault(name: "keep_late", mustFail: @[offLoopClosed, startCancelled],
+          mustPass: all.without(offLoopClosed, startCancelled)),
     Fault(name: "lose_delivered", mustFail: @[handoverKept],
           mustPass: all.without(handoverKept)),
     Fault(name: "no_unwind",
-          mustFail: @[unwound, refillOpening, refillWaiting],
-          mustPass: all.without(unwound, refillOpening, refillWaiting)),
+          mustFail: @[unwound, refillOpening, refillWaiting, startCancelled],
+          mustPass: all.without(unwound, refillOpening, refillWaiting,
+                                startCancelled)),
     Fault(variable: poolSwitch, name: "retry_cancelled",
           mustFail: @[refillOpening, refillWaiting],
           mustPass: all.without(refillOpening, refillWaiting))]
+  when defined(linux):
+    # Only Linux has the check this fault breaks (module header, 8).
+    faultRuns.add Fault(name: "keep_armed_on_cancel",
+                        mustFail: @[pumpDisarmed],
+                        mustPass: all.without(pumpDisarmed))
 
   for fault in faultRuns:
     let variable = if fault.variable.len > 0: fault.variable
