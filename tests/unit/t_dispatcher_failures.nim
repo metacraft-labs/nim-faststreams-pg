@@ -60,6 +60,16 @@
 ##     connection is closed, and no backend of its is left.
 ## C6. `addReader2`, while an open connection waits for notifications:
 ##     08006, and the connection is broken.
+## C7. `addReader2`, while a pooled connection drains a batch whose
+##     deadline has passed (`SELECT pg_sleep(1)` with a deadline of 300
+##     ms), at the drain's first wait for the batch's results: the batch
+##     fails with its deadline (`PgDeadlineExceeded`) as without the
+##     stand-in; the drain ends and closes the connection
+##     (src/faststreams_pg/core/cancel.nim, `fail`), the reason it records
+##     (`lastDrain`) keeps the stand-in's message; and once the connection
+##     is released, its pool counts nothing open, idle or draining, and one
+##     connection closed after a cancel, no backend of the connection is
+##     left, and the pool's next connection serves.
 ## Each error's message keeps the stand-in's, after the name of the call
 ## that failed; while the connection opens, it also names the target.
 ##
@@ -69,8 +79,10 @@
 ## `application_name`; a query serves on an open connection; and a wait for
 ## notifications times out, after which a query serves (on
 ## std/asyncdispatch, its batch takes off the callback the wait left armed).
-## In 6 and C5 the observer counts the connection's backend before the
-## query. The stand-in's message in each error shows that its scenario
+## In 6, C5 and C7 the observer counts the connection's backend before the
+## query. On chronos, C7's batch drains without the stand-in, and the drain
+## keeps its connection, having read the cancel's 57014: the scenario
+## reaches a drain that waits. The stand-in's message in each error shows that its scenario
 ## reached the call it names, and that the error came from there.
 ##
 ## Falsifying mutations (private/test_switches.nim), each run by this
@@ -82,14 +94,18 @@
 ##   skipped) fails scenarios 1 to 9, and no chronos scenario;
 ## * `FASTSTREAMS_PG_TEST_ERRORS=connection_without_sqlstate` (a
 ##   `PgConnectionError` without its SQLSTATE) fails every scenario;
+## * `FASTSTREAMS_PG_TEST_ERRORS=connection_without_sqlstate` passes C7,
+##   which reads no SQLSTATE of a `PgConnectionError`;
 ## * `FASTSTREAMS_PG_TEST_CHRONOS=drop_os_message` (the chronos adapter
-##   leaves the OS error's message out) fails C1 to C6, and none of 1 to 9;
+##   leaves the OS error's message out) fails C1 to C7, and none of 1 to 9;
 ## * `FASTSTREAMS_PG_TEST_CHRONOS=arm_as_ready` (the chronos adapter counts
 ##   a refused wait as the socket being ready, and the operation steps and
-##   waits again) fails C2, C3, C5 and C6, the scenarios whose refused call
-##   is a wait, and none of 1 to 9: the handshake of C2 goes on and
+##   waits again) fails C2, C3, C5, C6 and C7, the scenarios whose refused
+##   call is a wait, and none of 1 to 9: the handshake of C2 goes on and
 ##   succeeds, C3's waits out its timeout, C5's query spins until its
-##   result arrives, and C6's wait reports the socket readable at once;
+##   result arrives, C6's wait reports the socket readable at once, and
+##   C7's drain spins until it has read the batch, and keeps the
+##   connection;
 ## * `FASTSTREAMS_PG_TEST_SOCKET=keep_armed` (the std/asyncdispatch adapter
 ##   calls the core with a callback still armed, `disarm`) fails 8 and 9,
 ##   whose operations then never register the socket again, and no other;
@@ -278,14 +294,18 @@ const
   chronosOffRegisterTest = "C4. chronos: register2 fails while a connection opens off the loop: PgConnectionError, 08001, and the connection is closed"
   chronosQueryTest = "C5. chronos: addReader2 fails while a query waits: PgConnectionError, 08006, and the connection is closed"
   chronosNotifyTest = "C6. chronos: addReader2 fails while a connection waits for notifications: PgConnectionError, 08006, and the connection is broken"
+  chronosDrainTest = "C7. chronos: addReader2 fails while a drain waits: the connection is closed, the drain's reason keeps the message, and its pool counts it closed"
   chronosVacuityTest = "vacuity: chronos: without the stand-in each operation succeeds, and an open connection's backend is counted"
-  chronosTests = [chronosOpenRegisterTest, chronosOpenAddWriterTest,
-                  chronosOpenAddReaderTest, chronosOffRegisterTest,
-                  chronosQueryTest, chronosNotifyTest]
+  # The chronos scenarios whose operation raises a `PgConnectionError`
+  # (module header, `connection_without_sqlstate`).
+  chronosErrorTests = [chronosOpenRegisterTest, chronosOpenAddWriterTest,
+                       chronosOpenAddReaderTest, chronosOffRegisterTest,
+                       chronosQueryTest, chronosNotifyTest]
+  chronosTests = @chronosErrorTests & @[chronosDrainTest]
   # The chronos scenarios whose refused call is a wait (module header,
   # `arm_as_ready`).
   chronosWaitTests = [chronosOpenAddWriterTest, chronosOpenAddReaderTest,
-                      chronosQueryTest, chronosNotifyTest]
+                      chronosQueryTest, chronosNotifyTest, chronosDrainTest]
   vacuityTests = [vacuityTest, chronosVacuityTest]
 
 # Templates, not procedures: std/unittest's `check` fails the test it is
@@ -320,7 +340,8 @@ try:
   let onChronos = chronosScenarios(target)
   echo "    chronos: ", [onChronos.openRegister, onChronos.openAddWriter,
                          onChronos.openAddReader, onChronos.offRegister,
-                         onChronos.query, onChronos.notify].mapIt(
+                         onChronos.query, onChronos.notify,
+                         onChronos.drain].mapIt(
                              it.brief).join("; ")
 
   suite "test_dispatcher_failure_is_a_connection_error":
@@ -377,7 +398,23 @@ try:
     test chronosNotifyTest:
       checkRaised(onChronos.notify, "addReader2", "08006")
       check onChronos.notifyBroken
+    test chronosDrainTest:
+      checkpoint $onChronos.drain
+      check onChronos.drain.name == "PgDeadlineExceeded"
+      check onChronos.drainCounted
+      check onChronos.drainRecord.ended and not onChronos.drainRecord.kept
+      checkpoint onChronos.drainRecord.reason
+      check ("addReader2 failed: " & dispatcherStandIn("addReader2").msg) in
+          onChronos.drainRecord.reason
+      check onChronos.drainClosed
+      check onChronos.drainPool.open == 0 and onChronos.drainPool.idle == 0
+      check onChronos.drainPool.draining == 0
+      check onChronos.drainPool.closedAfterCancel == 1
+      check onChronos.drainGone
+      check onChronos.drainServedAfter
     test chronosVacuityTest:
+      check onChronos.drainKept.ended and onChronos.drainKept.kept
+      check onChronos.drainKept.sqlState == "57014"
       check onChronos.onLoopServed and onChronos.onLoopCounted
       check onChronos.offLoopServed and onChronos.offLoopCounted
       check onChronos.queryServed
@@ -391,7 +428,7 @@ if not isChild():
   let faults = [
     (errorsSwitch, "dispatcher_unwrapped", @scenarioTests),
     (errorsSwitch, "connection_without_sqlstate",
-     @scenarioTests & @chronosTests),
+     @scenarioTests & @chronosErrorTests),
     (chronosSwitch, "drop_os_message", @chronosTests),
     (chronosSwitch, "arm_as_ready", @chronosWaitTests),
     (socketSwitch, "keep_armed", @[reregisterTest, rewaitTest]),

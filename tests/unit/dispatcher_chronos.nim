@@ -8,6 +8,7 @@
 import std/[os, strutils]
 import pkg/chronos
 import faststreams_pg/chronos
+import faststreams_pg/core/connection
 import faststreams_pg/private/test_switches
 import ../helpers/standin_server
 
@@ -21,7 +22,7 @@ type
     msg*: string
 
   ChronosRun* = object
-    ## What the chronos scenarios C1 to C6 found (t_dispatcher_failures.nim),
+    ## What the chronos scenarios C1 to C7 found (t_dispatcher_failures.nim),
     ## in order, and then what their vacuity guards found.
     openRegister*, openAddWriter*, openAddReader*: Seen
     openAddReaderAccepted*, openAddReaderClosed*: bool
@@ -31,8 +32,13 @@ type
     queryCounted*, queryClosed*, queryGone*: bool
     notify*: Seen
     notifyBroken*: bool
+    drain*: Seen ## what the batch whose drain is refused raised
+    drainCounted*, drainClosed*, drainGone*, drainServedAfter*: bool
+    drainRecord*: DrainRecord ## its connection's last drain
+    drainPool*: PoolStats ## its pool's counters once it is released
     onLoopServed*, onLoopCounted*, offLoopServed*, offLoopCounted*: bool
     queryServed*, waitTimedOut*, servedAfterWait*: bool
+    drainKept*: DrainRecord ## C7's control: the drain without the stand-in
 
 proc failing*(call: string; operation: proc ()): Seen =
   ## What `operation` raised while the adapter's call `call` of the
@@ -84,8 +90,19 @@ const
   controlOffApp = "dispatcher_chronos_control_off_loop"
   offRegisterApp = "dispatcher_chronos_off_loop_register"
   queryApp = "dispatcher_chronos_query"
+  drainApp = "dispatcher_chronos_drain"
+  DrainDeadlineMs = 300 ## C7's batch: its deadline, well before its statement ends
 
 proc named(target, app: string): string = target & " application_name=" & app
+
+proc sleeping(c: PgConnection): Future[seq[Outcome]].Raising(
+    [CatchableError]) =
+  ## C7's batch: a statement that runs for a second, given a deadline that
+  ## passes long before, so that its connection drains it. The batch has
+  ## armed its wait for the result when this returns, since an async
+  ## procedure runs until it first waits.
+  c.runBatch(@[item(statement("SELECT pg_sleep(1)"))],
+             deadlineIn(DrainDeadlineMs.milliseconds))
 
 proc chronosScenarios*(target: string): ChronosRun =
   ## Every chronos scenario of t_dispatcher_failures.nim, after its vacuity
@@ -108,6 +125,16 @@ proc chronosScenarios*(target: string): ChronosRun =
     result.queryServed = c.serves
     result.waitTimedOut = not (waitFor c.pumpNotifications(10))
     result.servedAfterWait = c.serves
+    c.close()
+  block:
+    # C7's drain, which the dispatcher lets watch the socket.
+    let c = waitFor connectPg(target, session)
+    try:
+      discard waitFor c.sleeping()
+    except CatchableError:
+      discard # the deadline, which starts the drain
+    discard eventually(proc (): bool = not c.draining)
+    result.drainKept = c.lastDrain
     c.close()
 
   # C1.-C3. Opening on the loop.
@@ -151,4 +178,29 @@ proc chronosScenarios*(target: string): ChronosRun =
       discard waitFor c.pumpNotifications(100))
     result.notifyBroken = not c.isOpen
     c.close()
+
+  # C7. A drain. The stand-in is set once the batch has armed its own wait,
+  # so that the first call it refuses is the drain's, made when the
+  # deadline has passed (`failing` sets it as the operation starts).
+  block:
+    let p = newPgPool("dispatcher-chronos-drain", target.named(drainApp),
+                      session, maxSize = 1)
+    waitFor p.start()
+    let c = waitFor p.acquire()
+    result.drainCounted = observer.backends(drainApp) == 1
+    let running = c.sleeping()
+    result.drain = failing("addReader2", proc () =
+      discard waitFor running)
+    result.drainRecord = c.lastDrain
+    result.drainClosed = not c.isOpen and not c.draining
+    p.release(c)
+    result.drainPool = p.stats
+    result.drainGone = observer.noneLeft(drainApp)
+    try:
+      let again = waitFor p.acquire()
+      result.drainServedAfter = again.serves
+      p.release(again)
+    except CatchableError:
+      discard # reported as not served
+    p.close()
   observer.close()
