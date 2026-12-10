@@ -58,6 +58,13 @@
 ##    closed it) is never handed out: on demand, `acquire` opens another in
 ##    its place, which the pool counts as its only one; in a warm pool, the
 ##    refill replaces it and the caller gets the replacement.
+## 15. A CONNECTION BROKEN WHILE LIBPQ STILL HOLDS IT IDLE (the event loop
+##    refused to watch its socket during a wait for notifications, which
+##    fails with `PgConnectionError`) is closed on release, not kept: the
+##    pool counts nothing open or idle, and the next caller gets another
+##    server connection. Vacuity guard: libpq still reports the connection
+##    idle, so only the library's own record that it failed keeps it out of
+##    the pool.
 ##
 ## Vacuity guards: 1 checks that the withheld pool opened nothing, 2 that
 ## the first `start` was refused; 3 and 7 assert each count before the
@@ -77,12 +84,17 @@
 ## stand-in server (tests/helpers/standin_server.nim), which accepts the
 ## connection and never answers, since a real server cannot be made to hold
 ## a handshake for as long as a test needs, and counts the connections it
-## accepts. Everything else is a real server.
+## accepts. In 15 the stand-in for the event loop's dispatcher
+## (`FASTSTREAMS_PG_TEST_DISPATCHER=addRead`, src/faststreams_pg/private/
+## test_switches.nim), set for one wait only, as
+## tests/unit/t_dispatcher_failures.nim sets it: the descriptor exhaustion
+## that makes a loop refuse to watch a socket cannot be brought about on
+## cue. Everything else is a real server.
 
-import std/[asyncdispatch, exitprocs, monotimes, sequtils, strutils, times,
-            unittest]
+import std/[asyncdispatch, exitprocs, monotimes, os, sequtils, strutils,
+            times, unittest]
 import faststreams_pg/asyncdispatch
-import faststreams_pg/private/libpq
+import faststreams_pg/private/[libpq, test_switches]
 import ../harness, ../harness/ports, ../helpers/standin_server
 
 proc pump(cond: proc (): bool; seconds = 10.0): bool =
@@ -423,6 +435,28 @@ try:
       check b.isOpen
       check b.backendPid != pidA
       check (p.stats.open, p.stats.idle) == (1, 0)
+      p.release(b)
+      p.close()
+
+    test "15. a connection the loop could not watch is closed on release":
+      let p = newPgPool("unwatched", target, session, maxSize = 1)
+      waitFor p.start()
+      let a = waitFor p.acquire()
+      let pidA = a.backendPid
+      putEnv(dispatcherSwitch, "addRead") # the loop refuses to watch it
+      try:
+        expect PgConnectionError:
+          discard waitFor a.pumpNotifications(100)
+      finally:
+        delEnv(dispatcherSwitch)
+      check not a.isOpen
+      check a.transactionStatus == PQTRANS_IDLE # vacuity: idle to libpq
+      check (p.stats.open, p.stats.idle) == (1, 0)
+      p.release(a)
+      check (p.stats.open, p.stats.idle) == (0, 0)
+      let b = waitFor p.acquire()
+      check b.isOpen
+      check b.backendPid != pidA
       p.release(b)
       p.close()
 finally:
