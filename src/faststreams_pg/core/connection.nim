@@ -435,6 +435,23 @@ when defined(faststreamsPgTestSwitches):
       if other != c and not other.conn.isNil and not other.broken:
         return other
 
+when defined(faststreamsPgTestSwitches):
+  var handshakeWaits {.threadvar.}: seq[(string, cint)]
+    ## Test builds only: each wait a handshake on the loop on this thread
+    ## named to its adapter, as the port of the host libpq was trying
+    ## (`PQport`) and the socket's number, oldest first (`advance`).
+
+  proc recordedHandshakeWaits*(): seq[(string, cint)] =
+    ## Test builds only: the waits recorded since the last
+    ## `forgetHandshakeWaits`, for a test to show that libpq replaced a
+    ## connection's socket while it opened, and whether the new socket got
+    ## the old one's number.
+    handshakeWaits
+
+  proc forgetHandshakeWaits*() =
+    ## Test builds only: clears the record of `recordedHandshakeWaits`.
+    handshakeWaits.setLen(0)
+
 proc newConnection*(conninfo: string; profile: PoolProfile;
                     binding: ConnBinding): PgConnection =
   ## A connection to `conninfo`, not yet opened, whose socket the adapter
@@ -773,6 +790,8 @@ proc advance(o: OnLoopOpen): Need =
       let fd = PQsocket(o.c.conn)
       if fd < 0: raise o.fail("no socket")
       let wait = if o.status == PGRES_POLLING_READING: waitRead else: waitWrite
+      when defined(faststreamsPgTestSwitches):
+        handshakeWaits.add ($PQport(o.c.conn), fd)
       return o.c.named(Need(wait: wait, fd: fd, deadline: some(o.deadline)))
     of PGRES_POLLING_ACTIVE:
       discard

@@ -93,6 +93,7 @@ proc PQstatus*(conn: PGconn): ConnStatusType {.importc, cdecl.}
 proc PQerrorMessage*(conn: PGconn): cstring {.importc, cdecl.}
 proc PQfinish*(conn: PGconn) {.importc, cdecl.}
 proc PQsocket*(conn: PGconn): cint {.importc, cdecl.}
+proc PQport*(conn: PGconn): cstring {.importc, cdecl.}
 proc PQbackendPID*(conn: PGconn): cint {.importc, cdecl.}
 proc PQtransactionStatus*(conn: PGconn): PGTransactionStatusType {.importc, cdecl.}
 

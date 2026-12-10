@@ -25,6 +25,15 @@
 ##   each such connection for writing: the client reads the end of the
 ##   stream, as from a server that dropped the connection, while its own
 ##   writes still find no room. Nothing after the handshake is simulated.
+## - `startingUp`: reads each connection's startup message and, `holdMs`
+##   after accepting it, answers it as a PostgreSQL server that is still
+##   starting answers every client, with an ErrorResponse of SQLSTATE 57P03
+##   (`cannot_connect_now`,
+##   https://www.postgresql.org/docs/17/errcodes-appendix.html), and closes
+##   it. libpq takes that answer as a reason to try the next host of a
+##   target that lists several (fe-connect.c, `PQconnectPoll`, in the
+##   CONNECTION_AWAITING_RESPONSE state), on a new socket, which is what a
+##   test of that needs.
 ##
 ## Clients must connect without TLS and GSS encryption (`sslmode=disable
 ## gssencmode=disable`), so that each attempt is one TCP connection that
@@ -43,6 +52,7 @@ type
     silent
     refusing
     stalling
+    startingUp
 
   Shared = object
     accepts: Atomic[int]
@@ -99,9 +109,25 @@ proc trustHandshake(fd: SocketHandle) =
               message('Z', "I")
   discard posix.send(fd, unsafeAddr reply[0], reply.len, 0)
 
+proc startingUpAnswer(fd: SocketHandle) =
+  ## Reads the client's startup message and refuses it as a server that is
+  ## still starting (module header, `startingUp`).
+  let lenBytes = readExactly(fd, 4)
+  if lenBytes.len < 4: return
+  var n = 0
+  for ch in lenBytes: n = (n shl 8) or ord(ch)
+  discard readExactly(fd, n - 4)
+  # ErrorResponse fields: S severity, V severity (not localized), C code,
+  # M message, then a terminating zero byte
+  # (https://www.postgresql.org/docs/17/protocol-error-fields.html).
+  let reply = message('E', "SFATAL\x00VFATAL\x00C57P03\x00" &
+                           "Mthe database system is starting up\x00\x00")
+  discard posix.send(fd, unsafeAddr reply[0], reply.len, 0)
+
 proc serve(a: ServeArgs) {.thread.} =
   var held: seq[(SocketHandle, MonoTime)] # open connections, and when to close each
   var stalled: seq[SocketHandle] # `stalling`: connections never read again
+  var starting: seq[(SocketHandle, MonoTime)] # `startingUp`: each, and when to answer it
   var hungUp = false # `stalling`: they have been shut for writing
   var pfds: seq[TPollfd]
   var buffer: array[512, char]
@@ -124,6 +150,14 @@ proc serve(a: ServeArgs) {.thread.} =
         if posix.recv(c, addr buffer[0], buffer.len, 0) <= 0:
           discard a.shared.peerClosed.fetchAdd(1)
           closing.add c
+    var j = 0
+    while j < starting.len:
+      if starting[j][1] <= now:
+        startingUpAnswer(starting[j][0])
+        discard posix.close(cint(starting[j][0]))
+        starting.del(j)
+      else:
+        inc j
     var i = 0
     while i < held.len:
       if held[i][0] in closing or held[i][1] <= now:
@@ -147,7 +181,10 @@ proc serve(a: ServeArgs) {.thread.} =
     of stalling:
       trustHandshake(c)
       stalled.add c
+    of startingUp:
+      starting.add (c, now + initDuration(milliseconds = a.holdMs))
   for (c, _) in held: discard posix.close(cint(c))
+  for (c, _) in starting: discard posix.close(cint(c))
   for c in stalled: discard posix.close(cint(c))
 
 proc startStandIn*(mode: StandInMode; holdMs = 3000;

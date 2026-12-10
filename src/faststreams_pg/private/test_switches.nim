@@ -104,7 +104,11 @@
 ##   `keep_late` leaves open a connection a helper thread delivers after
 ##   its caller stopped waiting; `no_unwind` drops a procedure where it
 ##   waits instead of unwinding it; and `lose_delivered` drops a connection
-##   a release handed to an `acquire` in the turn it was cancelled. Two more
+##   a release handed to an `acquire` in the turn it was cancelled; and
+##   `keep_replaced`, while a connection opens on the loop, keeps its socket
+##   registered across libpq's next call and forgets a socket libpq
+##   replaced without taking it off the dispatcher (chronos.nim, Sockets).
+##   Two more
 ##   inject faults into what it does when the dispatcher refuses to watch a
 ##   socket (chronos.nim, ERRORS): `drop_os_message` leaves the OS error's
 ##   message out of the `PgConnectionError` raised in its place, and

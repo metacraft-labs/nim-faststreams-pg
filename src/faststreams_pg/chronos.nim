@@ -204,6 +204,8 @@ type
     drained: Future[void].Raising([])
     pendingRelease: PgPool
     flight: Flight
+    when defined(faststreamsPgTestSwitches):
+      opening: bool ## test builds only: a handshake on the loop runs (`detach`)
 
   Flight = ref object of CancelListener
     ## A batch in flight, which its caller can abandon (module header,
@@ -322,7 +324,14 @@ proc detach(b: ChronosBinding) =
   ## Takes the socket off the dispatcher, without closing it.
   b.disarm()
   if b.registered:
-    discard unregister2(b.fd)
+    var unregister = true
+    when defined(faststreamsPgTestSwitches):
+      # The fault `keep_replaced` (private/test_switches.nim): while a
+      # connection opens, the adapter forgets the socket without taking it
+      # off the dispatcher, which keeps its registration.
+      unregister = not (b.opening and
+                        switchValue(chronosSwitch) == "keep_replaced")
+    if unregister: discard unregister2(b.fd)
     b.registered = false
 
 proc attach(b: ChronosBinding; fd: cint): string =
@@ -391,6 +400,8 @@ proc arm(b: ChronosBinding; wait: Wait; failure: var string): SocketWait =
 proc openOnLoop(c: PgConnection; b: ChronosBinding; conninfo: string;
                 timeoutMs: int) {.async: (raises: [PgError,
                     CancelledError]).} =
+  when defined(faststreamsPgTestSwitches):
+    b.opening = true
   var (opening, need) = c.startOnLoop(conninfo, timeoutMs)
   while need.wait != waitNone:
     let remaining = millisUntil(need.deadline.get)
@@ -419,10 +430,18 @@ proc openOnLoop(c: PgConnection; b: ChronosBinding; conninfo: string;
       raise e
     # libpq may replace the socket at its next call, possibly with one that
     # gets the same number (module header, Sockets).
-    b.detach()
+    var keep = false
+    when defined(faststreamsPgTestSwitches):
+      # The fault `keep_replaced`: the socket stays registered across the
+      # call, and `detach` forgets it without taking it off the dispatcher
+      # once libpq has replaced it.
+      keep = switchValue(chronosSwitch) == "keep_replaced"
+    if not keep: b.detach()
     if not ready:
       raise opening.timedOut()
     need = opening.resume()
+  when defined(faststreamsPgTestSwitches):
+    b.opening = false
   let failure = b.attach(need.fd)
   if failure.len > 0:
     c.closeConnection()
