@@ -375,7 +375,8 @@ proc process(r: BatchRun; res: libpq.PGresult) =
     PQclear(res)
   of PGRES_FATAL_ERROR, PGRES_BAD_RESPONSE, PGRES_NONFATAL_ERROR:
     r.outcome.ok = false
-    r.outcome.sqlState = $PQresultErrorField(res, PG_DIAG_SQLSTATE)
+    r.outcome.error = readServerFields(res)
+    r.outcome.sqlState = r.outcome.error.sqlState
     r.outcome.message = ($PQresultErrorMessage(res)).strip
     if r.firstError.len == 0: r.firstError = r.outcome.sqlState
     PQclear(res)

@@ -60,6 +60,11 @@ import faststreams_pg/core/surface
 from faststreams_pg/core/connection import lastDrain, DrainRecord
 
 type
+  PoolOptions* = object
+    ## What a pool is configured with beyond its target, profile and size,
+    ## for the tests of each option on every adapter (`newPoolWith`).
+    onNotice*: NoticeHandler
+
   ConformanceAdapter* = object
     ## An adapter as the suite drives it. Each procedure runs one operation
     ## to its end, then returns what it returned or raises what it raised.
@@ -76,6 +81,9 @@ type
     selfTest*: proc (target: string; profile: PoolProfile): string
     newPool*: proc (name, target: string; profile: PoolProfile;
                     maxSize: int): PgPool
+    newPoolWith*: proc (name, target: string; profile: PoolProfile;
+                        maxSize: int; options: PoolOptions): PgPool
+      ## `newPool` with the options of `PoolOptions`.
     start*: proc (p: PgPool)
     acquire*: proc (p: PgPool): PgConnection
     release*: proc (p: PgPool; c: PgConnection)

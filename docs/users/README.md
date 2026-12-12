@@ -78,6 +78,20 @@ once it is done:
   it is released. On an event loop, a connection closed by another task
   while a batch waits on it fails that batch at once, also with
   `PgConnectionError` (`08003`);
+- every field of a server's error (`ServerFields`: the severity, the
+  SQLSTATE, the message, the detail, the hint, the positions, the internal
+  query, the context, the schema, table, column, data type and constraint
+  names, and the server's source file, line and routine), on a statement's
+  outcome (`Outcome.error`) and on the `PgServerError` that `query`,
+  `forEachRow`, `exec` and `raiseFor` raise (`fields`). A field the server
+  did not send is empty. Tell refusals apart by them, for instance by
+  `constraintName`;
+- server notices (`RAISE NOTICE`, warnings and the rest), with the same
+  fields, delivered to a notice handler, the pool's (`newPgPool(...,
+onNotice = ...)`) or a connection's (`c.onNotice = ...`), and never written
+  to stderr. Without a handler they are counted (`noticesDropped`, and a
+  pool's `stats`) and dropped. A handler runs where notification handlers
+  do, never inside libpq;
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not

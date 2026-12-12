@@ -66,7 +66,13 @@
 ##   skips what the adapter cleans up after it (asyncdispatch.nim, ERRORS);
 ##   and `keep_traceback` keeps the async traceback std/asyncdispatch
 ##   appends to an error's message in the reason a pool's self-test records
-##   (core/selftest.nim, `reasonOf`).
+##   (core/selftest.nim, `reasonOf`);
+##   `drop_fields` reads only the severity, the SQLSTATE and the primary
+##   message of a server's error or notice, and leaves every other field
+##   empty (core/types.nim, `readServerFields`); and `notices_to_stderr`
+##   leaves libpq's default notice receiver in place, which writes every
+##   notice to stderr, instead of the connection's own
+##   (core/connection.nim, NOTICES).
 ## - `FASTSTREAMS_PG_TEST_DISPATCHER=<call>` stands in for a call of the
 ##   event loop's dispatcher that the system refuses, which no test can
 ##   bring about on cue without starving the whole process of descriptors:

@@ -157,6 +157,23 @@
 ## every adapter alike. A wait for notifications that the close wakes fails
 ## the same way.
 ##
+## NOTICES. A server notice (a NoticeResponse: NOTICE, WARNING and the
+## other severities below ERROR,
+## https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-ASYNC) is
+## never written to stderr, which libpq's default notice processor does
+## (https://www.postgresql.org/docs/17/libpq-notice-processing.html). Each
+## connection installs a notice receiver of its own (`PQsetNoticeReceiver`)
+## as soon as libpq has created it, which copies every field of the notice
+## (core/types.nim, SERVER ERROR FIELDS) into the connection's queue. libpq
+## calls the receiver in the middle of reading what the server sent, so the
+## receiver runs none of the caller's code: the queue is handed to the
+## connection's `onNotice` handler where notifications are
+## (`dispatchNotifications`), as the caller's code, which may raise or close
+## the connection as a notification handler may. A connection without a
+## handler counts each notice it drops (`noticesDropped`, in its pool's
+## counters). A pool gives its handler to every connection it opens
+## (core/pool.nim).
+##
 ## LISTEN/NOTIFY. `subscribe` adds a channel to the session's
 ## subscriptions. libpq collects notifications whenever it reads from the
 ## connection (`consume`), while a batch runs or while a notification wait
@@ -205,6 +222,8 @@ type
     deadlinesExpired*: int ## deadlines that passed, of batches and of `acquire`
     closedAfterCancel*: int ## connections closed because their drain did not
                               ## end with the connection kept
+    noticesDropped*: int ## server notices that reached a connection without a
+                           ## notice handler (module header, NOTICES)
 
   DrainRecord* = object
     ## What a connection's last drain did (core/cancel.nim). The library
@@ -256,6 +275,10 @@ type
     # A row callback or a notification handler runs now, or raised: what a
     # step raises is then that code's (core/batch.nim, `callerRaised`).
     inCallerCode: bool
+    # The notices received and not yet handed to `onNotice` (module header,
+    # NOTICES).
+    notices: seq[ServerFields]
+    onNotice: NoticeHandler
 
 method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -569,6 +592,20 @@ proc inCallerCode*(c: PgConnection): bool = c.inCallerCode
 
 proc `inCallerCode=`*(c: PgConnection; value: bool) = c.inCallerCode = value
 
+proc onNotice*(c: PgConnection): NoticeHandler = c.onNotice
+  ## The handler of the connection's notices; nil when they are counted and
+  ## dropped (module header, NOTICES).
+
+proc `onNotice=`*(c: PgConnection; handler: NoticeHandler) =
+  ## Sets the handler of the connection's notices; nil counts and drops
+  ## them (module header, NOTICES). A pool sets its own on every connection
+  ## it opens.
+  c.onNotice = handler
+
+proc noticesDropped*(c: PgConnection): int = c.counters.noticesDropped
+  ## The notices dropped for want of a handler, counted where the
+  ## connection counts (its pool's counters, or its own).
+
 proc heldSocket*(c: PgConnection): cint = c.socket
   ## The socket last named to the adapter; -1 for none.
 
@@ -629,6 +666,32 @@ proc preparedNames*(c: PgConnection): seq[string] =
 proc openedOffLoop*(c: PgConnection): bool = c.offLoop
   ## Whether the connection's handshake ran on a helper thread (module
   ## header, OPENING A CONNECTION).
+
+# Notices (module header, NOTICES)
+
+proc receiveNotice(arg: pointer; res: libpq.PGresult) {.cdecl, gcsafe,
+    raises: [].} =
+  ## libpq's notice receiver: queues the notice's fields on the connection
+  ## `arg` points at, to be handed to its handler later
+  ## (`dispatchNotifications`). It runs inside a libpq call, so it runs none
+  ## of the caller's code. libpq frees `res` after it returns.
+  let c = cast[PgConnection](arg)
+  {.cast(gcsafe).}:
+    c.notices.add readServerFields(res)
+
+proc receiveNotices(c: PgConnection) =
+  ## Installs the connection's notice receiver on its libpq connection,
+  ## which replaces libpq's default, which writes each notice to stderr
+  ## (module header, NOTICES). `c` outlives its libpq connection: the
+  ## receiver is called only from libpq calls on that connection, and
+  ## `closeConnection` finishes it.
+  var install = true
+  when defined(faststreamsPgTestSwitches):
+    # The fault `notices_to_stderr` (private/test_switches.nim): libpq's
+    # default receiver stays, which writes every notice to stderr.
+    install = switchValue(errorsSwitch) != "notices_to_stderr"
+  if install and not c.conn.isNil:
+    discard PQsetNoticeReceiver(c.conn, receiveNotice, cast[pointer](c))
 
 # On the loop or off it (module header, OPENING A CONNECTION)
 
@@ -806,6 +869,7 @@ proc startOnLoop*(c: PgConnection; conninfo: string;
   c.conn = PQconnectStart(conninfo.cstring)
   if c.conn.isNil:
     raise connectionError("libpq could not allocate a connection", "08001")
+  c.receiveNotices()
   when defined(faststreamsPgTestSwitches):
     let delay = testHandshakeDelayMs()
     if delay > 0: sleep(delay) # on the loop, where this mode does the handshake's work
@@ -1003,6 +1067,7 @@ proc adopt*(o: OffLoopOpen): cint =
   c.conn = PGconn(o.outcome.conn)
   c.offLoop = true
   o.outcome.conn = nil
+  c.receiveNotices()
   if PQsetnonblocking(c.conn, 1) != 0 or PQenterPipelineMode(c.conn) != 1:
     let msg = ($PQerrorMessage(c.conn)).strip
     c.closeConnection()
@@ -1012,15 +1077,33 @@ proc adopt*(o: OffLoopOpen): cint =
 
 # LISTEN/NOTIFY (module header)
 
+proc dispatchNotices(c: PgConnection) =
+  ## Hands the notices received so far to the connection's handler, oldest
+  ## first, or counts them dropped when it has none (module header,
+  ## NOTICES); as `dispatchNotifications` does, none after the caller's code
+  ## asked for the connection to be closed or its batch to be abandoned.
+  while c.notices.len > 0 and not c.closeAsked and not abandonAsked(c) and
+      not c.conn.isNil:
+    let notice = c.notices[0]
+    c.notices.delete(0)
+    if c.onNotice == nil:
+      inc c.counters.noticesDropped
+      continue
+    c.inCallerCode = true # left set when the handler raises
+    c.onNotice(notice)
+    c.inCallerCode = false
+
 proc dispatchNotifications*(c: PgConnection) =
-  ## Hands every notification libpq has collected to the handlers of its
-  ## channel; inside a batch's step, none after a handler asked for the
+  ## Hands the notices received so far to the connection's notice handler
+  ## (`dispatchNotices`), then every notification libpq has collected to the
+  ## handlers of its channel; inside a batch's step, none after a handler asked for the
   ## connection to be closed or for its batch to be abandoned
   ## (`abandonAsked`), and none once a handler closed it (module header,
   ## CLOSING A CONNECTION). The request to abandon is read through
   ## `abandonAsked(c)`, the procedure, not the field, as for row callbacks
   ## (core/batch.nim), so that the test fault that procedure reads covers
   ## both.
+  c.dispatchNotices()
   while not c.closeAsked and not abandonAsked(c) and not c.conn.isNil:
     let n = PQnotifies(c.conn)
     if n.isNil: break

@@ -82,7 +82,9 @@
 ## abandoned batch is read to its end now), `cancelsSent` (cancel requests
 ## sent), `deadlinesExpired` (deadlines that passed, of `acquire` and of
 ## batches on its connections) and `closedAfterCancel` (connections closed
-## because their drain did not end with the connection kept).
+## because their drain did not end with the connection kept), and
+## `noticesDropped` (server notices that reached a connection of the pool
+## while the pool had no notice handler, core/connection.nim, NOTICES).
 
 import std/[deques, monotimes, options, random, sysrand, times]
 import ../private/libpq
@@ -112,40 +114,43 @@ type
     ## `rng`; tests set it to know the waits in advance.
 
   PgPool* = ref object
-    rt: RotatingTarget ## the target and how its credential is re-resolved
-                       ## (core/rotating_target.nim); every new connection
-                       ## goes through it
+    rt: RotatingTarget       ## the target and how its credential is re-resolved
+                             ## (core/rotating_target.nim); every new connection
+                             ## goes through it
     binding: PoolBinding
-    name*: string      ## for messages; never a secret
+    name*: string            ## for messages; never a secret
     profile*: PoolProfile
     maxSize*: int
     acquireTimeoutMs*: int
     idle: seq[PgConnection]
-    open*: int         ## connections open right now, idle or lent out
+    open*: int               ## connections open right now, idle or lent out
     waiters: Deque[PoolWaiter]
     started*: bool
     refused*: string ## why the pool refuses to serve (a failed self-test, or why it is withheld); "" when it serves
-    withheld*: bool    ## set by `withhold`: the pool must never be opened (module header)
-    opened*: int       ## how many connections the pool has opened in all
-    warm*: bool        ## kept at its full size by a background refill (module header)
-    handshaking*: int  ## handshakes in progress
-    maxHandshaking*: int ## the most handshakes that were ever in progress together
-    refillFailures*: int ## replacements that failed in a row; a success resets it to 0
-    refilling: bool    ## a refill is running (never more than one per pool)
-    refillQueued: bool ## a refill is scheduled on the loop but has not started
-    closed: bool       ## set by `close`, cleared by the next `start`
-    jitter*: Jitter    ## where the random fraction of the step comes from; nil means `rng`
-    rng: Rand          ## this pool's own random generator (module header)
-    owner: Owner       ## the thread and process that created it (core/ownership.nim)
+    withheld*: bool ## set by `withhold`: the pool must never be opened (module header)
+    opened*: int             ## how many connections the pool has opened in all
+    warm*: bool              ## kept at its full size by a background refill (module header)
+    handshaking*: int        ## handshakes in progress
+    maxHandshaking*: int     ## the most handshakes that were ever in progress together
+    refillFailures*: int     ## replacements that failed in a row; a success resets it to 0
+    refilling: bool          ## a refill is running (never more than one per pool)
+    refillQueued: bool       ## a refill is scheduled on the loop but has not started
+    closed: bool             ## set by `close`, cleared by the next `start`
+    jitter*: Jitter ## where the random fraction of the step comes from; nil means `rng`
+    rng: Rand                ## this pool's own random generator (module header)
+    owner: Owner             ## the thread and process that created it (core/ownership.nim)
     # The cancel grace period of its connections (module header, DEADLINES)
     # and the counters it shares with them (module header, COUNTERS).
     cancelGraceMs*: int
     counters: CancelCounters
+    onNotice*: NoticeHandler ## given to every connection it opens
+                               ## (core/connection.nim, NOTICES); nil: counted
 
   PoolStats* = object
     ## A pool's counters at one moment (module header, COUNTERS).
     opened*, open*, idle*, handshaking*, maxHandshaking*, refillFailures*: int
     draining*, cancelsSent*, deadlinesExpired*, closedAfterCancel*: int
+    noticesDropped*: int
 
   AcquireKind* = enum
     acquireIdle ## `conn` is an idle connection for the caller
@@ -217,14 +222,16 @@ proc poolRand(): Rand =
 proc createPool*(name, target: string; profile: PoolProfile; maxSize: int;
                  acquireTimeoutMs: int; reresolve: Reresolver;
                  offLoopConnect, warm: bool; binding: PoolBinding;
-                 cancelGraceMs = DefaultCancelGraceMs): PgPool =
+                 cancelGraceMs = DefaultCancelGraceMs;
+                 onNotice: NoticeHandler = nil): PgPool =
   ## A pool for an adapter, which keeps its own state in `binding`. The
   ## adapter's `newPgPool` documents the parameters.
   PgPool(name: name, rt: newRotatingTarget(target, reresolve, offLoopConnect),
          binding: binding, profile: profile, maxSize: maxSize,
          acquireTimeoutMs: acquireTimeoutMs, waiters: initDeque[PoolWaiter](),
          warm: warm, rng: poolRand(), owner: currentOwner(),
-         cancelGraceMs: cancelGraceMs, counters: CancelCounters())
+         cancelGraceMs: cancelGraceMs, counters: CancelCounters(),
+         onNotice: onNotice)
 
 proc binding*(p: PgPool): PoolBinding = p.binding
   ## The adapter's state for the pool.
@@ -264,7 +271,8 @@ proc stats*(p: PgPool): PoolStats =
             refillFailures: p.refillFailures,
             draining: p.counters.draining, cancelsSent: p.counters.cancelsSent,
             deadlinesExpired: p.counters.deadlinesExpired,
-            closedAfterCancel: p.counters.closedAfterCancel)
+            closedAfterCancel: p.counters.closedAfterCancel,
+            noticesDropped: p.counters.noticesDropped)
 
 proc withhold*(p: PgPool; reason: string) =
   ## Marks the pool as withheld (module header): it will not start, and every
@@ -448,6 +456,7 @@ proc handshakeProcedure*(p: PgPool; ctx: StepContext;
       let c = ctx.connected()
       c.cancelGraceMs = p.cancelGraceMs
       c.counters = p.counters
+      c.onNotice = p.onNotice
       inc p.opened
     finally:
       dec p.handshaking

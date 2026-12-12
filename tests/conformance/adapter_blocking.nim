@@ -42,6 +42,11 @@ proc newPool(name, target: string; profile: PoolProfile;
              maxSize: int): PgPool =
   newPgPool(name, target, profile, maxSize = maxSize)
 
+proc newPoolWith(name, target: string; profile: PoolProfile; maxSize: int;
+                 options: PoolOptions): PgPool =
+  newPgPool(name, target, profile, maxSize = maxSize,
+            onNotice = options.onNotice)
+
 proc startPool(p: PgPool) =
   p.start()
 
@@ -60,6 +65,7 @@ proc blockingAdapter*(): ConformanceAdapter =
                      query: owned, forEachRow: borrowed, exec: execute,
                      listen: subscribe, waitNotifications: waitNotifications,
                      selfTest: profileSelfTest, newPool: newPool,
+                     newPoolWith: newPoolWith,
                      start: startPool, acquire: acquireFrom,
                      release: releaseTo,
                      runBatchWithin: batchWithin)

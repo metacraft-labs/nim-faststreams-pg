@@ -1095,7 +1095,8 @@ proc selfTest*(target: string; profile: PoolProfile;
 proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
                 acquireTimeoutMs = 5_000; reresolve: Reresolver = nil;
                 offLoopConnect = false; warm = false;
-                cancelGraceMs = DefaultCancelGraceMs): PgPool =
+                cancelGraceMs = DefaultCancelGraceMs;
+                onNotice: NoticeHandler = nil): PgPool =
   ## `reresolve` lets the pool follow a rotated credential when the server
   ## refuses a new connection's authentication (core/rotating_target.nim);
   ## leave it nil when the credential never changes. With `offLoopConnect`,
@@ -1106,9 +1107,13 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## (core/pool.nim, ON DEMAND OR WARM). `cancelGraceMs` bounds the cancel
   ## and the drain of a batch whose deadline passes, after which its
   ## connection is closed (module header, DEADLINES).
+  ## `onNotice` receives every notice the server sends on the pool's
+  ## connections, with all its fields; without it they are counted
+  ## (`stats`, `noticesDropped`) and dropped, never written to stderr
+  ## (core/connection.nim, NOTICES).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
              offLoopConnect, warm, AsyncPool(adapter: adapterName),
-             cancelGraceMs)
+             cancelGraceMs, onNotice)
 
 proc `sleeper=`*(p: PgPool; sleeper: Sleeper) =
   ## Replaces the clock the pool's refill waits on (tests).

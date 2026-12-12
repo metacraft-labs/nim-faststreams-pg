@@ -13,11 +13,13 @@
 import ./[types, connection, cancel, rotating_target, pool, verified_tls]
 
 export types except borrowedRow, connectionError, serverError,
-  pipelineAborted, poolRefused, deadlineExceeded, usageError, cancelledError
+  pipelineAborted, poolRefused, deadlineExceeded, usageError, cancelledError,
+  readServerFields
 export connection.PgConnection, connection.close, connection.isOpen,
   connection.backendPid, connection.transactionStatus,
   connection.preparedNames, connection.channels, connection.openedOffLoop,
-  connection.withConnectTimeout, connection.DefaultCancelGraceMs
+  connection.withConnectTimeout, connection.DefaultCancelGraceMs,
+  connection.onNotice, connection.`onNotice=`, connection.noticesDropped
 export rotating_target.Reresolver, rotating_target.RotatingTarget,
   rotating_target.newRotatingTarget, rotating_target.isAuthFailure
 export pool.PgPool, pool.Jitter, pool.RefillFirstDelayMs,

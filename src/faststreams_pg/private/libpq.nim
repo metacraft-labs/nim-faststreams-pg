@@ -121,6 +121,14 @@ proc PQgetResult*(conn: PGconn): PGresult {.importc, cdecl.}
 proc PQsetSingleRowMode*(conn: PGconn): cint {.importc, cdecl.}
 proc PQnotifies*(conn: PGconn): ptr PGnotify {.importc, cdecl.}
 
+# Notices: libpq hands each NoticeResponse, as a result holding its fields,
+# to the connection's notice receiver, whose default writes it to stderr
+# (https://www.postgresql.org/docs/17/libpq-notice-processing.html).
+type PQnoticeReceiver* = proc (arg: pointer; res: PGresult) {.cdecl, gcsafe,
+    raises: [].}
+proc PQsetNoticeReceiver*(conn: PGconn; receiver: PQnoticeReceiver;
+                          arg: pointer): PQnoticeReceiver {.importc, cdecl.}
+
 # Cancelling a command in progress over a cancel connection of its own, new
 # in libpq 17 (https://www.postgresql.org/docs/17/libpq-cancel.html):
 # `PQcancelStart` and `PQcancelPoll` without blocking, `PQcancelBlocking`

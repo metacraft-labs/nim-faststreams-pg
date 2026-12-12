@@ -45,6 +45,23 @@
 ## and the SQLSTATE it carries, is decided in one place. What the caller's own
 ## code raises (a row callback, a notification handler, a re-resolver)
 ## reaches the caller unchanged, and is the caller's.
+##
+## SERVER ERROR FIELDS. A statement the server rejects, and a notice it
+## sends, carry every field of PostgreSQL's ErrorResponse or
+## NoticeResponse (`ServerFields`,
+## https://www.postgresql.org/docs/17/protocol-error-fields.html), read with
+## `PQresultErrorField`
+## (https://www.postgresql.org/docs/17/libpq-exec.html#LIBPQ-PQRESULTERRORFIELD):
+## the severity, localized and not, the SQLSTATE, the primary message, the
+## detail, the hint, the position in the statement, the position in and text
+## of an internal query, the context, the names of the schema, table,
+## column, data type and constraint the error concerns, and the source file,
+## line and routine of the server that raised it. A field the server did not
+## send is empty. The library neither rewords nor drops them: an
+## application reads them to tell its refusals apart (a constraint's name,
+## the detail of a unique violation), which is its business, not the
+## library's. A statement's outcome carries them (`Outcome.error`), and so
+## does the `PgServerError` that `raiseFor` raises for it (`fields`).
 
 import std/[monotimes, options, strutils, times]
 # faststreams is imported selectively, for its synchronous output stream
@@ -123,12 +140,39 @@ type
     ## `PgConnectionError`, and empty for every other kind.
     sqlState*: string
 
+  ServerFields* = object
+    ## Every field of a server's ErrorResponse or NoticeResponse (module
+    ## header, SERVER ERROR FIELDS), as the server sent it; "" for a field it
+    ## did not send. `position` and `internalPosition` count characters from
+    ## 1, and `sourceLine` is a line number, each in decimal as the server
+    ## sends it.
+    severity*: string ## ERROR, FATAL, PANIC, WARNING, NOTICE, DEBUG, INFO or LOG, maybe localized
+    severityNonLocalized*: string ## the same, never localized
+    sqlState*: string
+    message*: string ## the primary message
+    detail*, hint*: string
+    position*: string ## where in the statement's text the error is
+    internalPosition*: string ## where in `internalQuery` it is
+    internalQuery*: string ## the text of a command the server generated, such as a PL/pgSQL query
+    context*: string ## the call stack, one line per level, innermost first
+    schemaName*, tableName*, columnName*, dataTypeName*, constraintName*: string
+    sourceFile*, sourceLine*, sourceRoutine*: string ## where in the server's source it was raised
+
+  NoticeHandler* = proc (notice: ServerFields) {.closure, gcsafe.}
+    ## Receives a notice the server sent (a NoticeResponse: NOTICE, WARNING
+    ## and the other severities below ERROR), with all its fields
+    ## (core/connection.nim, NOTICES).
+
   PgServerError* = object of PgError
     ## The server rejected a statement. The one-statement procedures
     ## (`query`, `forEachRow`, `exec`) raise it, and `raiseFor` raises it for
     ## a statement's outcome; in a batch, a statement the server rejects has
     ## the error as its outcome instead, and the batch does not raise.
-    ## `sqlState` and the message are the server's.
+    ## `sqlState` and the message are the server's, and `fields` holds every
+    ## field the server sent (module header, SERVER ERROR FIELDS). An error
+    ## the library raises itself from a server's answer (a pool's self-test)
+    ## may carry only `sqlState` there.
+    fields*: ServerFields
 
   PgPipelineAborted* = object of PgError
     ## A statement the server did not run because one before it in the same
@@ -217,14 +261,19 @@ type
     ## The result of one statement in a batch. With `ok`, the statement ran,
     ## and `result` holds its rows and row count. Otherwise `sqlState` and
     ## `message` are the server's error for it, whether it failed when it ran
-    ## or in the Parse that prepared it in this batch; or, with `aborted`,
-    ## the server did not run it because a statement before it in the batch
-    ## failed, and `sqlState` is that statement's.
+    ## or in the Parse that prepared it in this batch, and `error` holds
+    ## every field of that error (module header, SERVER ERROR FIELDS);
+    ## `message` is libpq's whole report of it, which begins with the
+    ## severity and the primary message. Or, with `aborted`, the server did
+    ## not run it because a statement before it in the batch failed:
+    ## `sqlState` is that statement's, and `error` is empty, since the
+    ## server sent no error for this one.
     ok*: bool
     aborted*: bool
     result*: PgResult
     sqlState*: string
     message*: string
+    error*: ServerFields
 
 when defined(pgPoisonBorrowed):
   var borrowedReleaseHook* {.threadvar.}: proc (values: seq[(pointer,
@@ -306,9 +355,49 @@ proc connectionError*(msg, sqlState: string): ref PgConnectionError =
       result.sqlState = ""
 
 proc serverError*(msg, sqlState: string): ref PgServerError =
-  ## A `PgServerError`, with the server's message and SQLSTATE.
+  ## A `PgServerError`, with the server's message and SQLSTATE, and no other
+  ## field: what the library raises itself from a server's answer.
   result = newException(PgServerError, msg)
   result.sqlState = sqlState
+  result.fields.sqlState = sqlState
+
+proc serverError*(msg: string; fields: ServerFields): ref PgServerError =
+  ## A `PgServerError` with every field of the server's error (module
+  ## header, SERVER ERROR FIELDS) and libpq's report of it as its message.
+  result = newException(PgServerError, msg)
+  result.sqlState = fields.sqlState
+  result.fields = fields
+
+proc readServerFields*(res: libpq.PGresult): ServerFields =
+  ## Every field of the error or notice `res` holds
+  ## (`PQresultErrorField`, module header, SERVER ERROR FIELDS); "" for a
+  ## field the server did not send.
+  template field(code: char): string =
+    $PQresultErrorField(res, cint(code))
+  result = ServerFields(
+    severity: field('S'), severityNonLocalized: field('V'),
+    sqlState: field('C'), message: field('M'))
+  var all = true
+  when defined(faststreamsPgTestSwitches):
+    # The fault `drop_fields` (private/test_switches.nim): only the SQLSTATE,
+    # the severity and the primary message are kept, as the library did
+    # before it carried every field.
+    all = switchValue(errorsSwitch) != "drop_fields"
+  if not all: return
+  result.detail = field('D')
+  result.hint = field('H')
+  result.position = field('P')
+  result.internalPosition = field('p')
+  result.internalQuery = field('q')
+  result.context = field('W')
+  result.schemaName = field('s')
+  result.tableName = field('t')
+  result.columnName = field('c')
+  result.dataTypeName = field('d')
+  result.constraintName = field('n')
+  result.sourceFile = field('F')
+  result.sourceLine = field('L')
+  result.sourceRoutine = field('R')
 
 proc pipelineAborted*(msg, sqlState: string): ref PgPipelineAborted =
   ## A `PgPipelineAborted`, with the SQLSTATE of the statement whose failure
@@ -343,7 +432,8 @@ proc usageError*(msg: string): ref PgUsageError =
 proc raiseFor*(o: Outcome) =
   ## Raises the statement's error when its outcome is not `ok`:
   ## `PgPipelineAborted` when the server did not run it, `PgServerError`
-  ## otherwise, each with the outcome's SQLSTATE and message.
+  ## otherwise, each with the outcome's SQLSTATE and message, and the
+  ## `PgServerError` with every field of the server's error (`fields`).
   if o.ok: return
   if o.aborted: raise pipelineAborted(o.message, o.sqlState)
   when defined(faststreamsPgTestSwitches):
@@ -352,7 +442,9 @@ proc raiseFor*(o: Outcome) =
     # SQLSTATE, as though one kind served for both.
     if switchValue(errorsSwitch) == "server_as_connection":
       raise connectionError(o.message, o.sqlState)
-  raise serverError(o.message, o.sqlState)
+  var fields = o.error
+  if fields.sqlState.len == 0: fields.sqlState = o.sqlState
+  raise serverError(o.message, fields)
 
 # Rows read through a callback
 
