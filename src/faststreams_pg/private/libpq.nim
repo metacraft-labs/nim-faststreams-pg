@@ -129,6 +129,13 @@ type PQnoticeReceiver* = proc (arg: pointer; res: PGresult) {.cdecl, gcsafe,
 proc PQsetNoticeReceiver*(conn: PGconn; receiver: PQnoticeReceiver;
                           arg: pointer): PQnoticeReceiver {.importc, cdecl.}
 
+# Leaving and re-entering pipeline mode, and a query by the simple query
+# protocol outside it, which may hold several statements
+# (https://www.postgresql.org/docs/17/libpq-pipeline-mode.html,
+# https://www.postgresql.org/docs/17/libpq-async.html#LIBPQ-PQSENDQUERY)
+proc PQexitPipelineMode*(conn: PGconn): cint {.importc, cdecl.}
+proc PQsendQuery*(conn: PGconn; command: cstring): cint {.importc, cdecl.}
+
 # Cancelling a command in progress over a cancel connection of its own, new
 # in libpq 17 (https://www.postgresql.org/docs/17/libpq-cancel.html):
 # `PQcancelStart` and `PQcancelPoll` without blocking, `PQcancelBlocking`

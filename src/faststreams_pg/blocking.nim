@@ -417,8 +417,8 @@ proc driveDrain(d: Drain) =
 
 proc finishRelease(p: PgPool; c: PgConnection)
 
-proc runBatch*(c: PgConnection; items: seq[BatchItem];
-               deadline = noDeadline()): seq[Outcome] =
+proc runWork(c: PgConnection; items: seq[BatchItem]; script: Option[string];
+             deadline = noDeadline()): seq[Outcome] =
   ## Writes the batch's statements and a single Sync at once, then reads
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
@@ -447,7 +447,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
   if deadline.at.isSome and millisUntil(deadline.at.get) <= 0:
     raise c.deadlinePassed("before the batch was sent")
   let b = blockingBinding(c)
-  let run = c.beginBatch(items, deadline.at)
+  let run = c.beginBatch(items, deadline.at, script)
   b.inFlight = true
   try:
     var readable = false
@@ -499,6 +499,19 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
       # command in progress rather than reuse it.
       b.pendingRelease = nil
       pool.finishRelease(c)
+
+proc runBatch*(c: PgConnection; items: seq[BatchItem];
+               deadline = noDeadline()): seq[Outcome] =
+  ## Runs the batch `items` (`runWork`, which says how).
+  c.runWork(items, none(string), deadline)
+
+proc runScript*(c: PgConnection; sql: string; deadline = noDeadline()) =
+  ## Runs `sql`, a text of statements without parameters, by the simple
+  ## query protocol (core/batch.nim, SCRIPTS), which runs them in order and
+  ## stops at the first that fails; raises `PgServerError` for it, with
+  ## every field. A deadline works as for a batch. Raises `PgUsageError`,
+  ## before anything is sent, on a connection whose pool has a catalog.
+  c.runWork(@[], some(sql), deadline)[0].raiseFor()
 
 proc query*(c: PgConnection; stmt: Statement;
             args: openArray[PgParam] = []; deadline = noDeadline()): PgResult =
@@ -628,7 +641,8 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
                 acquireTimeoutMs = 5_000; reresolve: Reresolver = nil;
                 offLoopConnect = false; warm = false;
                 cancelGraceMs = DefaultCancelGraceMs;
-                onNotice: NoticeHandler = nil): PgPool =
+                onNotice: NoticeHandler = nil;
+                catalog: openArray[Statement] = []): PgPool =
   ## `reresolve` lets the pool follow a rotated credential when the server
   ## refuses a new connection's authentication (core/rotating_target.nim);
   ## leave it nil when the credential never changes. With `offLoopConnect`,
@@ -643,9 +657,13 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## connections, with all its fields; without it they are counted
   ## (`stats`, `noticesDropped`) and dropped, never written to stderr
   ## (core/connection.nim, NOTICES).
+  ## `catalog`, when given, holds every statement the pool's connections
+  ## may run; any other is refused before anything is sent, and the
+  ## parameter type names of its statements are resolved when the pool
+  ## starts (core/pool.nim, CATALOGS AND TYPE NAMES).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
              offLoopConnect, warm, BlockingPool(adapter: adapterName),
-             cancelGraceMs, onNotice)
+             cancelGraceMs, onNotice, catalog)
 
 proc handshake(p: PgPool; timeoutMs = 10_000): PgConnection =
   ## Opens one new connection for the pool, counted (core/pool.nim), waiting
@@ -702,7 +720,9 @@ proc start*(p: PgPool) =
   ## and it keeps refusing.
   p.checkUse(adapterName)
   if p.withheld: return
-  p.finishStart(selfTest(p.rotation, p.profile))
+  let ctx = SelfTestContext()
+  drive(p.startProcedure(ctx), ctx)
+  p.finishStart(ctx)
   p.refill()
 
 proc acquire*(p: PgPool; deadline = noDeadline()): PgConnection =

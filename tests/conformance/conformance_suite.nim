@@ -64,6 +64,7 @@ type
     ## What a pool is configured with beyond its target, profile and size,
     ## for the tests of each option on every adapter (`newPoolWith`).
     onNotice*: NoticeHandler
+    catalog*: seq[Statement]
 
   ConformanceAdapter* = object
     ## An adapter as the suite drives it. Each procedure runs one operation
@@ -76,6 +77,7 @@ type
     forEachRow*: proc (c: PgConnection; stmt: Statement; params: seq[PgParam];
                        onRow: proc (row: PgRowBorrowed) {.closure.}): int64
     exec*: proc (c: PgConnection; sql: string): int64
+    runScript*: proc (c: PgConnection; sql: string)
     listen*: proc (c: PgConnection; channel: string; onNotify: NotifyHandler)
     waitNotifications*: proc (c: PgConnection; timeoutMs: int): bool
     selfTest*: proc (target: string; profile: PoolProfile): string

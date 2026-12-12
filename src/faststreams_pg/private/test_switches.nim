@@ -122,6 +122,15 @@
 ##   message out of the `PgConnectionError` raised in its place, and
 ##   `arm_as_ready` counts a refused wait as the socket being ready, so
 ##   that the operation steps and waits again instead of failing.
+## - `FASTSTREAMS_PG_TEST_STATEMENTS` injects faults into what a batch
+##   checks of its statements and into scripts (core/batch.nim,
+##   core/prepare_script.nim): `catalog_unchecked` sends a statement outside
+##   its pool's catalog; `external_anywhere` runs an external statement on a
+##   connection of any profile; `body_normalized` folds the white space of
+##   a `PREPARE` script's bodies; `accept_other` skips a statement other
+##   than `PREPARE` in such a script instead of refusing the script; and
+##   `script_in_pipeline` sends a script without leaving pipeline mode,
+##   which libpq then refuses as several commands in one statement.
 ## - `-d:faststreamsPgTestSelection=<fault>` is a compile-time switch, read
 ##   when the library is built (core/types.nim), since the rules its faults
 ##   break are decided then; tests/matrix/t_adapter_matrix.nim builds the
@@ -233,6 +242,7 @@ const
   dispatcherSwitch* = "FASTSTREAMS_PG_TEST_DISPATCHER"
   cancelSwitch* = "FASTSTREAMS_PG_TEST_CANCEL"
   cancelDelaySwitch* = "FASTSTREAMS_PG_TEST_CANCEL_MS"
+  statementsSwitch* = "FASTSTREAMS_PG_TEST_STATEMENTS"
 
 when defined(faststreamsPgTestSwitches):
   import std/[os, posix]

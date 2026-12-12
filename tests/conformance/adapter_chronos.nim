@@ -28,6 +28,9 @@ proc borrowed(c: PgConnection; stmt: Statement; params: seq[PgParam];
 proc execute(c: PgConnection; sql: string): int64 =
   waitFor c.exec(sql)
 
+proc script(c: PgConnection; sql: string) =
+  waitFor c.runScript(sql)
+
 proc subscribe(c: PgConnection; channel: string; onNotify: NotifyHandler) =
   waitFor c.listen(channel, onNotify)
 
@@ -44,7 +47,7 @@ proc newPool(name, target: string; profile: PoolProfile;
 proc newPoolWith(name, target: string; profile: PoolProfile; maxSize: int;
                  options: PoolOptions): PgPool =
   newPgPool(name, target, profile, maxSize = maxSize,
-            onNotice = options.onNotice)
+            onNotice = options.onNotice, catalog = options.catalog)
 
 proc startPool(p: PgPool) =
   waitFor p.start()
@@ -79,6 +82,7 @@ proc batchFutureCancelled(c: PgConnection; items: seq[BatchItem];
 proc chronosAdapter*(): ConformanceAdapter =
   ConformanceAdapter(name: "chronos", connect: connect, runBatch: batch,
                      query: owned, forEachRow: borrowed, exec: execute,
+                     runScript: script,
                      listen: subscribe, waitNotifications: waitNotifications,
                      selfTest: profileSelfTest, newPool: newPool,
                      newPoolWith: newPoolWith,

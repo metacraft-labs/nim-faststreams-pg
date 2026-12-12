@@ -92,6 +92,25 @@ onNotice = ...)`) or a connection's (`c.onNotice = ...`), and never written
   to stderr. Without a handler they are counted (`noticesDropped`, and a
   pool's `stats`) and dropped. A handler runs where notification handlers
   do, never inside libpq;
+- scripts (`runScript`): a text of several statements without parameters,
+  sent by the simple query protocol, as migrations and `PREPARE` files need.
+  The first statement that fails raises `PgServerError` with every field,
+  and the connection is back in pipeline mode afterwards;
+- files of `PREPARE name (types) AS statement;` (`parsePrepareScript`),
+  read into declarations whose body is the file's text byte for byte, with
+  the comment lines directly above each; a file holding anything else is
+  refused with `PgUsageError`. `toStatement` turns a declaration into a
+  statement of the library, which runs under every profile, PgBouncer's
+  transaction pools included, where an SQL `PREPARE` does not survive. A
+  `session` connection can also run the file as a script and then run its
+  statements by name (`external(name)`), which the transaction profiles
+  refuse before anything is sent;
+- parameter types given by name (`statement(sql, ["int8", "text"])`),
+  which a pool resolves for its database when it starts;
+- statement catalogs: a pool given `catalog` refuses, before anything is
+  sent, every statement outside it (`PgUsageError`), except those that only
+  control the transaction, and refuses scripts. Give each pool the
+  statements its login may issue;
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not

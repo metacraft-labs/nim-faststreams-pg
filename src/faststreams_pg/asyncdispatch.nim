@@ -769,9 +769,9 @@ proc waitForDrain(c: PgConnection; b: AsyncBinding;
 
 # Batches (core/batch.nim)
 
-proc runBatch*(c: PgConnection; items: seq[BatchItem];
-               deadline = noDeadline(); canceller: Canceller = nil): Future[
-                   seq[Outcome]] {.async.} =
+proc runWork(c: PgConnection; items: seq[BatchItem]; script: Option[string];
+             deadline = noDeadline(); canceller: Canceller = nil): Future[
+                 seq[Outcome]] {.async.} =
   ## Writes the batch's statements and a single Sync at once, then reads
   ## each statement's outcome in order. Statements after a failed one do not
   ## run, and their outcomes say `aborted`. A failing statement is reported
@@ -842,7 +842,7 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
       b.disarm()
     except DispatcherError as e:
       raise c.watchLost(e)
-  let run = c.beginBatch(items, deadline.at)
+  let run = c.beginBatch(items, deadline.at, script)
   let flight = Flight(conn: c, woken: newFuture[void]("pg.abandoned"))
   b.flight = flight
   if canceller != nil: canceller.listen(flight)
@@ -921,6 +921,23 @@ proc runBatch*(c: PgConnection; items: seq[BatchItem];
       let pool = b.pendingRelease
       b.pendingRelease = nil
       pool.finishRelease(c)
+
+proc runBatch*(c: PgConnection; items: seq[BatchItem];
+               deadline = noDeadline(); canceller: Canceller = nil): Future[
+                   seq[Outcome]] =
+  ## Runs the batch `items` (`runWork`, which says how).
+  c.runWork(items, none(string), deadline, canceller)
+
+proc runScript*(c: PgConnection; sql: string; deadline = noDeadline();
+                canceller: Canceller = nil): Future[void] {.async.} =
+  ## Runs `sql`, a text of statements without parameters, by the simple
+  ## query protocol (core/batch.nim, SCRIPTS), which runs them in order and
+  ## stops at the first that fails; raises `PgServerError` for it, with
+  ## every field. Deadlines and the `Canceller` work as for a batch. Raises
+  ## `PgUsageError`, before anything is sent, on a connection whose pool has
+  ## a catalog, and while another operation uses the connection.
+  let outcomes = await c.runWork(@[], some(sql), deadline, canceller)
+  outcomes[0].raiseFor()
 
 proc queryImpl(c: PgConnection; stmt: Statement; args: seq[PgParam];
                deadline: Deadline): Future[PgResult] {.async.} =
@@ -1096,7 +1113,8 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
                 acquireTimeoutMs = 5_000; reresolve: Reresolver = nil;
                 offLoopConnect = false; warm = false;
                 cancelGraceMs = DefaultCancelGraceMs;
-                onNotice: NoticeHandler = nil): PgPool =
+                onNotice: NoticeHandler = nil;
+                catalog: openArray[Statement] = []): PgPool =
   ## `reresolve` lets the pool follow a rotated credential when the server
   ## refuses a new connection's authentication (core/rotating_target.nim);
   ## leave it nil when the credential never changes. With `offLoopConnect`,
@@ -1111,9 +1129,13 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## connections, with all its fields; without it they are counted
   ## (`stats`, `noticesDropped`) and dropped, never written to stderr
   ## (core/connection.nim, NOTICES).
+  ## `catalog`, when given, holds every statement the pool's connections
+  ## may run; any other is refused before anything is sent, and the
+  ## parameter type names of its statements are resolved when the pool
+  ## starts (core/pool.nim, CATALOGS AND TYPE NAMES).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
              offLoopConnect, warm, AsyncPool(adapter: adapterName),
-             cancelGraceMs, onNotice)
+             cancelGraceMs, onNotice, catalog)
 
 proc `sleeper=`*(p: PgPool; sleeper: Sleeper) =
   ## Replaces the clock the pool's refill waits on (tests).
@@ -1156,7 +1178,9 @@ proc start*(p: PgPool) {.async.} =
   ## self-test, no connection, and it keeps refusing.
   p.checkUse(adapterName)
   if p.withheld: return
-  p.finishStart(await selfTest(p.rotation, p.profile))
+  let ctx = SelfTestContext()
+  await drive(p.startProcedure(ctx), ctx, p)
+  p.finishStart(ctx)
   p.refill()
 
 proc acquire*(p: PgPool; deadline = noDeadline()): Future[

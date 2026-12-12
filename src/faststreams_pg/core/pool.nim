@@ -55,6 +55,16 @@
 ##   CANCELLATION), ends at once without retrying, and leaves the pool's
 ##   counts as they were before the replacement it was opening.
 ##
+## CATALOGS AND TYPE NAMES. A pool may be given a catalog: the statements
+## its connections may run, every other refused before anything is sent
+## (core/batch.nim, WHAT A BATCH REFUSES BEFORE ANYTHING IS SENT). Every
+## connection the pool opens gets it once it is ready to be handed out;
+## the self-test's connections, which run only the library's statements,
+## do not. The parameter type names of the catalog's statements
+## (core/types.nim, `Statement`) are resolved to the target database's
+## OIDs by the self-test, whose failure to resolve one fails it, and every
+## connection the pool opens gets them.
+##
 ## A WITHHELD POOL (`withhold`) is one its owner must not open, for example
 ## because its credential has no share of the server's connection budget.
 ## `start` does nothing for it (no self-test, no connection), and every
@@ -86,9 +96,9 @@
 ## `noticesDropped` (server notices that reached a connection of the pool
 ## while the pool had no notice handler, core/connection.nim, NOTICES).
 
-import std/[deques, monotimes, options, random, sysrand, times]
+import std/[deques, monotimes, options, random, sets, sysrand, times]
 import ../private/libpq
-import ./[types, connection, ownership, procedures, rotating_target]
+import ./[types, connection, ownership, procedures, rotating_target, selftest]
 when defined(faststreamsPgTestSwitches):
   import ../private/test_switches
 
@@ -145,6 +155,9 @@ type
     counters: CancelCounters
     onNotice*: NoticeHandler ## given to every connection it opens
                                ## (core/connection.nim, NOTICES); nil: counted
+    catalog: Catalog ## nil: none (module header, CATALOGS AND TYPE NAMES)
+    typeNames: seq[string] ## the catalog's parameter type names, each once
+    typeOids: TypeOids ## what the last passing self-test resolved them to
 
   PoolStats* = object
     ## A pool's counters at one moment (module header, COUNTERS).
@@ -223,15 +236,23 @@ proc createPool*(name, target: string; profile: PoolProfile; maxSize: int;
                  acquireTimeoutMs: int; reresolve: Reresolver;
                  offLoopConnect, warm: bool; binding: PoolBinding;
                  cancelGraceMs = DefaultCancelGraceMs;
-                 onNotice: NoticeHandler = nil): PgPool =
+                 onNotice: NoticeHandler = nil;
+                 catalog: openArray[Statement] = []): PgPool =
   ## A pool for an adapter, which keeps its own state in `binding`. The
   ## adapter's `newPgPool` documents the parameters.
-  PgPool(name: name, rt: newRotatingTarget(target, reresolve, offLoopConnect),
+  result = PgPool(name: name, rt: newRotatingTarget(target, reresolve, offLoopConnect),
          binding: binding, profile: profile, maxSize: maxSize,
          acquireTimeoutMs: acquireTimeoutMs, waiters: initDeque[PoolWaiter](),
          warm: warm, rng: poolRand(), owner: currentOwner(),
          cancelGraceMs: cancelGraceMs, counters: CancelCounters(),
          onNotice: onNotice)
+  if catalog.len > 0:
+    result.catalog = Catalog()
+    for st in catalog:
+      result.catalog.keys.incl catalogKey(st)
+      if st.paramTypes.len == 0:
+        for n in st.paramTypeNames:
+          if n notin result.typeNames: result.typeNames.add n
 
 proc binding*(p: PgPool): PoolBinding = p.binding
   ## The adapter's state for the pool.
@@ -337,6 +358,19 @@ proc finishStart*(p: PgPool; reason: string) =
     raise poolRefused("pool " & p.name & " (" & $p.profile &
                       ") failed its self-test: " & reason)
   p.closed = false
+
+proc startProcedure*(p: PgPool; ctx: SelfTestContext): Procedure =
+  ## The self-test `start` runs (core/selftest.nim), which also resolves the
+  ## catalog's parameter type names (module header, CATALOGS AND TYPE
+  ## NAMES); `finishStart(p, ctx)` records its verdict.
+  ctx.typeNames = p.typeNames
+  selfTestProcedure(p.rt, p.profile, 4, ctx)
+
+proc finishStart*(p: PgPool; ctx: SelfTestContext) =
+  ## Records the verdict of `startProcedure`, and the OIDs it resolved
+  ## (`finishStart` above).
+  if ctx.reason.len == 0: p.typeOids = ctx.typeOids
+  p.finishStart(ctx.reason)
 
 # Acquiring and releasing
 
@@ -457,6 +491,8 @@ proc handshakeProcedure*(p: PgPool; ctx: StepContext;
       c.cancelGraceMs = p.cancelGraceMs
       c.counters = p.counters
       c.onNotice = p.onNotice
+      c.typeOids = p.typeOids
+      c.catalog = p.catalog
       inc p.opened
     finally:
       dec p.handshaking

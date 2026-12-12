@@ -43,7 +43,7 @@
 ## to the message of an error read from a future, which the reason leaves
 ## out (`reasonOf`), so that a refusal of `acquire` does not repeat it.
 
-import std/strutils
+import std/[strutils, tables]
 import ./[types, connection, procedures, rotating_target]
 when defined(faststreamsPgTestSwitches):
   import ./verified_tls
@@ -52,7 +52,9 @@ when defined(faststreamsPgTestSwitches):
 type
   SelfTestContext* = ref object of StepContext
     ## The context of a self-test, which ends with its verdict.
-    reason*: string ## "" when the self-test passed, otherwise why it failed
+    reason*: string         ## "" when the self-test passed, otherwise why it failed
+    typeNames*: seq[string] ## parameter type names to resolve (`resolveTypes`)
+    typeOids*: TypeOids     ## what they resolved to, once the self-test passed
 
 const AsyncTracebackHeader = "\nAsync traceback:\n"
   ## What std/asyncdispatch writes between an error's message and the async
@@ -103,6 +105,27 @@ template serverPid(ctx: StepContext; conn: PgConnection; stmt: Statement;
     if not o.ok:
       raise serverError(o.sqlState & " " & o.message, o.sqlState)
   let pid = outs[1].result.rows[0].values[0].get
+
+template resolveTypes(ctx: SelfTestContext; conn: PgConnection) =
+  ## Resolves each of `ctx.typeNames` to its OID in the target's database,
+  ## in one batch of unnamed statements, which every profile runs
+  ## (`regtype` accepts every spelling of a type name the server does,
+  ## https://www.postgresql.org/docs/17/datatype-oid.html); a name that does
+  ## not resolve raises `PgServerError` naming it.
+  var items: seq[BatchItem] = @[]
+  for n in ctx.typeNames:
+    items.add item(Statement(sql: "SELECT $1::regtype::oid::text",
+                             paramTypes: @[TextOid]), [param(n)])
+  yield batchStep(conn, items)
+  let outs = ctx.ran()
+  let resolved = TypeOids()
+  for i, o in outs:
+    if not o.ok:
+      raise serverError("the parameter type name " & ctx.typeNames[i] &
+                        " does not resolve: " & o.message, o.sqlState)
+    resolved.oids[ctx.typeNames[i]] = Oid(parseUInt(
+        o.result.rows[0].values[0].get))
+  ctx.typeOids = resolved
 
 template holdServer(ctx: StepContext; rt: RotatingTarget; profile: PoolProfile;
                     holder: untyped) =
@@ -197,6 +220,8 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
         if second != first:
           reason = "transactions of one client ran on different server connections (" &
                    first & ", " & second & "): this is a transaction pool, not a session"
+      if reason.len == 0 and ctx.typeNames.len > 0:
+        resolveTypes(ctx, a)
     except PgServerError as e:
       # A statement of the self-test failed (`serverPid`, `holdServer`).
       reason = reasonOf(e)

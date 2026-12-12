@@ -10,11 +10,13 @@
 ## it. Nor are the constructors of the library's errors: the errors are
 ## public (core/types.nim, ERRORS), and only the library builds them.
 
-import ./[types, connection, cancel, rotating_target, pool, verified_tls]
+import ./[types, connection, cancel, rotating_target, pool, verified_tls,
+          prepare_script]
 
 export types except borrowedRow, connectionError, serverError,
   pipelineAborted, poolRefused, deadlineExceeded, usageError, cancelledError,
-  readServerFields
+  readServerFields, catalogKey, isTransactionControl
+export prepare_script
 export connection.PgConnection, connection.close, connection.isOpen,
   connection.backendPid, connection.transactionStatus,
   connection.preparedNames, connection.channels, connection.openedOffLoop,

@@ -247,9 +247,21 @@ type
     ## What is sent for a statement: the SQL text, the parameter types
     ## announced to the server (as OIDs, where 0 leaves a type to the server)
     ## and, under the profiles that name statements, the name.
+    ##
+    ## The parameter types may be given by name instead
+    ## (`paramTypeNames`, such as `int8` or `timestamp with time zone`),
+    ## which a pool resolves to its own database's OIDs in its self-test
+    ## (core/pool.nim, CATALOGS AND TYPE NAMES); a statement typed by name
+    ## runs only on a connection of a pool that resolved its names. An
+    ## `external` statement is one the session prepared itself, under
+    ## `name`, such as with an SQL `PREPARE` script (core/batch.nim,
+    ## EXTERNAL STATEMENTS): it has no text, and runs only on a `session`
+    ## connection.
     sql*: string
     paramTypes*: seq[Oid]
+    paramTypeNames*: seq[string]
     name*: string
+    external*: bool
 
   BatchItem* = object
     ## A statement queued in a batch.
@@ -331,6 +343,48 @@ proc stmtName*(sql: string; paramTypes: openArray[Oid] = []): string =
 
 proc statement*(sql: string; paramTypes: openArray[Oid] = []): Statement =
   Statement(sql: sql, paramTypes: @paramTypes, name: stmtName(sql, paramTypes))
+
+proc stmtName*(sql: string; paramTypeNames: openArray[string]): string =
+  ## The name of a statement whose parameter types are given by name: as
+  ## `stmtName` above, where each type adds a NUL byte, a `t` and its name,
+  ## so that it never equals the name of a statement typed by OID. Every
+  ## process derives it alike, whichever OIDs its pool resolves.
+  if paramTypeNames.len == 0: return stmtName(sql)
+  var key = sql
+  for t in paramTypeNames: key.add "\0t" & t
+  "s" & sha256Hex(key)[0 ..< 24]
+
+proc statement*(sql: string; paramTypeNames: openArray[string]): Statement =
+  ## A statement whose parameter types are given by name (`Statement`),
+  ## resolved by the pool it runs through.
+  Statement(sql: sql, paramTypeNames: @paramTypeNames,
+            name: stmtName(sql, paramTypeNames))
+
+proc external*(name: string): Statement =
+  ## A statement the session prepared itself under `name` (`Statement`):
+  ## run by that name, never prepared by the library, and refused, before
+  ## anything is sent, on a connection that is not a `session`'s.
+  Statement(name: name, external: true)
+
+proc catalogKey*(s: Statement): string =
+  ## What identifies a statement in a pool's catalog (core/batch.nim,
+  ## CATALOGS): its text, or the name of an external statement.
+  if s.external: "external\0" & s.name else: "sql\0" & s.sql
+
+proc isTransactionControl*(sql: string): bool =
+  ## Whether `sql` is a statement that only controls the transaction
+  ## (`BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`,
+  ## `SAVEPOINT`, `RELEASE`, with their options), which a catalog never
+  ## refuses (core/batch.nim, CATALOGS). It reads the first word only: a
+  ## statement sent with the extended query protocol holds one command,
+  ## which the server enforces ("cannot insert multiple commands into a
+  ## prepared statement").
+  var word = ""
+  for ch in sql.strip:
+    if ch in {'a' .. 'z', 'A' .. 'Z'}: word.add ch.toLowerAscii
+    else: break
+  word in ["begin", "start", "commit", "end", "rollback", "abort",
+           "savepoint", "release"]
 
 proc item*(stmt: Statement; params: openArray[PgParam] = [];
            onRow: proc (row: PgRowBorrowed) {.closure.} = nil): BatchItem =

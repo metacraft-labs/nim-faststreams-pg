@@ -29,6 +29,9 @@ proc borrowed(c: PgConnection; stmt: Statement; params: seq[PgParam];
 proc execute(c: PgConnection; sql: string): int64 =
   c.exec(sql)
 
+proc script(c: PgConnection; sql: string) =
+  c.runScript(sql)
+
 proc subscribe(c: PgConnection; channel: string; onNotify: NotifyHandler) =
   c.listen(channel, onNotify)
 
@@ -45,7 +48,7 @@ proc newPool(name, target: string; profile: PoolProfile;
 proc newPoolWith(name, target: string; profile: PoolProfile; maxSize: int;
                  options: PoolOptions): PgPool =
   newPgPool(name, target, profile, maxSize = maxSize,
-            onNotice = options.onNotice)
+            onNotice = options.onNotice, catalog = options.catalog)
 
 proc startPool(p: PgPool) =
   p.start()
@@ -63,6 +66,7 @@ proc batchWithin(c: PgConnection; items: seq[BatchItem];
 proc blockingAdapter*(): ConformanceAdapter =
   ConformanceAdapter(name: "blocking", connect: connect, runBatch: batch,
                      query: owned, forEachRow: borrowed, exec: execute,
+                     runScript: script,
                      listen: subscribe, waitNotifications: waitNotifications,
                      selfTest: profileSelfTest, newPool: newPool,
                      newPoolWith: newPoolWith,

@@ -92,6 +92,43 @@
 ## effective cancel, 57014 (query_canceled,
 ## https://www.postgresql.org/docs/17/errcodes-appendix.html).
 ##
+## WHAT A BATCH REFUSES BEFORE ANYTHING IS SENT. A batch first checks every
+## statement, and raises `PgUsageError` before it queues anything, for:
+## * EXTERNAL STATEMENTS (core/types.nim, `external`) on a connection that
+##   is not a `session`'s. An external statement is one the session
+##   prepared itself, such as with an SQL `PREPARE` script run by
+##   `runScript`; it is run by its name (`PQsendQueryPrepared`), since SQL
+##   `PREPARE` and protocol-level preparation share one namespace per
+##   session (https://www.postgresql.org/docs/17/libpq-exec.html#LIBPQ-PQEXECPREPARED).
+##   The library never prepares or closes it, and keeps no record of it.
+##   Through a transaction pool it would reach a server connection that
+##   may not hold it, so it is refused there.
+## * PARAMETER TYPES BY NAME that the connection's pool did not resolve in
+##   its self-test (core/pool.nim, CATALOGS AND TYPE NAMES); a resolved
+##   statement is sent with its pool's OIDs.
+## * CATALOGS: on a connection whose pool has a catalog, a statement whose
+##   text, or an external statement whose name, is not in it, unless it only
+##   controls the transaction (`isTransactionControl`). The settings a
+##   statement carries are the library's own, and never checked. An
+##   application binds its statements to the login allowed to issue them
+##   this way.
+##
+## SCRIPTS. `runScript` sends a text of several statements without
+## parameters by the simple query protocol, the only one that accepts
+## several statements in one message
+## (https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT).
+## It is a batch of its own kind (`beginBatch` with a script): the
+## connection leaves pipeline mode (`PQexitPipelineMode`), which libpq allows
+## only with nothing in flight, sends the text (`PQsendQuery`), reads every
+## result until libpq reports the end of the query, and enters pipeline
+## mode again; deadlines, cancellation and drains work as for any batch.
+## The server runs the statements in order and stops at the first that
+## fails, whose error, with every field, is the script's one outcome. It is
+## refused while another operation uses the connection, and on a connection
+## whose pool has a catalog, since a script is outside any catalog; and a
+## `COPY` in it fails the connection, which the library cannot feed or read
+## from a script.
+##
 ## A RAISING CALLBACK. What a row callback or a notification handler raises
 ## is the caller's, and reaches the caller unchanged; but it leaves the rest
 ## of the batch unread, which must never reach the connection's next batch.
@@ -100,14 +137,14 @@
 ## batch, which drains as above, and raises the error on. The connection is
 ## used again only once the drain has kept it.
 
-import std/[monotimes, options, strutils, tables]
+import std/[monotimes, options, sets, strutils, tables]
 import ../private/libpq
 import ./[types, connection]
 when defined(faststreamsPgTestSwitches):
   import ../private/test_switches
 
 type
-  CommandKind = enum ckQuery, ckPrepare, ckClose
+  CommandKind = enum ckQuery, ckPrepare, ckClose, ckScript
 
   Command = object
     kind: CommandKind
@@ -150,6 +187,7 @@ type
     drainResults: int
     drainSqlState: string
     callerRaised: bool ## a step ended in what the caller's code raised
+    script: bool ## a script, sent by the simple query protocol (module header, SCRIPTS)
 
 # Owned results
 
@@ -209,8 +247,15 @@ proc sendCommand(r: BatchRun; cmd: Command): bool =
           nil, nil, nil, 0) == 1
     else:
       PQsendClosePrepared(conn, cmd.stmt.name.cstring) == 1
+  of ckScript:
+    PQsendQuery(conn, cmd.stmt.sql.cstring) == 1
   of ckQuery:
-    if c.profile == txUnnamed or cmd.stmt.name.len == 0:
+    if cmd.stmt.external:
+      # Prepared by the session itself (module header, WHAT A BATCH
+      # REFUSES): run by its name.
+      PQsendQueryPrepared(conn, cmd.stmt.name.cstring, cint(cmd.params.len),
+          cvalues, lens, nil, 0) == 1
+    elif c.profile == txUnnamed or cmd.stmt.name.len == 0:
       PQsendQueryParams(conn, cmd.stmt.sql.cstring, cint(cmd.params.len),
           types, cvalues, lens, nil, 0) == 1
     else:
@@ -232,6 +277,13 @@ proc queueCommands(r: BatchRun; items: seq[BatchItem]) =
     var preparedHere: seq[string] = @[] # the names this batch prepares
   for i, it in items:
     var stmt = it.stmt
+    if stmt.external:
+      r.commands.add Command(kind: ckQuery, stmt: stmt, params: it.params,
+          onRow: it.onRow, resultIndex: i)
+      continue
+    if stmt.paramTypeNames.len > 0 and stmt.paramTypes.len == 0:
+      # Resolved by the connection's pool (`checkItems` saw that it was).
+      for n in stmt.paramTypeNames: stmt.paramTypes.add c.typeOids.oids[n]
     if c.profile == txUnnamed: stmt.name = ""
     if stmt.name.len > 0:
       var known = c.preparedSet.hasKey(stmt.name)
@@ -265,8 +317,50 @@ proc queueCommands(r: BatchRun; items: seq[BatchItem]) =
     r.commands.add Command(kind: ckQuery, stmt: stmt, params: it.params,
         onRow: it.onRow, resultIndex: i)
 
+proc checkItems(c: PgConnection; items: seq[BatchItem]; script: bool) =
+  ## Raises `PgUsageError` for what a batch refuses before anything is sent
+  ## (module header, WHAT A BATCH REFUSES BEFORE ANYTHING IS SENT).
+  var checkCatalog = c.catalog != nil
+  var externalAnywhere = false
+  when defined(faststreamsPgTestSwitches):
+    # The faults `catalog_unchecked` and `external_anywhere`
+    # (private/test_switches.nim).
+    if switchValue(statementsSwitch) == "catalog_unchecked":
+      checkCatalog = false
+    externalAnywhere = switchValue(statementsSwitch) == "external_anywhere"
+  if script and checkCatalog:
+    raise usageError("a script is outside any catalog, and this " &
+                     "connection's pool has one: run its statements as " &
+                     "statements of the catalog")
+  for it in items:
+    let s = it.stmt
+    if s.external:
+      if s.name.len == 0:
+        raise usageError("an external statement needs the name the " &
+                         "session prepared it under")
+      if c.profile != session and not externalAnywhere:
+        raise usageError("the external statement " & s.name & " needs a " &
+                         "session connection, not a " & $c.profile & " one: " &
+                         "a transaction pool may run it on a server " &
+                         "connection that never prepared it")
+    elif s.paramTypeNames.len > 0 and s.paramTypes.len == 0:
+      for n in s.paramTypeNames:
+        if c.typeOids == nil or not c.typeOids.oids.hasKey(n):
+          raise usageError("the parameter type " & n & " was not resolved: " &
+                           "a statement typed by name runs only through a " &
+                           "pool whose catalog holds it, which resolves its " &
+                           "types when it starts")
+    if checkCatalog and catalogKey(s) notin c.catalog.keys and
+        not (not s.external and it.params.len == 0 and
+             isTransactionControl(s.sql)):
+      raise usageError("the statement is not in the catalog of this " &
+                       "connection's pool, so it was not sent: " &
+                       (if s.external: "external " & s.name
+                        else: s.sql.strip.splitLines[0]))
+
 proc beginBatch*(c: PgConnection; items: seq[BatchItem];
-                 deadline = none(MonoTime)): BatchRun =
+                 deadline = none(MonoTime);
+                 script = none(string)): BatchRun =
   ## Queues the batch's statements and a single Sync on `c`, which it marks
   ## busy until the batch ends. Nothing is sent yet: the first `step`
   ## flushes. Every need of the batch carries `deadline` (module header,
@@ -274,20 +368,39 @@ proc beginBatch*(c: PgConnection; items: seq[BatchItem];
   ## connection is closed and 08006 when libpq cannot queue a command (the
   ## connection is then broken); and `PgUsageError`, before anything is
   ## queued, when another operation is using the connection, a drain
-  ## included, which an adapter waits out first.
+  ## included, which an adapter waits out first, and for what the module
+  ## header lists (WHAT A BATCH REFUSES BEFORE ANYTHING IS SENT). With
+  ## `script`, the batch is that script instead of `items` (module header,
+  ## SCRIPTS), and has one outcome.
   if c.libpqConn.isNil or c.broken:
     raise c.closedError()
   if c.busy or c.draining:
     raise usageError("the connection is in use by another operation")
+  c.checkItems(items, script.isSome)
   c.busy = true
   c.clearAbandon()
   var queued = false
   try:
-    let r = BatchRun(c: c, outcomes: newSeq[Outcome](items.len),
-                     parseFailed: newSeq[bool](items.len), phase: bpFlush,
-                     deadline: deadline)
+    let n = if script.isSome: 1 else: items.len
+    let r = BatchRun(c: c, outcomes: newSeq[Outcome](n),
+                     parseFailed: newSeq[bool](n), phase: bpFlush,
+                     deadline: deadline, script: script.isSome)
     when defined(faststreamsPgTestSwitches):
       r.fault = switchValue(prepareSwitch)
+    if script.isSome:
+      var leave = true
+      when defined(faststreamsPgTestSwitches):
+        # The fault `script_in_pipeline` (private/test_switches.nim).
+        leave = switchValue(statementsSwitch) != "script_in_pipeline"
+      if leave and PQexitPipelineMode(c.libpqConn) != 1:
+        raise c.lost("leaving pipeline mode for a script failed")
+      r.commands = @[Command(kind: ckScript, stmt: Statement(sql: script.get),
+                             resultIndex: 0)]
+      r.succeeded = @[false]
+      if not r.sendCommand(r.commands[0]):
+        raise c.lost("sending the script failed")
+      queued = true
+      return r
     r.queueCommands(items)
     r.succeeded = newSeq[bool](r.commands.len)
     for cmd in r.commands:
@@ -387,6 +500,32 @@ proc process(r: BatchRun; res: libpq.PGresult) =
     PQclear(res)
     raise r.c.lost("unexpected result status " & $st)
 
+proc processScript(r: BatchRun; res: libpq.PGresult) =
+  ## One result of a script (module header, SCRIPTS): its rows are not
+  ## kept, and its first error is the script's outcome. In drain mode it is
+  ## counted, as any result is.
+  let st = PQresultStatus(res)
+  if r.draining:
+    inc r.drainResults
+    if st in {PGRES_FATAL_ERROR, PGRES_BAD_RESPONSE, PGRES_NONFATAL_ERROR} and
+        r.drainSqlState.len == 0:
+      r.drainSqlState = $PQresultErrorField(res, PG_DIAG_SQLSTATE)
+  case st
+  of PGRES_FATAL_ERROR, PGRES_BAD_RESPONSE, PGRES_NONFATAL_ERROR:
+    if r.outcome.ok:
+      r.outcome.ok = false
+      r.outcome.error = readServerFields(res)
+      r.outcome.sqlState = r.outcome.error.sqlState
+      r.outcome.message = ($PQresultErrorMessage(res)).strip
+    PQclear(res)
+  of PGRES_COPY_IN, PGRES_COPY_OUT, PGRES_COPY_BOTH:
+    PQclear(res)
+    raise r.c.lost("a script cannot run COPY")
+  else:
+    if st == PGRES_COMMAND_OK or st == PGRES_TUPLES_OK:
+      r.outcome.result.rowsAffected = affected(res)
+    PQclear(res)
+
 proc finishCommand(r: BatchRun) =
   ## The command's results are all in: its outcome goes to the item it
   ## answers.
@@ -411,7 +550,7 @@ proc finishCommand(r: BatchRun) =
   of ckQuery:
     if not r.parseFailed[cmd.resultIndex]:
       r.outcomes[cmd.resultIndex] = move(r.outcome)
-  of ckClose:
+  of ckClose, ckScript:
     discard
   inc r.ci
   r.entered = false
@@ -454,6 +593,8 @@ proc undo(r: BatchRun) =
         # ("prepared statement name is already in use"), so the connection
         # is retired and the pool closes it when it is released.
         c.retire = true
+    of ckScript:
+      discard
     of ckClose:
       when defined(faststreamsPgTestSwitches):
         # The fault `evict_early`: an evicted statement is forgotten even
@@ -507,6 +648,26 @@ proc advance(r: BatchRun; readable: bool): Need =
         return c.waitOn(waitReadWrite, r.waitDeadline)
       r.phase = bpResults
     of bpResults:
+      if r.script:
+        # A script's results, until libpq reports the end of the query, after
+        # which the connection enters pipeline mode again (module header,
+        # SCRIPTS).
+        if not r.entered:
+          r.outcome = Outcome(ok: true)
+          r.entered = true
+        if PQisBusy(conn) == 1:
+          return c.waitOn(waitRead, r.waitDeadline)
+        let res = PQgetResult(conn)
+        if not res.isNil:
+          r.processScript(res)
+          continue
+        r.succeeded[0] = r.outcome.ok
+        r.outcomes[0] = move(r.outcome)
+        if PQenterPipelineMode(conn) != 1:
+          raise c.lost("entering pipeline mode after a script failed")
+        r.phase = bpDone
+        if not r.draining: c.dispatchNotifications()
+        continue
       # Each command's results, in order, until libpq returns NULL after
       # them.
       if r.ci >= r.commands.len:

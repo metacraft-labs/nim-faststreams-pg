@@ -182,7 +182,7 @@
 ## `session` profile), because a transaction pooler moves a client between
 ## server connections (https://www.postgresql.org/docs/17/sql-listen.html).
 
-import std/[monotimes, options, os, sequtils, strutils, tables, times]
+import std/[monotimes, options, os, sequtils, sets, strutils, tables, times]
 from std/net import isIpAddress
 import ../private/[conninfo, libpq]
 import ./[types, ownership]
@@ -238,6 +238,16 @@ type
     sqlState*: string ## the SQLSTATE of the first error among them; "" for none
     reason*: string ## why it closed the connection; "" when it kept it
 
+  Catalog* = ref object
+    ## The statements a pool's connections may run (core/batch.nim,
+    ## CATALOGS), by `catalogKey`.
+    keys*: HashSet[string]
+
+  TypeOids* = ref object
+    ## The OID of each parameter type name a pool's self-test resolved
+    ## (core/selftest.nim), for its own database.
+    oids*: Table[string, Oid]
+
   PgConnection* = ref object
     conn: PGconn
     binding: ConnBinding
@@ -279,6 +289,11 @@ type
     # NOTICES).
     notices: seq[ServerFields]
     onNotice: NoticeHandler
+    # What its pool allows and knows (core/pool.nim, CATALOGS AND TYPE
+    # NAMES): the statements it may run, nil for any; and the OIDs of the
+    # parameter type names its pool's self-test resolved, nil for none.
+    catalog: Catalog
+    typeOids: TypeOids
 
 method unbind*(b: ConnBinding) {.base, gcsafe, raises: [].} =
   ## Removes the socket from the adapter's event loop, without closing it:
@@ -601,6 +616,17 @@ proc `onNotice=`*(c: PgConnection; handler: NoticeHandler) =
   ## them (module header, NOTICES). A pool sets its own on every connection
   ## it opens.
   c.onNotice = handler
+
+proc catalog*(c: PgConnection): Catalog = c.catalog
+  ## The statements the connection may run; nil for any (core/batch.nim,
+  ## CATALOGS).
+
+proc `catalog=`*(c: PgConnection; catalog: Catalog) = c.catalog = catalog
+
+proc typeOids*(c: PgConnection): TypeOids = c.typeOids
+  ## The parameter type names the connection's pool resolved; nil for none.
+
+proc `typeOids=`*(c: PgConnection; t: TypeOids) = c.typeOids = t
 
 proc noticesDropped*(c: PgConnection): int = c.counters.noticesDropped
   ## The notices dropped for want of a handler, counted where the
