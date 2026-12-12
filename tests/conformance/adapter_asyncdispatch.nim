@@ -44,10 +44,25 @@ proc newPool(name, target: string; profile: PoolProfile;
              maxSize: int): PgPool =
   newPgPool(name, target, profile, maxSize = maxSize)
 
+proc hookOf(o: PoolOptions): OnConnect =
+  if o.hookScript.len == 0 and o.hookCheck.len == 0: return nil
+  let runs = o.hookRuns
+  let (script, check) = (o.hookScript, o.hookCheck)
+  result = proc (c: PgConnection): Future[void] {.async, gcsafe.} =
+    # The hook runs on the pool's own thread, which owns what it reaches.
+    {.cast(gcsafe).}:
+      if runs != nil: inc runs[]
+      if script.len > 0: await c.runScript(script)
+      if check.len > 0:
+        let r = await c.query(check)
+        let v = r.rows[0].values[0].get("NULL")
+        if v != "ok": raise newException(ValueError, v)
+
 proc newPoolWith(name, target: string; profile: PoolProfile; maxSize: int;
                  options: PoolOptions): PgPool =
   newPgPool(name, target, profile, maxSize = maxSize,
-            onNotice = options.onNotice, catalog = options.catalog)
+            onNotice = options.onNotice, catalog = options.catalog,
+            warm = options.warm, onConnect = hookOf(options))
 
 proc startPool(p: PgPool) =
   waitFor p.start()
@@ -70,10 +85,17 @@ proc batchCancelled(c: PgConnection; items: seq[BatchItem];
   canceller.cancel()
   waitFor fut
 
+proc refillPool(p: PgPool) = p.refill()
+
+proc pumpLoop(p: PgPool; ms: int) = waitFor sleepAsync(ms)
+
+proc rollback(c: PgConnection) = waitFor c.rollbackIfOpen()
+
 proc asyncdispatchAdapter*(): ConformanceAdapter =
   ConformanceAdapter(name: "asyncdispatch", connect: connect, runBatch: batch,
                      query: owned, forEachRow: borrowed, exec: execute,
-                     runScript: script,
+                     runScript: script, rollbackIfOpen: rollback,
+                     refill: refillPool, pump: pumpLoop,
                      listen: subscribe, waitNotifications: waitNotifications,
                      selfTest: profileSelfTest, newPool: newPool,
                      newPoolWith: newPoolWith,

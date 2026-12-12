@@ -63,6 +63,9 @@ type
                            ## the verified-TLS policy (core/verified_tls.nim)
     offLoop*: bool         ## open each connection with its handshake on a helper thread
                            ## (core/connection.nim, OPENING A CONNECTION)
+    hook*: RootRef         ## the pool's on-connect hook, which an adapter runs on
+                           ## every connection made (core/pool.nim, THE ON-CONNECT
+                           ## HOOK); nil for none
 
 const UnboundedMutantCap = 16
 
@@ -118,8 +121,8 @@ when defined(faststreamsPgTestSwitches):
         let other = rt.reresolve(rt.target)
         if other.len > 0: candidate = other
 
-proc connectProcedure*(rt: RotatingTarget; profile: PoolProfile;
-                       timeoutMs: int; ctx: StepContext): Procedure =
+proc connectUnhooked(rt: RotatingTarget; profile: PoolProfile;
+                     timeoutMs: int; ctx: StepContext): Procedure =
   ## A connection with the target; on a refused credential, one
   ## re-resolution and at most one more attempt (module header). The
   ## connection is left in `ctx` (`connected`). A target that requires
@@ -158,3 +161,34 @@ proc connectProcedure*(rt: RotatingTarget; profile: PoolProfile;
     discard ctx.connected()
     rt.target = candidate
     inc rt.adopted
+
+proc connectProcedure*(rt: RotatingTarget; profile: PoolProfile;
+                       timeoutMs: int; ctx: StepContext): Procedure =
+  ## A connection with the target, as `connectUnhooked` makes it, on which
+  ## the pool's on-connect hook then runs, when it has one (core/pool.nim,
+  ## THE ON-CONNECT HOOK). A hook that raises closes the connection, and
+  ## the procedure raises what it raised, unchanged; the context keeps it
+  ## (`hookFailure`).
+  result = iterator (): Step {.closure.} =
+    let connecting = rt.connectUnhooked(profile, timeoutMs, ctx)
+    for s in connecting(): yield s
+    let c = ctx.connected()
+    var run = rt.hook != nil
+    when defined(faststreamsPgTestSwitches):
+      # The fault `hook_skipped` (private/test_switches.nim): no hook runs.
+      if switchValue(hookSwitch) == "hook_skipped": run = false
+    if run:
+      yield hookStep(c, rt.hook)
+      try:
+        ctx.hooked()
+      except CatchableError as e:
+        var close = true
+        when defined(faststreamsPgTestSwitches):
+          # The fault `hook_refusal_ignored`: the connection is handed out
+          # although its hook raised.
+          if switchValue(hookSwitch) == "hook_refusal_ignored":
+            ctx.answer(c)
+            return
+        if close: c.closeConnection()
+        raise e
+    ctx.answer(c)

@@ -686,6 +686,17 @@ proc transactionStatus*(c: PgConnection): PGTransactionStatusType =
   c.checkOwner()
   PQtransactionStatus(c.conn)
 
+proc needsRollback*(c: PgConnection): bool =
+  ## Whether `rollbackIfOpen` sends `ROLLBACK`: the connection is inside a
+  ## transaction, open or failed (`PQtransactionStatus`,
+  ## https://www.postgresql.org/docs/17/libpq-status.html#LIBPQ-PQTRANSACTIONSTATUS).
+  ## A connection whose batch is in flight reports `PQTRANS_ACTIVE`, which
+  ## the batch's own checks refuse.
+  when defined(faststreamsPgTestSwitches):
+    # The fault `rollback_always` (private/test_switches.nim).
+    if switchValue(settingsSwitch) == "rollback_always": return true
+  c.transactionStatus in {PQTRANS_INTRANS, PQTRANS_INERROR}
+
 proc preparedNames*(c: PgConnection): seq[string] =
   for k in c.prepared.keys: result.add k
 

@@ -26,8 +26,9 @@
 ## `txUnnamed`, and the connection then runs its next batch, so nothing of
 ## the refused batch was sent (a statement sent and refused by the server
 ## would have been an outcome, not an exception). On `session`, after the
-## file ran as a script, it returns the statement's rows, and the library
-## records no statement of its own for it.
+## file ran as a script in the pool's on-connect hook, it returns the
+## statement's rows, and the library records no statement of its own for
+## it.
 ##
 ## test_script_runs_by_the_simple_protocol. A script of several statements
 ## creates a table and fills it (`session`); one that fails part-way raises
@@ -195,29 +196,41 @@ proc negativeControl(a: ConformanceAdapter; target: string): Failures =
 
 proc externalCase(a: ConformanceAdapter; target: string;
                   profile: PoolProfile): Failures =
+  if profile == session:
+    # The pool's on-connect hook runs the file as a script on every new
+    # connection, which then runs its statements by name.
+    let p = a.newPoolWith("external", target, session, 1, PoolOptions(
+        hookScript: prepareFile))
+    try:
+      a.start(p)
+      let c = a.acquire(p)
+      try:
+        let outs = a.runBatch(c, @[item(external("ps_read_item"),
+                                        [param(3)]),
+                                   item(external("ps_labels"))])
+        result.verify("the external statements' rows", outs.len == 2 and
+                      outs[0].value == "three" and
+                      outs[1].value == "one; two; three",
+                      (if outs.len == 2: outs[0].value & " " & outs[1].value
+                        else: ""))
+        result.verify("the library records none of its own",
+                      c.preparedNames.len == 0, $c.preparedNames)
+      finally:
+        a.release(p, c)
+    finally:
+      p.close()
+    return
   let c = a.connect(target, profile)
   try:
-    if profile == session:
-      a.runScript(c, prepareFile)
-      let outs = a.runBatch(c, @[item(external("ps_read_item"), [param(3)]),
-                                 item(external("ps_labels"))])
-      result.verify("the external statements' rows", outs.len == 2 and
-                    outs[0].value == "three" and
-                    outs[1].value == "one; two; three",
-                    (if outs.len == 2: outs[0].value & " " & outs[1].value
-                      else: ""))
-      result.verify("the library records none of its own",
-                    c.preparedNames.len == 0, $c.preparedNames)
-    else:
-      try:
-        discard a.runBatch(c, @[item(external("ps_read_item"), [param(3)])])
-        result.add "the external statement was not refused"
-      except PgUsageError as e:
-        result.verify("refused without a SQLSTATE", e.sqlState == "",
-                      e.sqlState)
-      let next = a.runBatch(c, @[item(Statement(sql: "SELECT 'next'"))])
-      result.verify("the connection runs its next batch",
-                    next.len == 1 and next[0].value == "next")
+    try:
+      discard a.runBatch(c, @[item(external("ps_read_item"), [param(3)])])
+      result.add "the external statement was not refused"
+    except PgUsageError as e:
+      result.verify("refused without a SQLSTATE", e.sqlState == "",
+                    e.sqlState)
+    let next = a.runBatch(c, @[item(Statement(sql: "SELECT 'next'"))])
+    result.verify("the connection runs its next batch",
+                  next.len == 1 and next[0].value == "next")
   finally:
     c.close()
 

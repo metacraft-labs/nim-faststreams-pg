@@ -182,6 +182,14 @@ const adapterName = "faststreams_pg/chronos"
   ## operations checks (core/ownership.nim).
 
 type
+  OnConnect* = proc (c: PgConnection): Future[void].Raising([
+      CatchableError]) {.closure, gcsafe, raises: [].}
+    ## A pool's on-connect hook (core/pool.nim, THE ON-CONNECT HOOK): a
+    ## chronos procedure declared `{.async: (raises: [CatchableError]).}`.
+
+  ChronosHook = ref object of RootObj
+    run: OnConnect
+
   Sleeper* = proc (ms: int): Future[void].Raising([CancelledError]) {.
       closure, gcsafe, raises: [].}
     ## Replaces the clock a warm pool's refill waits on. Left nil outside
@@ -1026,6 +1034,16 @@ proc exec*(c: PgConnection; sql: string;
 
 # LISTEN/NOTIFY (core/connection.nim)
 
+proc rollbackIfOpen*(c: PgConnection; deadline = noDeadline()) {.
+    async: (raises: [CatchableError]).} =
+  ## Sends `ROLLBACK` only when the connection is inside a transaction, open
+  ## or failed. After a `COMMIT` the server refused, it has rolled back
+  ## already, and another `ROLLBACK` would only draw warning 25P01 (no
+  ## transaction in progress).
+  c.checkUse(adapterName)
+  if c.needsRollback():
+    discard await c.exec("ROLLBACK", deadline = deadline)
+
 proc listen*(c: PgConnection; channel: string;
              onNotify: NotifyHandler) {.async: (raises: [CatchableError]).} =
   ## Adds `onNotify` to the handlers of `channel`, sending LISTEN only for
@@ -1095,6 +1113,9 @@ proc drive(p: Procedure; ctx: StepContext; pool: PgPool = nil) {.async: (
                                    step.timeoutMs, step.offLoop))
       of stepBatch:
         ctx.answer(await step.conn.runBatch(step.items))
+      of stepHook:
+        await ChronosHook(step.hook).run(step.hookConn)
+        ctx.answerDone()
       of stepSleep:
         let sleeper = if pool != nil: chronosPool(pool).sleeper else: nil
         if sleeper != nil: await sleeper(step.ms)
@@ -1148,7 +1169,8 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
                 offLoopConnect = false; warm = false;
                 cancelGraceMs = DefaultCancelGraceMs;
                 onNotice: NoticeHandler = nil;
-                catalog: openArray[Statement] = []): PgPool =
+                catalog: openArray[Statement] = [];
+                onConnect: OnConnect = nil): PgPool =
   ## `reresolve` lets the pool follow a rotated credential when the server
   ## refuses a new connection's authentication (core/rotating_target.nim);
   ## leave it nil when the credential never changes. With `offLoopConnect`,
@@ -1167,9 +1189,13 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## may run; any other is refused before anything is sent, and the
   ## parameter type names of its statements are resolved when the pool
   ## starts (core/pool.nim, CATALOGS AND TYPE NAMES).
+  ## `onConnect` runs on every new connection before it is used, the
+  ## self-test's included; a hook that raises refuses the connection
+  ## (core/pool.nim, THE ON-CONNECT HOOK).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
              offLoopConnect, warm, ChronosPool(adapter: adapterName),
-             cancelGraceMs, onNotice, catalog)
+             cancelGraceMs, onNotice, catalog,
+             (if onConnect == nil: nil else: ChronosHook(run: onConnect)))
 
 proc `sleeper=`*(p: PgPool; sleeper: Sleeper) =
   ## Replaces the clock the pool's refill waits on (tests).

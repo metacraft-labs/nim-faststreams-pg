@@ -111,6 +111,20 @@ onNotice = ...)`) or a connection's (`c.onNotice = ...`), and never written
   sent, every statement outside it (`PgUsageError`), except those that only
   control the transaction, and refuses scripts. Give each pool the
   statements its login may issue;
+- a pool's on-connect hook (`newPgPool(..., onConnect = ...)`), which runs
+  on every new connection before it is used, the self-test's included: a
+  hook that raises refuses the connection, so the pool's `start` fails with
+  `PgPoolRefused`, a warm pool's refill counts a failed replacement and
+  backs off, and an `acquire` that opens a connection fails with the hook's
+  error. Use it to check a connection's login, or, on `session`, to set up
+  the session (settings, a `PREPARE` script, `LISTEN`);
+- statement settings (`withSettings`), such as `plan_cache_mode =
+force_custom_plan`, sent with `set_config(name, value, true)` right before
+  the statement: they hold for the statement's transaction and no longer;
+- `rollbackIfOpen`, which sends `ROLLBACK` only when the connection is
+  inside a transaction, so that after a refused `COMMIT` it sends nothing.
+  [A worked example](module-pools.md) puts pools, a `PREPARE` file,
+  catalogs, a login check and a plan setting together;
 - re-resolution of a credential rotated outside the process, after the server
   refuses a password;
 - a policy that refuses, before connecting, a connection string that does not

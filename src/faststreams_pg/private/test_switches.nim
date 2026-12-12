@@ -131,6 +131,14 @@
 ##   than `PREPARE` in such a script instead of refusing the script; and
 ##   `script_in_pipeline` sends a script without leaving pipeline mode,
 ##   which libpq then refuses as several commands in one statement.
+## - `FASTSTREAMS_PG_TEST_HOOK` injects faults into a pool's on-connect hook
+##   (core/rotating_target.nim): `hook_skipped` runs no hook, and
+##   `hook_refusal_ignored` hands out a connection whose hook raised.
+## - `FASTSTREAMS_PG_TEST_SETTINGS` injects faults into what follows a
+##   statement (core/batch.nim): `session_wide` sends a statement's settings
+##   with `set_config(name, value, false)`, which outlives its transaction;
+##   and `rollback_always` makes `rollbackIfOpen` send `ROLLBACK` whatever
+##   the transaction status.
 ## - `-d:faststreamsPgTestSelection=<fault>` is a compile-time switch, read
 ##   when the library is built (core/types.nim), since the rules its faults
 ##   break are decided then; tests/matrix/t_adapter_matrix.nim builds the
@@ -243,6 +251,8 @@ const
   cancelSwitch* = "FASTSTREAMS_PG_TEST_CANCEL"
   cancelDelaySwitch* = "FASTSTREAMS_PG_TEST_CANCEL_MS"
   statementsSwitch* = "FASTSTREAMS_PG_TEST_STATEMENTS"
+  hookSwitch* = "FASTSTREAMS_PG_TEST_HOOK"
+  settingsSwitch* = "FASTSTREAMS_PG_TEST_SETTINGS"
 
 when defined(faststreamsPgTestSwitches):
   import std/[os, posix]

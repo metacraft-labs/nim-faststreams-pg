@@ -53,10 +53,9 @@ They run `just lint` and check commit messages for private references.
 
 ## Tests
 
-- The complete suite (`just test`) took about twenty-two minutes on a
-  clean checkout when last measured, on a busy host (load average about
-  9), with thirty-four test programs: four and a half minutes compiling,
-  and seventeen running them. The longest are the deadline scenarios on
+- The complete suite (`just test`) took about twenty-six minutes on a
+  clean checkout when last measured, on a busy host, with forty-one test
+  programs: six and a half minutes compiling, and twenty running them. The longest are the deadline scenarios on
   every adapter with their fault runs (`t_deadlines`, three and a half
   minutes), the conformance suite on every adapter (`t_conformance`, two
   and a half), `t_cancel_race`, 400 races of a deadline against the end of

@@ -113,6 +113,19 @@
 ##   application binds its statements to the login allowed to issue them
 ##   this way.
 ##
+## SETTINGS. A statement may carry settings (core/types.nim,
+## `withSettings`), each a parameter name and a value. Right before the
+## statement, in the same batch, the library sends `SELECT set_config($1,
+## $2, true)` for each, with the name and the value bound as parameters:
+## `SET LOCAL` without building SQL text from a value
+## (https://www.postgresql.org/docs/17/functions-admin.html#FUNCTIONS-ADMIN-SET).
+## A setting so made lasts to the end of the statement's transaction: the
+## explicit one, when the batch or the connection has one open, and
+## otherwise the batch's implicit one; later statements of that
+## transaction see it too. A setting the server refuses (a parameter that
+## does not exist, a value it does not accept) is the error of the
+## statement it was sent for, which then does not run.
+##
 ## SCRIPTS. `runScript` sends a text of several statements without
 ## parameters by the simple query protocol, the only one that accepts
 ## several statements in one message
@@ -144,7 +157,7 @@ when defined(faststreamsPgTestSwitches):
   import ../private/test_switches
 
 type
-  CommandKind = enum ckQuery, ckPrepare, ckClose, ckScript
+  CommandKind = enum ckQuery, ckPrepare, ckClose, ckScript, ckSetting
 
   Command = object
     kind: CommandKind
@@ -249,6 +262,9 @@ proc sendCommand(r: BatchRun; cmd: Command): bool =
       PQsendClosePrepared(conn, cmd.stmt.name.cstring) == 1
   of ckScript:
     PQsendQuery(conn, cmd.stmt.sql.cstring) == 1
+  of ckSetting:
+    PQsendQueryParams(conn, cmd.stmt.sql.cstring, cint(cmd.params.len),
+        types, cvalues, lens, nil, 0) == 1
   of ckQuery:
     if cmd.stmt.external:
       # Prepared by the session itself (module header, WHAT A BATCH
@@ -275,8 +291,19 @@ proc queueCommands(r: BatchRun; items: seq[BatchItem]) =
     # The faults of test_batch_prepares_a_statement_once
     # (private/test_switches.nim).
     var preparedHere: seq[string] = @[] # the names this batch prepares
+  var local = "true"
+  when defined(faststreamsPgTestSwitches):
+    # The fault `session_wide` (private/test_switches.nim): the setting
+    # outlives its transaction.
+    if switchValue(settingsSwitch) == "session_wide": local = "false"
   for i, it in items:
     var stmt = it.stmt
+    for (name, value) in stmt.settings:
+      # The statement's settings, right before it (module header, SETTINGS).
+      r.commands.add Command(kind: ckSetting, stmt: Statement(
+          sql: "SELECT set_config($1, $2, " & local & ")",
+          paramTypes: @[TextOid, TextOid]),
+          params: @[param(name), param(value)], resultIndex: i)
     if stmt.external:
       r.commands.add Command(kind: ckQuery, stmt: stmt, params: it.params,
           onRow: it.onRow, resultIndex: i)
@@ -550,6 +577,12 @@ proc finishCommand(r: BatchRun) =
   of ckQuery:
     if not r.parseFailed[cmd.resultIndex]:
       r.outcomes[cmd.resultIndex] = move(r.outcome)
+  of ckSetting:
+    if not r.outcome.ok and not r.outcome.aborted:
+      # The server refused the setting: that is the statement's error, and
+      # the statement, after it, is aborted (module header, SETTINGS).
+      r.parseFailed[cmd.resultIndex] = true
+      r.outcomes[cmd.resultIndex] = move(r.outcome)
   of ckClose, ckScript:
     discard
   inc r.ci
@@ -593,7 +626,7 @@ proc undo(r: BatchRun) =
         # ("prepared statement name is already in use"), so the connection
         # is retired and the pool closes it when it is released.
         c.retire = true
-    of ckScript:
+    of ckScript, ckSetting:
       discard
     of ckClose:
       when defined(faststreamsPgTestSwitches):

@@ -55,6 +55,21 @@
 ##   CANCELLATION), ends at once without retrying, and leaves the pool's
 ##   counts as they were before the replacement it was opening.
 ##
+## THE ON-CONNECT HOOK. A pool may be given an `onConnect` hook, which its
+## adapter runs on every new connection after the handshake and before the
+## connection is used for anything else, the self-test's connections
+## included (core/rotating_target.nim, `connectProcedure`). It runs its
+## statements as batches, as any caller does. If it raises, the connection
+## is closed and never handed out: at `start` the self-test fails, with the
+## hook's message in its reason, and the pool refuses (`PgPoolRefused`);
+## during a refill it counts as a failed replacement, which the refill
+## retries after its wait; and an on-demand `acquire` fails with what the
+## hook raised. On `session` the hook may set session state (settings, an
+## SQL `PREPARE` script, `LISTEN`); under the transaction profiles PgBouncer
+## moves a client between server connections at every transaction, so
+## there a hook may only observe and refuse, such as a check that the
+## connection's login is the one the pool's statements are meant for.
+##
 ## CATALOGS AND TYPE NAMES. A pool may be given a catalog: the statements
 ## its connections may run, every other refused before anything is sent
 ## (core/batch.nim, WHAT A BATCH REFUSES BEFORE ANYTHING IS SENT). Every
@@ -237,7 +252,8 @@ proc createPool*(name, target: string; profile: PoolProfile; maxSize: int;
                  offLoopConnect, warm: bool; binding: PoolBinding;
                  cancelGraceMs = DefaultCancelGraceMs;
                  onNotice: NoticeHandler = nil;
-                 catalog: openArray[Statement] = []): PgPool =
+                 catalog: openArray[Statement] = [];
+                 hook: RootRef = nil): PgPool =
   ## A pool for an adapter, which keeps its own state in `binding`. The
   ## adapter's `newPgPool` documents the parameters.
   result = PgPool(name: name, rt: newRotatingTarget(target, reresolve, offLoopConnect),
@@ -246,6 +262,7 @@ proc createPool*(name, target: string; profile: PoolProfile; maxSize: int;
          warm: warm, rng: poolRand(), owner: currentOwner(),
          cancelGraceMs: cancelGraceMs, counters: CancelCounters(),
          onNotice: onNotice)
+  result.rt.hook = hook
   if catalog.len > 0:
     result.catalog = Catalog()
     for st in catalog:

@@ -260,6 +260,7 @@ type
     sql*: string
     paramTypes*: seq[Oid]
     paramTypeNames*: seq[string]
+    settings*: seq[(string, string)] ## transaction-scoped (core/batch.nim, SETTINGS)
     name*: string
     external*: bool
 
@@ -359,6 +360,15 @@ proc statement*(sql: string; paramTypeNames: openArray[string]): Statement =
   ## resolved by the pool it runs through.
   Statement(sql: sql, paramTypeNames: @paramTypeNames,
             name: stmtName(sql, paramTypeNames))
+
+proc withSettings*(s: Statement;
+                   settings: openArray[(string, string)]): Statement =
+  ## `s` carrying `settings`, each a parameter name and a value, which hold
+  ## for the transaction it runs in (core/batch.nim, SETTINGS), such as
+  ## `("plan_cache_mode", "force_custom_plan")`. They do not change its
+  ## name: they are sent beside it, never in its text.
+  result = s
+  result.settings = @settings
 
 proc external*(name: string): Statement =
   ## A statement the session prepared itself under `name` (`Statement`):

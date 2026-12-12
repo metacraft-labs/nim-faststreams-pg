@@ -39,6 +39,7 @@ type
     stepConnect ## open a connection (`conninfo`, `profile`, `timeoutMs`, `offLoop`)
     stepBatch ## run `items` as one batch on `conn`
     stepSleep ## wait `ms` milliseconds
+    stepHook  ## run the on-connect hook `hook` on `conn` (core/pool.nim, THE ON-CONNECT HOOK)
 
   Step* = object
     case kind*: StepKind
@@ -52,6 +53,9 @@ type
       items*: seq[BatchItem]
     of stepSleep:
       ms*: int
+    of stepHook:
+      hookConn*: PgConnection
+      hook*: RootRef ## the adapter's own hook, which only it can run
 
   Procedure* = iterator (): Step {.closure.}
 
@@ -62,6 +66,7 @@ type
     outcomes: seq[Outcome]
     failure: ref CatchableError
     cancelled: bool ## the adapter unwinds the procedure (`answerCancellation`)
+    hookFailure*: ref CatchableError ## what the last on-connect hook raised
 
 proc connectStep*(conninfo: string; profile: PoolProfile; timeoutMs: int;
                   offLoop: bool): Step =
@@ -72,6 +77,9 @@ proc batchStep*(conn: PgConnection; items: seq[BatchItem]): Step =
   Step(kind: stepBatch, conn: conn, items: items)
 
 proc sleepStep*(ms: int): Step = Step(kind: stepSleep, ms: ms)
+
+proc hookStep*(conn: PgConnection; hook: RootRef): Step =
+  Step(kind: stepHook, hookConn: conn, hook: hook)
 
 proc answer*(ctx: StepContext; c: PgConnection) =
   ## The connection a `stepConnect` opened.
@@ -125,6 +133,13 @@ proc ran*(ctx: StepContext): seq[Outcome] =
   ## failed with.
   ctx.raiseFailure()
   ctx.outcomes
+
+proc hooked*(ctx: StepContext) =
+  ## Reads the answer of the `stepHook` the procedure yielded last: raises
+  ## what the hook raised, which it also keeps (`hookFailure`), so that a
+  ## self-test can tell the hook's refusal from its own failures.
+  ctx.hookFailure = ctx.failure
+  ctx.raiseFailure()
 
 proc slept*(ctx: StepContext) =
   ## Reads the answer of the `stepSleep` the procedure yielded last: raises

@@ -110,6 +110,12 @@ const adapterName = "faststreams_pg/blocking"
   ## operations checks (core/ownership.nim).
 
 type
+  OnConnect* = proc (c: PgConnection) {.closure, gcsafe.}
+    ## A pool's on-connect hook (core/pool.nim, THE ON-CONNECT HOOK).
+
+  BlockingHook = ref object of RootObj
+    run: OnConnect
+
   BlockingBinding = ref object of ConnBinding
     ## A connection of this facade. Its socket is registered nowhere, so
     ## the base `unbind` (nothing to undo) is right for it. While a call
@@ -553,6 +559,15 @@ proc exec*(c: PgConnection; sql: string;
 
 # LISTEN/NOTIFY (core/connection.nim)
 
+proc rollbackIfOpen*(c: PgConnection; deadline = noDeadline()) =
+  ## Sends `ROLLBACK` only when the connection is inside a transaction, open
+  ## or failed. After a `COMMIT` the server refused, it has rolled back
+  ## already, and another `ROLLBACK` would only draw warning 25P01 (no
+  ## transaction in progress).
+  c.checkUse(adapterName)
+  if c.needsRollback():
+    discard c.exec("ROLLBACK", deadline = deadline)
+
 proc listen*(c: PgConnection; channel: string; onNotify: NotifyHandler) =
   ## Adds `onNotify` to the handlers of `channel`, sending LISTEN only for
   ## the channel's first handler.
@@ -593,6 +608,12 @@ proc perform(step: Step; ctx: StepContext) =
   of stepBatch:
     try:
       ctx.answer(step.conn.runBatch(step.items))
+    except CatchableError as e:
+      ctx.answerFailure(e)
+  of stepHook:
+    try:
+      BlockingHook(step.hook).run(step.hookConn)
+      ctx.answerDone()
     except CatchableError as e:
       ctx.answerFailure(e)
   of stepSleep:
@@ -642,7 +663,8 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
                 offLoopConnect = false; warm = false;
                 cancelGraceMs = DefaultCancelGraceMs;
                 onNotice: NoticeHandler = nil;
-                catalog: openArray[Statement] = []): PgPool =
+                catalog: openArray[Statement] = [];
+                onConnect: OnConnect = nil): PgPool =
   ## `reresolve` lets the pool follow a rotated credential when the server
   ## refuses a new connection's authentication (core/rotating_target.nim);
   ## leave it nil when the credential never changes. With `offLoopConnect`,
@@ -661,9 +683,13 @@ proc newPgPool*(name, target: string; profile: PoolProfile; maxSize = 8;
   ## may run; any other is refused before anything is sent, and the
   ## parameter type names of its statements are resolved when the pool
   ## starts (core/pool.nim, CATALOGS AND TYPE NAMES).
+  ## `onConnect` runs on every new connection before it is used, the
+  ## self-test's included; a hook that raises refuses the connection
+  ## (core/pool.nim, THE ON-CONNECT HOOK).
   createPool(name, target, profile, maxSize, acquireTimeoutMs, reresolve,
              offLoopConnect, warm, BlockingPool(adapter: adapterName),
-             cancelGraceMs, onNotice, catalog)
+             cancelGraceMs, onNotice, catalog,
+             (if onConnect == nil: nil else: BlockingHook(run: onConnect)))
 
 proc handshake(p: PgPool; timeoutMs = 10_000): PgConnection =
   ## Opens one new connection for the pool, counted (core/pool.nim), waiting

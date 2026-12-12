@@ -173,6 +173,9 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
         for s in connecting(): yield s
       a = ctx.connected()
     except PgConnectionError as e:
+      if (ref CatchableError)(e) == ctx.hookFailure: # a hook that raised PgConnectionError
+        ctx.reason = "the on-connect hook refused a connection: " & reasonOf(e)
+        return
       # A server that cannot be reached or refuses the credential, and a
       # connection string the verified-TLS policy refuses before anything is
       # sent: the target, or the one a re-resolution answered. None of their
@@ -181,6 +184,12 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
       # refusal of `acquire`.
       letPolicyRefusalEscape(e)
       ctx.reason = "cannot connect: " & reasonOf(e)
+      return
+    except CatchableError as e:
+      # The pool's on-connect hook refused the connection (core/pool.nim,
+      # THE ON-CONNECT HOOK); anything else is not the self-test's to judge.
+      if e != ctx.hookFailure: raise e
+      ctx.reason = "the on-connect hook refused a connection: " & reasonOf(e)
       return
     var holders: seq[PgConnection] = @[]
     var reason = ""
@@ -229,8 +238,14 @@ proc selfTestProcedure*(rt: RotatingTarget; profile: PoolProfile;
       # A holder that cannot connect, which a re-resolution in the middle of
       # the self-test can point at a string the verified-TLS policy refuses,
       # or a connection lost meanwhile.
-      letPolicyRefusalEscape(e)
-      reason = e.sqlState & " " & reasonOf(e)
+      if (ref CatchableError)(e) == ctx.hookFailure:
+        reason = "the on-connect hook refused a connection: " & reasonOf(e)
+      else:
+        letPolicyRefusalEscape(e)
+        reason = e.sqlState & " " & reasonOf(e)
+    except CatchableError as e:
+      if e != ctx.hookFailure: raise e
+      reason = "the on-connect hook refused a connection: " & reasonOf(e)
     finally:
       a.closeConnection()
       for h in holders: h.closeConnection()

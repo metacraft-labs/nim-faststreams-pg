@@ -31,7 +31,8 @@ which an application never calls.
 | `core/cancel.nim`          | Cancelling a batch on the server and reading the rest of it before its connection is reused; the `Canceller`. |
 | `core/procedures.nim`      | Procedures: what takes several connections and batches in a row, written once (below).                        |
 | `core/rotating_target.nim` | Credential re-resolution, as a procedure.                                                                     |
-| `core/selftest.nim`        | A pool's self-test, as a procedure.                                                                           |
+| `core/selftest.nim`        | A pool's self-test, as a procedure; it also resolves the catalog's parameter type names.                      |
+| `core/prepare_script.nim`  | Reading a file of `PREPARE` statements into declarations, and making them statements.                         |
 | `core/pool.nim`            | `PgPool`: its bookkeeping, the decisions of acquire and release, its handshake and refill.                    |
 | `core/verified_tls.nim`    | The verified-TLS policy for connection strings.                                                               |
 | `core/surface.nim`         | The public interface every adapter re-exports.                                                                |
@@ -152,7 +153,13 @@ wait:
 
 - `stepConnect`: open a connection (the adapter's own `connectPg`);
 - `stepBatch`: run a batch on a connection (the adapter's `runBatch`);
-- `stepSleep`: wait some milliseconds (a pool's refill after a failure).
+- `stepSleep`: wait some milliseconds (a pool's refill after a failure);
+- `stepHook`: run the pool's on-connect hook on a connection just opened.
+  The hook is the adapter's own (its futures, or none in the blocking
+  facade), so the core carries it as an opaque `RootRef` that only the
+  adapter that made it can run. A rotating target yields this step after
+  every connection it makes, so the self-test's connections run the hook
+  as the pool's do (`core/rotating_target.nim`, `connectProcedure`).
 
 The adapter performs the step, records the answer in the procedure's
 `StepContext` (the connection, the outcomes, or the error the step failed

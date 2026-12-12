@@ -65,6 +65,15 @@ type
     ## for the tests of each option on every adapter (`newPoolWith`).
     onNotice*: NoticeHandler
     catalog*: seq[Statement]
+    warm*: bool
+    hookScript*: string
+      ## The on-connect hook, described rather than written, so that each
+      ## adapter builds its own: when `hookScript` or `hookCheck` is set,
+      ## the hook counts its run in `hookRuns`, runs `hookScript` as a script
+      ## when it is not empty, then `hookCheck`, a query of one value, and
+      ## raises `ValueError` with that value unless it is `ok`.
+    hookCheck*: string
+    hookRuns*: ref int
 
   ConformanceAdapter* = object
     ## An adapter as the suite drives it. Each procedure runs one operation
@@ -78,6 +87,12 @@ type
                        onRow: proc (row: PgRowBorrowed) {.closure.}): int64
     exec*: proc (c: PgConnection; sql: string): int64
     runScript*: proc (c: PgConnection; sql: string)
+    rollbackIfOpen*: proc (c: PgConnection)
+    refill*: proc (p: PgPool)
+    pump*: proc (p: PgPool; ms: int)
+      ## Lets `ms` milliseconds pass on the adapter's loop, so that a warm
+      ## pool's refill runs; the blocking facade, which has no loop, calls
+      ## its pool's `refill` meanwhile.
     listen*: proc (c: PgConnection; channel: string; onNotify: NotifyHandler)
     waitNotifications*: proc (c: PgConnection; timeoutMs: int): bool
     selfTest*: proc (target: string; profile: PoolProfile): string
