@@ -163,6 +163,13 @@ proc writeConfig(b: var Bouncer; clusters: openArray[PgCluster];
     "default_pool_size = " & $(if b.spec.poolSize > 0: b.spec.poolSize
     else: standardPoolSize),
     "client_tls_sslmode = allow",
+    # Named even though no client presents a certificate: `allow` makes
+    # PgBouncer accept one and check it, so it loads a CA file at start.
+    # Without this setting that is a system-wide file whose path is fixed
+    # when PgBouncer is built (/etc/ssl/cert.pem in nixpkgs' build), and
+    # PgBouncer exits on a host that has no such file, as NixOS has none.
+    # https://www.pgbouncer.org/config.html#client_tls_ca_file
+    "client_tls_ca_file = " & tls.caCert,
     "client_tls_key_file = " & tls.serverKey,
     "client_tls_cert_file = " & tls.serverCert]
   writeFile(b.configPath, lines.join("\n") & "\n")

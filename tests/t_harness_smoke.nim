@@ -32,6 +32,9 @@
 ## - PgBouncer: `SHOW VERSION` on the console names PgBouncer and the version
 ##   of the executable the run started, and after the pooled queries
 ##   `SHOW POOLS` lists a server connection for each pooled database;
+## - PgBouncer trusts the run's own CA file (`client_tls_ca_file`), so its
+##   start does not depend on a CA file of the host, which a host that has
+##   one would hide;
 ## - the number of connections that answered equals the size of the matrix,
 ##   so no loop over servers or transports ran empty;
 ## - the matrix itself, by value: PostgreSQL 16 and 17, and PgBouncer with
@@ -233,6 +236,7 @@ try:
             check config.setting("max_prepared_statements") ==
               $b.spec.maxPreparedStatements
             check config.setting("pool_mode") == "transaction"
+            check config.setting("client_tls_ca_file") == h.tls.caCert
             inc answered
             for c in h.clusters:
               let database = poolDatabase(c.major)
