@@ -54,8 +54,9 @@
 ## a channel with two handlers, another connection sends two notifications
 ## on it while the connection is idle, so that they wait on its socket, and
 ## the connection then runs `SELECT pg_sleep(30)`, whose step reads them
-## and runs the handlers while the statement runs. At its first run, the
-## handler:
+## and runs the handlers. At its first run, the handler waits until the
+## server runs the statement (running_statement.nim), since PostgreSQL
+## discards a cancel that reaches it before, and then:
 ## - RELEASES the connection (every adapter), or TRIGGERS THE BATCH'S
 ##   `Canceller` (std/asyncdispatch and chronos). As for a row callback:
 ##   the batch fails with `PgCancelled`, is cancelled on the server and

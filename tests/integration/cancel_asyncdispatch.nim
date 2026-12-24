@@ -15,7 +15,8 @@ import faststreams_pg/asyncdispatch
 import faststreams_pg/core/connection
 import faststreams_pg/private/test_switches
 from faststreams_pg/private/libpq import PQsocket
-import ./cancel_scenarios, ./descriptors, ../helpers/[quiet, relay]
+import ./cancel_scenarios, ./descriptors, ./running_statement,
+  ../helpers/[quiet, relay]
 
 proc ms(n: int): Duration = initDuration(milliseconds = n)
 
@@ -412,7 +413,8 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   ## batch's `Canceller` ("cancel") or raises ("raise"); after the last two,
   ## the connection is released while it drains. With `way` "notify-release"
   ## or "notify-cancel" a notification handler does the same instead, at
-  ## its first run (`notifyingBatch`).
+  ## its first run (`notifyingBatch`), once the server runs the batch's
+  ## statement (running_statement.nim).
   let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
   waitFor p.start()
   let c = waitFor p.acquire()
@@ -436,7 +438,9 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
     if way.startsWith("notify-"):
       notifyingBatch(c, target, tag, proc (ch, payload: string;
                                            pid: int) {.gcsafe.} =
-        {.cast(gcsafe).}: act(), canceller)
+        {.cast(gcsafe).}:
+          if calls == 0: awaitRunning(target, tag)
+          act(), canceller)
     else:
       c.runBatch(@[item(statement(rowsThenSleep(tag)), [],
                         proc (row: PgRowBorrowed) = act())],

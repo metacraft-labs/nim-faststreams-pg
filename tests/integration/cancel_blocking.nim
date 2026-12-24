@@ -16,7 +16,7 @@ import std/[atomics, monotimes, os, strutils, times]
 import faststreams_pg/blocking
 import faststreams_pg/core/connection
 import faststreams_pg/private/test_switches
-import ./cancel_scenarios, ../helpers/relay
+import ./cancel_scenarios, ./running_statement, ../helpers/relay
 
 type ObserverArgs = object
   ## What the observer thread does: it opens its connection and sets
@@ -265,7 +265,8 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
   ## ("raise"). The call drains a released batch, and one whose callback
   ## raised, before it returns, so the connection is back by then. With
   ## `way` "notify-release" a notification handler releases it instead, at
-  ## its first run (`notifyingBatch`).
+  ## its first run (`notifyingBatch`), once the server runs the batch's
+  ## statement (running_statement.nim).
   let p = newPgPool("callback-" & tag, target, session, maxSize = 1)
   p.start()
   let c = p.acquire()
@@ -286,7 +287,9 @@ proc endedFromCallback*(target, way, tag: string): CallbackSeen =
     if way.startsWith("notify-"):
       discard notifyingBatch(c, target, tag, proc (ch, payload: string;
                                                     pid: int) {.gcsafe.} =
-        {.cast(gcsafe).}: act())
+        {.cast(gcsafe).}:
+          if calls == 0: awaitRunning(target, tag)
+          act())
     else:
       discard c.forEachRow(rowsThenSleep(tag), [],
                            proc (row: PgRowBorrowed) = act())
