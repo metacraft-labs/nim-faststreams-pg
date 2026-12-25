@@ -38,6 +38,7 @@ permissions:
 
 jobs:
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: lint (self-hosted-linux-x64)
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -85,6 +86,7 @@ jobs:
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: test (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
@@ -138,6 +140,7 @@ jobs:
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
   nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: nix-build (${{ join(matrix.runner, '-') }})
     strategy:
       fail-fast: false
