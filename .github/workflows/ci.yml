@@ -57,10 +57,10 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Fails when the branch filters above stop naming the mainline.
-      - uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+      - uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
 
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
@@ -79,7 +79,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lint-logs-self-hosted-linux-x64
           path: test-logs/
@@ -89,7 +89,7 @@ jobs:
       - name: Mirror logs to S3 (non-blocking)
         if: always()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
         with:
           path: test-logs/
           prefix: lint-logs/${{ github.run_id }}/${{ github.run_attempt }}/${{ github.job }}
@@ -113,7 +113,7 @@ jobs:
     # margin covers building the dev shell's Nim compiler on a cold store.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
@@ -132,7 +132,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-logs-${{ join(matrix.runner, '-') }}
           path: test-logs/
@@ -142,7 +142,7 @@ jobs:
       - name: Mirror logs to S3 (non-blocking)
         if: always()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
         with:
           path: test-logs/
           prefix: test-logs/${{ github.run_id }}/${{ github.run_attempt }}/${{ github.job }}-${{ strategy.job-index }}
@@ -163,7 +163,7 @@ jobs:
     # margin covers building the dev shell's Nim compiler on a cold store.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
@@ -182,7 +182,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-logs-linux-arm64
           path: test-logs/
@@ -201,7 +201,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
@@ -218,7 +218,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nix-build-logs-${{ join(matrix.runner, '-') }}
           path: test-logs/
@@ -228,7 +228,7 @@ jobs:
       - name: Mirror logs to S3 (non-blocking)
         if: always()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@dev
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca # dev
         with:
           path: test-logs/
           prefix: nix-build-logs/${{ github.run_id }}/${{ github.run_attempt }}/${{ github.job }}-${{ strategy.job-index }}
@@ -247,7 +247,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
@@ -264,7 +264,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nix-build-logs-linux-arm64
           path: test-logs/
