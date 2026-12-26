@@ -109,9 +109,10 @@ jobs:
           - [self-hosted, linux, x64]
           - [self-hosted, macos, arm64]
     runs-on: ${{ matrix.runner }}
-    # The suite takes well under a minute once the dev shell is built; the
-    # margin covers building the dev shell's Nim compiler on a cold store.
-    timeout-minutes: 60
+    # Compiling the 41 test programs and running them against real servers
+    # takes about 45 minutes on two cores. The margin covers building the
+    # dev shell's Nim compiler on a cold store.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -159,9 +160,10 @@ jobs:
       contents: read
     name: test (linux-arm64)
     runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
-    # The suite takes well under a minute once the dev shell is built; the
-    # margin covers building the dev shell's Nim compiler on a cold store.
-    timeout-minutes: 60
+    # Compiling the 41 test programs and running them against real servers
+    # takes about 45 minutes on two cores. The margin covers building the
+    # dev shell's Nim compiler on a cold store.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
