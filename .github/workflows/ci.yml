@@ -12,7 +12,9 @@ name: CI
 # locally.
 #
 # Runners: the self-hosted fleet, selected by capability labels; none of the
-# jobs needs more than the base set for its OS and architecture.
+# jobs needs more than the base set for its OS and architecture. Linux arm64
+# runs on GitHub's ARM runners instead, in jobs of its own that use no secret
+# and therefore keep their logs only as artifacts.
 # - test and nix-build run on the three legs that provide Nix: Linux x64,
 #   Linux arm64 and macOS arm64.
 # - lint runs on Linux x64 only: it reads the tree and its result does not
@@ -37,6 +39,18 @@ permissions:
   contents: read
 
 jobs:
+  # Linux arm64 jobs run on GitHub's own ARM runners. The called workflow
+  # makes the choice, with our runners as the fallback.
+  # They are jobs of their own because they use no secret.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   lint:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: lint (self-hosted-linux-x64)
@@ -93,7 +107,6 @@ jobs:
       matrix:
         runner:
           - [self-hosted, linux, x64]
-          - [self-hosted, linux, arm64]
           - [self-hosted, macos, arm64]
     runs-on: ${{ matrix.runner }}
     # The suite takes well under a minute once the dev shell is built; the
@@ -139,6 +152,43 @@ jobs:
           access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
 
+  test-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
+    name: test (linux-arm64)
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    # The suite takes well under a minute once the dev shell is built; the
+    # margin covers building the dev shell's Nim compiler on a cold store.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        with:
+          env-flavor: nix
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+
+      - name: just test
+        # Starts real PostgreSQL 16 and 17 servers and PgBouncer for each
+        # test program, and stops them at its end.
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          dev-exec just test 2>&1 | tee test-logs/test-output.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-linux-arm64
+          path: test-logs/
+          retention-days: 1
+          if-no-files-found: warn
+
   nix-build:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: nix-build (${{ join(matrix.runner, '-') }})
@@ -147,7 +197,6 @@ jobs:
       matrix:
         runner:
           - [self-hosted, linux, x64]
-          - [self-hosted, linux, arm64]
           - [self-hosted, macos, arm64]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -188,3 +237,36 @@ jobs:
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
           access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  nix-build-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: choose-linux-arm64
+    permissions:
+      contents: read
+    name: nix-build (linux-arm64)
+    runs-on: ${{ fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@1a8ad2bd4f158dc9ca897b97773ea708545555a3
+        with:
+          env-flavor: nix
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+
+      - name: nix build .#default
+        shell: bash
+        run: |
+          mkdir -p test-logs
+          nix build .#default --print-build-logs 2>&1 | tee test-logs/nix-build.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nix-build-logs-linux-arm64
+          path: test-logs/
+          retention-days: 1
+          if-no-files-found: warn
